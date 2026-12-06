@@ -1,0 +1,159 @@
+# SuDo_bot 網頁管理端：資料交換、啟動步驟與測試指南
+
+本文件對應需求規格 [`docs/requirements/web-management-portal.md`](requirements/web-management-portal.md)，記錄 C# 網頁管理端（`web/SuDoBot.Web`）與既有 Python／Disnake Bot 的資料交換方式、設定套用時機、既有資料相容性及測試環境啟動與人工驗證步驟。
+
+---
+
+## 1. 架構與職責隔離
+
+1. **C# 網頁管理端（`web/SuDoBot.Web`，ASP.NET Core `.NET 9`／`.NET 10`）**
+   - 單一入口（`/`）同時提供 **伺服器管理介面**（`/?mode=server`）與 **Bot 擁有者唯讀後台**（`/?mode=owner`），並在未顯式指定 `ASPNETCORE_URLS` 時自動支援 Render 的 `PORT` 環境變數與反向代理 `X-Forwarded-Proto`。
+   - 負責 Discord OAuth2 登入（`identify`、`guilds`），並透過 `ServerSideTicketStore` 將 OAuth `access_token` 保留於伺服器端記憶體，瀏覽器 Cookie（`HttpOnly`、`SameSite=Lax`）只保存不透明的 Session Key。
+   - **逐次請求即時權限檢查（`DiscordApiPermissionService`）**：每次存取伺服器清單、讀取歡迎設定或送出修改時，後端皆即時向 Discord API 核對目標伺服器是否已安裝 SuDo_bot，以及登入者當下是否仍為該伺服器擁有者或具備 `Administrator`（`0x8`）權限；權限一旦撤銷或移除，後續請求立即以 `403 Forbidden` 拒絕。
+   - 單獨維護網頁端狀態檔 `web/SuDoBot.Web/App_Data/portal-state.json`（原子寫入：暫存檔寫入後覆蓋），避免與 Python Bot 同時寫入同一檔案造成競爭或損毀。
+
+2. **Python／Disnake Bot（`cogs/portal_sync.py`、`cogs/member.py`、`util/welcome_store.py`）**
+   - 保留既有 Slash 指令（`/avatar`、`/set_join_ch`、`/set_remove_ch`）與其他 Cog 行為。
+   - 單獨維護 `json/member_welcome.json`（透過 `WelcomeStore` 以暫存檔＋`fsync`＋`os.replace` 原子寫入）。
+
+---
+
+## 2. 資料交換方式與設定套用時機
+
+C# 網頁端與 Python Bot 透過受內部共用密鑰保護的本機 HTTP JSON 端點交換狀態，所有內部請求皆須帶上 `X-Bot-Shared-Secret` 標頭（C# 端以常數時間 `CryptographicOperations.FixedTimeEquals` 比對）：
+
+### 2.1 週期同步與心跳：`POST /internal/bot/sync`
+
+- **觸發時機**：Python Bot 啟動就緒後，由 `PortalSync` Cog 背景迴圈預設每 **5 秒**（可由 `PORTAL_SYNC_INTERVAL_SECONDS` 調整）呼叫一次；Cog 卸載時亦會盡力回報一次 `isConnected = false`。若未設定 `PORTAL_API_URL` 或 `PORTAL_SHARED_SECRET`，Bot 維持獨立運作不報錯。
+- **Bot 上行內容**：
+  - `isConnected`：Discord Gateway 連線就緒狀態。
+  - `botTag`：Bot 顯示名稱。
+  - `guilds`：目前已加入的伺服器清單（ID、名稱、成員數）、各伺服器中文字頻道的發訊權限檢查結果（Bot 同時具備 `view_channel` 與 `send_messages` 時 `canSendWelcomeMessage = true`），以及各伺服器目前生效中的歡迎設定種子（供首次同步匯入既有 `member_welcome.json` 資料）。
+- **網頁端下行內容**：
+  - `pendingDirectives`：各伺服器狀態為 `Pending`（`等待套用`）的最新設定版本清單（含 `guildId`、`version`、`enabled`、`channelId`、`welcomeMessage`）。
+
+### 2.2 套用結果確認：`POST /internal/bot/ack`
+
+- **版本狀態轉換**：
+  1. 伺服器管理者於網頁端儲存變更時，C# 後端先驗證身分、伺服器管理資格、訊息長度與目標頻道可發訊狀態。驗證通過後產生新版本號（`vN`），標記為 **`等待套用`（`Pending`）**，此時原生效設定 `AppliedConfig` 保持不變。
+  2. Python Bot 在下一次同步收到 `vN` 後，再次在 Bot 端即時檢查：Bot 是否仍在該伺服器、目標頻道是否仍存在、是否為文字頻道、以及 Bot 當下是否具備 `view_channel` 與 `send_messages` 權限，通過後才原子寫入 `json/member_welcome.json`。
+  3. **套用成功**：Bot 回報 `ack(success=true, version=vN)`，網頁端收到確認後才將 `vN` 升格為 `AppliedConfig` 並顯示 **`已套用`**。
+  4. **套用失敗**（或儲存前頻道驗證失敗）：Bot **不覆寫**既有 `member_welcome.json`，並回報 `ack(success=false, version=vN, reason=...)`；網頁端將該次嘗試標記為 **`套用失敗`**、顯示具體原因、寫入擁有者後台的「近期設定套用失敗紀錄」，同時保留先前已確認生效的 `AppliedConfig` 持續運作。
+
+### 2.3 擁有者後台連線狀態判定
+
+- 從未收到任何回報：`連線狀態 = 未知`、`最後回報時間 = 尚未回報`。
+- 狀態檔無法讀取或損毀：`連線狀態 = 未知`、`最後回報時間 = 尚未回報`。
+- 距離最後回報未超過逾時門檻（預設 **30 秒**，`Portal:HeartbeatTimeoutSeconds`）：依回報顯示 `已連線` 或 `離線`。
+- 距離最後回報超過逾時門檻：`連線狀態 = 未知`，並保留最後一次回報時間供排查。
+
+---
+
+## 3. 既有 `json/member_welcome.json` 相容性與隔離規格
+
+既有檔案結構：
+
+```json
+{
+    "958974114725527572": {
+        "member_join_channel": "988661624883781674",
+        "member_remove_channel": "988661624883781674"
+    }
+}
+```
+
+擴充後結構（按伺服器 ID 獨立鍵值隔離，向下相容）：
+
+```json
+{
+    "958974114725527572": {
+        "member_join_channel": "988661624883781674",
+        "member_remove_channel": "988661624883781674",
+        "welcome_enabled": true,
+        "welcome_message": "Welcome {user}!",
+        "applied_version": 2
+    }
+}
+```
+
+- 舊資料未包含 `welcome_enabled` 與 `welcome_message` 時，當 `member_join_channel` 非空即視為啟用，且預設訊息為 `Welcome {user}!`（展開後為 `Welcome <@成員ID>!`，與原行為完全一致）。
+- 支援佔位符：`{user}` 替換為 `<@成員ID>`、`{server}` 替換為伺服器名稱（採單次正則替換，訊息中含有其他 `{...}` 字元不會觸發格式化例外）。
+- 於網頁端選擇「停用／不發送」時，`welcome_enabled` 設為 `false`、`member_join_channel` 清空，保留 `member_remove_channel` 與先前編輯的訊息樣板，且不影響其他伺服器。
+
+---
+
+## 4. 測試環境設定與啟動步驟
+
+> 注意：請使用隔離的 Discord 測試伺服器與測試帳號，勿將真實憑證提交至 Git。以下設定皆為範例假值。
+
+### 4.1 Discord Developer Portal 設定
+
+1. 於 Discord Developer Portal 選取測試用 Application，進入 **OAuth2**：
+   - 記下 `Client ID` 與 `Client Secret`。
+   - 在 **Redirects** 新增：`http://localhost:5000/signin-discord`（若更改網頁連接埠請對應調整）。
+2. 在 **Bot** 頁面確認已開啟 **Server Members Intent**（專案既有 `main.py` 使用 `Intents.all()`）。
+
+### 4.2 環境變數設定（根目錄 `.env` 範例，請勿提交）
+
+C# 網頁端與 Python Bot 皆支援讀取專案根目錄 `.env`（或系統環境變數）：
+
+```dotenv
+BOT_TOKEN=<YOUR_TEST_BOT_TOKEN>
+OWNER_ID=123456789012345678
+DISCORD_CLIENT_ID=123456789012345678
+DISCORD_CLIENT_SECRET=<YOUR_DISCORD_CLIENT_SECRET>
+PORTAL_SHARED_SECRET=<YOUR_PORTAL_SHARED_SECRET>
+PORTAL_API_URL=http://127.0.0.1:5000
+PORTAL_SYNC_INTERVAL_SECONDS=5
+```
+
+### 4.3 啟動網頁端與 Bot
+
+1. **啟動 C# 網頁管理端**（預設監聽 `http://localhost:5000`）：
+   ```powershell
+   dotnet run --project web/SuDoBot.Web/SuDoBot.Web.csproj --urls http://localhost:5000
+   ```
+2. **啟動 Python Discord Bot**（另開終端機於專案根目錄執行）：
+   ```powershell
+   .\venv\Scripts\python.exe main.py
+   ```
+3. 以瀏覽器開啟 `http://localhost:5000` 進行登入與操作。
+
+### 4.4 執行自動化測試（不接觸正式 `json/` 與真實 Token）
+
+```powershell
+# C# 網頁端 Release 建置與權限／模式切換／版本狀態機自動化測試
+dotnet build web/SuDoBot.Web/SuDoBot.Web.csproj --configuration Release
+dotnet run --project web/SuDoBot.Web.Tests/SuDoBot.Web.Tests.csproj --configuration Release
+
+# Python 歡迎設定相容性、Cog 載入最小啟動檢查與跨平台 Release DLL 端對端同步測試
+.\venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+---
+
+## 5. Discord 測試伺服器人工驗證清單
+
+以下為自動化測試無法取代的真實 Discord OAuth2 與伺服器互動驗證步驟（對應需求文件驗收條件 1–7）：
+
+1. **角色授權與擁有者拒絕（條件 1、2）**
+   - 準備測試伺服器 A、B 並邀請測試 Bot 加入。
+   - 以僅具伺服器 A `Administrator`（非 Bot 擁有者）的測試帳號登入 `http://localhost:5000`：
+     - 確認下拉清單只出現伺服器 A，不出現伺服器 B。
+     - 瀏覽 `http://localhost:5000/?mode=owner` 或呼叫 `GET /api/owner/dashboard`，確認回應 `403`。
+     - 以瀏覽器開發者工具對 `/api/guilds/<伺服器B_ID>/welcome` 發送 `GET`／`PUT`，確認回應 `403` 且伺服器 B 設定未變。
+2. **雙重資格模式切換（條件 3）**
+   - 以設定為 `OWNER_ID` 且僅具伺服器 A 管理權限的帳號登入：
+     - 確認頂部可切換「伺服器管理介面」與「Bot 擁有者後台」。
+     - 確認在伺服器管理介面仍無法存取未具管理資格的伺服器 B。
+3. **未登入與即時撤銷管理權限（條件 4）**
+   - 無痕視窗未登入直接存取 `/api/guilds`、`/api/owner/dashboard` 確認回應 `401`。
+   - 在測試帳號已登入狀態下，於 Discord 移除該帳號在伺服器 A 的 `Administrator` 身分組，不重新登入直接點選「重新讀取」或「儲存變更」，確認後端立即以 `403` 拒絕。
+4. **歡迎訊息套用與伺服器隔離（條件 5）**
+   - 修改伺服器 A 的歡迎頻道與訊息（例如 `歡迎 {user} 加入 {server}！`）並儲存，確認狀態先顯示 `等待套用`，約 5 秒內 Bot 同步確認後自動轉為 `已套用`。
+   - 以另一測試小號加入伺服器 A，確認指定頻道發出新歡迎訊息且正確提及新成員與伺服器名稱；測試加入伺服器 B，確認伺服器 B 維持原行為。
+5. **無效頻道與 Bot 套用失敗保留原設定（條件 6）**
+   - 嘗試以 API 送出不存在或 Bot 無發訊權限的頻道 ID，確認介面顯示錯誤訊息且原生效設定不變。
+   - 選取有效頻道儲存後，在 Bot 下次同步前移除 Bot 於該頻道的「發送訊息」權限（或暫時調長 `PORTAL_SYNC_INTERVAL_SECONDS=15` 以便操作），確認同步後介面顯示 `套用失敗` 與失敗原因，且新成員加入伺服器 A 時仍以先前可用的頻道與訊息發送。
+6. **擁有者唯讀後台核對（條件 7）**
+   - 切換至「Bot 擁有者後台」，確認正確顯示 `已連線`、最後回報時間、已加入的測試伺服器清單，以及步驟 5 產生的失敗紀錄（含時間、目標伺服器與原因），且頁面上無任何修改控制項。

@@ -2,11 +2,7 @@ import disnake
 from disnake import ui, Event
 from disnake.ext import commands
 from core.any import CogExtension
-import json
-import atexit
-
-with open("json/member_welcome.json", "r") as file:
-    data = json.load(file)
+from util.welcome_store import WelcomeStore, format_welcome_message, get_welcome_store
 
 
 class YesNoButton(ui.View):
@@ -32,10 +28,13 @@ class YesNoButton(ui.View):
 
 
 class Member(CogExtension):
-    @staticmethod
-    def store_channel_data():
-        with open("json/member_welcome.json", "w") as f:
-            json.dump(data, f, indent=4)
+    def __init__(self, bot, store: WelcomeStore | None = None):
+        super().__init__(bot)
+        self._custom_store = store
+
+    @property
+    def store(self) -> WelcomeStore:
+        return self._custom_store or get_welcome_store()
 
     @commands.slash_command(description="取得成員頭像")
     async def avatar(self, inter, user: disnake.Member = commands.Param(name="成員", default=None)):
@@ -57,22 +56,18 @@ class Member(CogExtension):
         guild = inter.guild
         answer = YesNoButton()
 
-        if str(guild.id) in data:
+        if self.store.has_join_channel(guild.id):
+            await inter.response.send_message("此伺服器已經設定過成員加入通知頻道\n是否要重新設置(y/n)", view=answer)
+            msg = await inter.original_response()
+
             def check(i: disnake.MessageInteraction):
                 return i.message.id == msg.id and i.author == inter.author
 
-            if data[str(guild.id)]["member_join_channel"] != "":
-                await inter.response.send_message("此伺服器已經設定過成員加入通知頻道\n是否要重新設置(y/n)", view=answer)
-                msg = await inter.original_response()
-                await self.bot.wait_for(Event.button_click, check=check)
-                if not answer.value:
-                    return
-            data[str(guild.id)]["member_join_channel"] = str(channel_id)
-            self.store_channel_data()
-        else:
-            data[str(guild.id)] = {"member_join_channel": "", "member_remove_channel": ""}
-            data[str(guild.id)]["member_join_channel"] = str(channel_id)
-            self.store_channel_data()
+            await self.bot.wait_for(Event.button_click, check=check)
+            if not answer.value:
+                return
+
+        self.store.set_join_channel(guild.id, channel_id)
         if inter.response.is_done():
             await inter.followup.send("設置成功")
         else:
@@ -84,22 +79,18 @@ class Member(CogExtension):
         guild = inter.guild
         answer = YesNoButton()
 
-        if str(guild.id) in data:
+        if self.store.has_remove_channel(guild.id):
+            await inter.response.send_message("此伺服器已經設定過成員離開通知頻道\n是否要重新設置(y/n)", view=answer)
+            msg = await inter.original_response()
+
             def check(i: disnake.MessageInteraction):
                 return i.message.id == msg.id and i.author == inter.author
 
-            if data[str(guild.id)]["member_remove_channel"] != "":
-                await inter.response.send_message("此伺服器已經設定過成員離開通知頻道\n是否要重新設置(y/n)", view=answer)
-                msg = await inter.original_response()
-                await self.bot.wait_for(Event.button_click, check=check)
-                if not answer.value:
-                    return
-            data[str(guild.id)]["member_remove_channel"] = str(channel_id)
-            self.store_channel_data()
-        else:
-            data[str(guild.id)] = {"member_join_channel": "", "member_remove_channel": ""}
-            data[str(guild.id)]["member_remove_channel"] = str(channel_id)
-            self.store_channel_data()
+            await self.bot.wait_for(Event.button_click, check=check)
+            if not answer.value:
+                return
+
+        self.store.set_remove_channel(guild.id, channel_id)
         if inter.response.is_done():
             await inter.followup.send("設置成功")
         else:
@@ -108,23 +99,31 @@ class Member(CogExtension):
     @commands.Cog.listener()
     async def on_member_join(self, member):
         guild = member.guild
-        if str(guild.id) not in data:
+        cfg = self.store.get_guild_config(guild.id)
+        if cfg is None or not cfg.enabled or not cfg.channel_id:
             return
-        elif data[str(guild.id)]["member_join_channel"] == "":
+
+        channel_id = int(cfg.channel_id)
+        channel = guild.get_channel(channel_id) or self.bot.get_channel(channel_id)
+        if channel is None:
             return
-        await self.bot.get_channel(int(data[str(guild.id)]["member_join_channel"])).send(f"Welcome <@{member.id}>!")
+
+        content = format_welcome_message(cfg.welcome_message, member.id, guild.name)
+        await channel.send(content)
 
     @commands.Cog.listener()
     async def on_member_remove(self, member):
         guild = member.guild
-        if str(guild.id) not in data:
+        cfg = self.store.get_guild_config(guild.id)
+        if cfg is None or not cfg.remove_channel_id:
             return
-        elif data[str(guild.id)]["member_remove_channel"] == "":
+
+        channel_id = int(cfg.remove_channel_id)
+        channel = guild.get_channel(channel_id) or self.bot.get_channel(channel_id)
+        if channel is None:
             return
-        await self.bot.get_channel(int(data[str(guild.id)]["member_remove_channel"])).send(f"Bye <@{member.id}>!")
 
-
-atexit.register(Member.store_channel_data)
+        await channel.send(f"Bye <@{member.id}>!")
 
 
 def setup(bot):
