@@ -1,0 +1,165 @@
+name: Quality and Security
+
+on:
+  pull_request:
+  push:
+    branches: [master, main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python checks and offline smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: |
+          python -m pip install -r requirements.txt
+          python -m pip check
+          python -m compileall -q main.py keep_alive.py cogs core util
+          pipx run --python "$(command -v python)" --spec ruff==0.11.13 ruff check --select E9,F63,F7,F82 main.py keep_alive.py cogs core util
+      - name: Offline Flask smoke test
+        run: |
+          python - <<'PY'
+          from keep_alive import app
+
+          response = app.test_client().get("/")
+          assert response.status_code == 200
+          assert response.data == b"Bot is alive!"
+          PY
+      - uses: actions/setup-dotnet@v4
+        if: ${{ hashFiles('tests/test_e2e_portal_bot_integration.py') != '' && hashFiles('web/SuDoBot.Web/SuDoBot.Web.csproj') != '' }}
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build portal for integration tests
+        if: ${{ hashFiles('tests/test_e2e_portal_bot_integration.py') != '' && hashFiles('web/SuDoBot.Web/SuDoBot.Web.csproj') != '' }}
+        run: dotnet build web/SuDoBot.Web/SuDoBot.Web.csproj --configuration Release
+      - name: Python regression tests when present
+        if: ${{ hashFiles('tests/test_*.py') != '' }}
+        run: python -m unittest discover -s tests -v
+
+  audit:
+    name: Python dependency vulnerability audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install and inventory runtime dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip check
+          python -m pip freeze --all --exclude pip --exclude setuptools --exclude wheel > installed-requirements.txt
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          entries = Path("installed-requirements.txt").read_text().splitlines()
+          allowed_git = re.compile(
+              r"youtube[-_]dl @ git\+https://github\.com/ytdl-org/youtube-dl\.git@[0-9a-f]{40}"
+          )
+          auditable, excluded = [], []
+          for entry in entries:
+              if allowed_git.fullmatch(entry):
+                  excluded.append(entry)
+              elif re.fullmatch(r"[A-Za-z0-9_.-]+==[^\s]+", entry):
+                  auditable.append(entry)
+              else:
+                  raise SystemExit(f"Unsupported installed dependency: {entry}")
+          if not auditable or len(excluded) > 1:
+              raise SystemExit("Unexpected runtime dependency inventory")
+          Path("audit-requirements.txt").write_text("\n".join(auditable) + "\n")
+          Path("audit-exclusions.txt").write_text("\n".join(excluded) + "\n")
+          if excluded:
+              print("::warning::Pinned Git youtube-dl is outside the PyPI advisory audit. Review audit-exclusions.txt.")
+          PY
+      - name: Strict advisory audit of all registry dependencies
+        run: |
+          pipx run --python "$(command -v python)" --spec pip-audit==2.9.0 pip-audit \
+            --strict --no-deps --disable-pip -r audit-requirements.txt --format json --output pip-audit.json
+      - name: Upload audit evidence
+        if: ${{ !cancelled() && hashFiles('installed-requirements.txt') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dependency-audit
+          path: |
+            installed-requirements.txt
+            audit-exclusions.txt
+            pip-audit.json
+
+  secrets:
+    name: Gitleaks secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: docker run --rm --volume "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1 git --redact /repo
+
+  semgrep:
+    name: Semgrep static analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Semgrep in an isolated environment
+        run: |
+          python -m venv "${RUNNER_TEMP}/semgrep"
+          # This Semgrep release's OpenTelemetry dependencies still import pkg_resources.
+          "${RUNNER_TEMP}/semgrep/bin/python" -m pip install 'semgrep==1.125.0' 'setuptools==81.0.0'
+          "${RUNNER_TEMP}/semgrep/bin/semgrep" --version
+      - name: Generate SARIF baseline report
+        run: |
+          "${RUNNER_TEMP}/semgrep/bin/semgrep" scan \
+            --config p/ci --config p/security-audit --metrics off --sarif --output semgrep.sarif .
+      - name: Upload SARIF
+        if: ${{ !cancelled() && hashFiles('semgrep.sarif') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-sarif
+          path: semgrep.sarif
+
+  portal:
+    name: .NET build and NuGet audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Report portal availability
+        if: ${{ hashFiles('web/SuDoBot.Web/SuDoBot.Web.csproj') == '' }}
+        run: echo 'The C# portal is not part of this revision.'
+      - uses: actions/setup-dotnet@v4
+        if: ${{ hashFiles('web/SuDoBot.Web/SuDoBot.Web.csproj') != '' }}
+        with:
+          dotnet-version: '10.0.x'
+      - name: Restore, audit and build portal
+        if: ${{ hashFiles('web/SuDoBot.Web/SuDoBot.Web.csproj') != '' }}
+        run: |
+          project=web/SuDoBot.Web/SuDoBot.Web.csproj
+          dotnet restore "$project" -p:NuGetAudit=true -p:NuGetAuditMode=all -p:NuGetAuditLevel=high '-warnaserror:NU1900;NU1903;NU1904'
+          dotnet build "$project" --no-restore --configuration Release
+      - name: Run portal regression suite
+        if: ${{ hashFiles('web/SuDoBot.Web.Tests/SuDoBot.Web.Tests.csproj') != '' }}
+        run: dotnet run --project web/SuDoBot.Web.Tests/SuDoBot.Web.Tests.csproj --configuration Release

@@ -1,0 +1,26 @@
+name: Scheduled Security and Observability
+
+on:
+  schedule:
+    - cron: '17 18 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  recheck:
+    uses: ./.github/workflows/quality-security.yml
+
+  bot-health:
+    name: Render Bot HTTPS health probe
+    if: ${{ vars.BOT_HEALTH_URL != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BOT_HEALTH_URL: ${{ vars.BOT_HEALTH_URL }}
+    steps:
+      - name: Check the existing Bot health endpoint
+        run: |
+          body="$(curl --fail --silent --show-error --proto '=https' --connect-timeout 10 --max-time 120 --url "$BOT_HEALTH_URL")"
+          test "$body" = 'Bot is alive!'
