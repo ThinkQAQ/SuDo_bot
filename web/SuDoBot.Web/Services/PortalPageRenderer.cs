@@ -358,7 +358,7 @@ public static class PortalPageRenderer
                   </div>
 
                   <div class="actions">
-                    <button type="submit" class="btn btn-primary" id="save-welcome-btn">儲存變更</button>
+                    <button type="submit" class="btn btn-primary" id="save-welcome-btn" disabled>儲存變更</button>
                   </div>
                 </form>
               </section>
@@ -385,12 +385,25 @@ public static class PortalPageRenderer
               const reloadBtn = document.getElementById('reload-guild-btn');
 
               let currentGuildId = '';
+              let loadedGuildId = '';
+              let selectionVersion = 0;
+              let latestRequestSeq = 0;
+              let isLoadingForm = false;
+              let isSaving = false;
+              let activeFetchController = null;
               let pollTimer = null;
 
               function stopPolling() {
                 if (pollTimer) {
                   clearInterval(pollTimer);
                   pollTimer = null;
+                }
+              }
+
+              function cancelInFlightFetch() {
+                if (activeFetchController) {
+                  try { activeFetchController.abort(); } catch (_) {}
+                  activeFetchController = null;
                 }
               }
 
@@ -404,10 +417,20 @@ public static class PortalPageRenderer
                 uiAlert.textContent = msg;
               }
 
-              function syncEnabledVisibility() {
+              function updateControlsState() {
+                const readyForEdit = Boolean(currentGuildId) && loadedGuildId === currentGuildId && !isLoadingForm && !isSaving;
+                saveBtn.disabled = !readyForEdit;
+                reloadBtn.disabled = !currentGuildId || isLoadingForm || isSaving;
+                enabledTrue.disabled = !readyForEdit;
+                enabledFalse.disabled = !readyForEdit;
+                messageInput.disabled = !readyForEdit;
                 const enabled = enabledTrue.checked;
                 welcomeFields.style.opacity = enabled ? '1' : '0.55';
-                channelSelect.disabled = !enabled;
+                channelSelect.disabled = !readyForEdit || !enabled;
+              }
+
+              function syncEnabledVisibility() {
+                updateControlsState();
               }
 
               enabledTrue.addEventListener('change', syncEnabledVisibility);
@@ -492,48 +515,143 @@ public static class PortalPageRenderer
               }
 
               async function loadGuildWelcome(guildId, populateForm) {
-                if (!guildId) return;
-                const res = await fetch(`/api/guilds/${encodeURIComponent(guildId)}/welcome`, {
-                  headers: { 'Accept': 'application/json' }
-                });
-                if (!res.ok) {
+                if (!guildId || guildId !== currentGuildId) return;
+
+                if (populateForm) {
                   stopPolling();
-                  let errMsg = `讀取設定失敗（HTTP ${res.status}）`;
-                  try {
-                    const errData = await res.json();
-                    if (errData && errData.error) errMsg = errData.error;
-                  } catch (_) {}
-                  showAlert('error', errMsg);
+                  cancelInFlightFetch();
+                  isLoadingForm = true;
+                  loadedGuildId = '';
+                  updateControlsState();
+                } else if (isLoadingForm || isSaving || loadedGuildId !== guildId) {
                   return;
                 }
-                const data = await res.json();
-                panel.classList.remove('hidden');
-                renderGuildData(data, populateForm);
+
+                const mySelectionVersion = selectionVersion;
+                const myReqSeq = ++latestRequestSeq;
+                const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                if (controller) {
+                  cancelInFlightFetch();
+                  activeFetchController = controller;
+                }
+
+                try {
+                  const fetchOpts = { headers: { 'Accept': 'application/json' } };
+                  if (controller) fetchOpts.signal = controller.signal;
+
+                  const res = await fetch(`/api/guilds/${encodeURIComponent(guildId)}/welcome`, fetchOpts);
+                  if (mySelectionVersion !== selectionVersion || myReqSeq !== latestRequestSeq || guildId !== currentGuildId) {
+                    return;
+                  }
+
+                  if (!res.ok) {
+                    let errMsg = `讀取設定失敗（HTTP ${res.status}）`;
+                    try {
+                      const errData = await res.json();
+                      if (errData && errData.error) errMsg = errData.error;
+                    } catch (_) {}
+                    if (mySelectionVersion !== selectionVersion || myReqSeq !== latestRequestSeq || guildId !== currentGuildId) {
+                      return;
+                    }
+                    stopPolling();
+                    if (populateForm) {
+                      isLoadingForm = false;
+                      loadedGuildId = '';
+                    }
+                    updateControlsState();
+                    showAlert('error', errMsg);
+                    return;
+                  }
+
+                  const data = await res.json();
+                  if (mySelectionVersion !== selectionVersion || myReqSeq !== latestRequestSeq || guildId !== currentGuildId) {
+                    return;
+                  }
+                  if (data && data.guildId && data.guildId !== currentGuildId) {
+                    return;
+                  }
+
+                  if (populateForm) {
+                    isLoadingForm = false;
+                    loadedGuildId = guildId;
+                  }
+
+                  panel.classList.remove('hidden');
+                  renderGuildData(data, populateForm);
+                  updateControlsState();
+                } catch (err) {
+                  if (err && err.name === 'AbortError') {
+                    return;
+                  }
+                  if (mySelectionVersion !== selectionVersion || myReqSeq !== latestRequestSeq || guildId !== currentGuildId) {
+                    return;
+                  }
+                  stopPolling();
+                  if (populateForm) {
+                    isLoadingForm = false;
+                    loadedGuildId = '';
+                  }
+                  updateControlsState();
+                  showAlert('error', '讀取設定失敗，請重試。');
+                } finally {
+                  if (activeFetchController === controller) {
+                    activeFetchController = null;
+                  }
+                }
               }
 
               guildSelect.addEventListener('change', () => {
+                selectionVersion++;
+                latestRequestSeq++;
                 stopPolling();
+                cancelInFlightFetch();
                 showAlert('', '');
-                currentGuildId = guildSelect.value;
+                currentGuildId = guildSelect.value || '';
+                loadedGuildId = '';
+                isLoadingForm = false;
+                isSaving = false;
+
                 if (!currentGuildId) {
                   panel.classList.add('hidden');
+                  updateControlsState();
                   return;
                 }
+
+                panelTitle.textContent = `載入伺服器 (${currentGuildId}) 設定中...`;
+                statusBadge.textContent = '載入中';
+                statusBadge.className = 'badge badge-neutral';
+                versionLabel.textContent = '';
+                failureBox.className = 'alert alert-error hidden';
+                failureBox.textContent = '';
+                appliedSummaryText.textContent = '載入中...';
+                channelSelect.innerHTML = '';
+                messageInput.value = '';
+                panel.classList.remove('hidden');
+
                 loadGuildWelcome(currentGuildId, true);
               });
 
               reloadBtn.addEventListener('click', () => {
                 showAlert('', '');
-                if (currentGuildId) {
+                if (currentGuildId && !isSaving) {
                   loadGuildWelcome(currentGuildId, true);
                 }
               });
 
               form.addEventListener('submit', async (ev) => {
                 ev.preventDefault();
-                if (!currentGuildId) return;
+                if (!currentGuildId || loadedGuildId !== currentGuildId || isLoadingForm || isSaving) {
+                  return;
+                }
+
+                const targetGuildId = currentGuildId;
+                const mySelectionVersion = selectionVersion;
+                latestRequestSeq++;
+                stopPolling();
+                cancelInFlightFetch();
                 showAlert('', '');
-                saveBtn.disabled = true;
+                isSaving = true;
+                updateControlsState();
 
                 try {
                   const payload = {
@@ -541,7 +659,7 @@ public static class PortalPageRenderer
                     channelId: channelSelect.value || '',
                     welcomeMessage: messageInput.value || ''
                   };
-                  const res = await fetch(`/api/guilds/${encodeURIComponent(currentGuildId)}/welcome`, {
+                  const res = await fetch(`/api/guilds/${encodeURIComponent(targetGuildId)}/welcome`, {
                     method: 'PUT',
                     headers: {
                       'Content-Type': 'application/json',
@@ -551,17 +669,31 @@ public static class PortalPageRenderer
                     body: JSON.stringify(payload)
                   });
                   const body = await res.json().catch(() => ({}));
+                  if (mySelectionVersion !== selectionVersion || targetGuildId !== currentGuildId) {
+                    return;
+                  }
+
+                  isSaving = false;
                   if (!res.ok) {
                     showAlert('error', body.error || `儲存失敗（HTTP ${res.status}）`);
-                    await loadGuildWelcome(currentGuildId, false);
+                    updateControlsState();
+                    await loadGuildWelcome(targetGuildId, false);
                     return;
                   }
                   showAlert('ok', '設定已送出，等待 Bot 確認套用中。');
                   renderGuildData(body, false);
-                } finally {
-                  saveBtn.disabled = false;
+                  updateControlsState();
+                } catch (_) {
+                  if (mySelectionVersion !== selectionVersion || targetGuildId !== currentGuildId) {
+                    return;
+                  }
+                  isSaving = false;
+                  updateControlsState();
+                  showAlert('error', '儲存失敗，請重試。');
                 }
               });
+
+              updateControlsState();
             })();
             </script>
             </body>

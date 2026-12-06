@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Claims;
@@ -293,6 +294,7 @@ internal sealed class PortalTestSuite
         await RunTestAsync("AC7_OwnerDashboard_States_Timeout_CorruptFile_And_ReadOnly", TestOwnerDashboardStatesAndReadOnlyAsync);
         await RunTestAsync("Security_InternalBotEndpoints_RequireSharedSecret", TestInternalBotSecretEnforcementAsync);
         await RunTestAsync("DiscordApiPermissionService_LivePermissions_And_ChannelOverwrites", TestDiscordApiPermissionServiceAsync);
+        await RunTestAsync("Regression_SelectAThenB_LateAResponseIgnored_And_SaveDisabledWhileLoading", TestSelectAThenBOutOfOrderResponseRaceAsync);
 
         Console.WriteLine($"Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -918,6 +920,348 @@ internal sealed class PortalTestSuite
         {
             try { Directory.Delete(tempDir, recursive: true); } catch { /* ignore */ }
         }
+    }
+
+    private async Task TestSelectAThenBOutOfOrderResponseRaceAsync()
+    {
+        await using var h = await TestServerHarness.StartAsync();
+        await SeedTwoGuildsAsync(h);
+
+        const string dualGuildAdmin = "800000000000000001";
+        h.Perms.UserManagedGuilds[dualGuildAdmin] = ["1001", "2002"];
+
+        string pageHtml;
+        using (var pageReq = new HttpRequestMessage(HttpMethod.Get, "/?mode=server"))
+        {
+            pageReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, dualGuildAdmin);
+            using var pageResp = await h.Client.SendAsync(pageReq);
+            Assert(pageResp.StatusCode == HttpStatusCode.OK, "Server portal page must return 200");
+            pageHtml = await pageResp.Content.ReadAsStringAsync();
+        }
+
+        var csrfMatch = Regex.Match(pageHtml, """<meta\s+name="csrf-token"\s+content="([^"]+)"\s*/>""");
+        Assert(csrfMatch.Success, "CSRF meta tag must exist");
+        var csrfToken = WebUtility.HtmlDecode(csrfMatch.Groups[1].Value);
+
+        // Extract antiforgery cookie from HttpClientHandler so Node's live PUT carries matching cookie + token
+        var serverUri = h.Client.BaseAddress!;
+        var cookieHeader = string.Join(
+            "; ",
+            ((HttpClientHandler)GetFieldHandler(h)).CookieContainer
+                .GetCookies(serverUri)
+                .Cast<Cookie>()
+                .Select(c => $"{c.Name}={c.Value}"));
+
+        var scriptMatch = Regex.Match(pageHtml, @"<script>\s*([\s\S]*?)\s*</script>", RegexOptions.RightToLeft);
+        Assert(scriptMatch.Success, "Portal inline script must exist in rendered HTML");
+        var portalScript = scriptMatch.Groups[1].Value;
+
+        var saveBtnInitiallyDisabled = Regex.IsMatch(
+            pageHtml,
+            @"<button[^>]*id=""save-welcome-btn""[^>]*\bdisabled\b",
+            RegexOptions.IgnoreCase);
+
+        var harnessJs = $$"""
+            const baseUrl = {{JsonSerializer.Serialize(serverUri.ToString().TrimEnd('/'))}};
+            const authUserId = {{JsonSerializer.Serialize(dualGuildAdmin)}};
+            const csrfTokenValue = {{JsonSerializer.Serialize(csrfToken)}};
+            const cookieHeader = {{JsonSerializer.Serialize(cookieHeader)}};
+            const initialSaveDisabledAttr = {{(saveBtnInitiallyDisabled ? "true" : "false")}};
+
+            class MockElement {
+              constructor(tagName, id = '') {
+                this.tagName = tagName.toUpperCase();
+                this.id = id;
+                this.className = '';
+                this.textContent = '';
+                this._value = '';
+                this.checked = false;
+                this.disabled = false;
+                this.style = { opacity: '1' };
+                this.children = [];
+                this._listeners = new Map();
+                this._attrs = new Map();
+                const self = this;
+                this.classList = {
+                  add(...tokens) {
+                    const set = new Set(self.className.split(/\s+/).filter(Boolean));
+                    for (const t of tokens) set.add(t);
+                    self.className = [...set].join(' ');
+                  },
+                  remove(...tokens) {
+                    const set = new Set(self.className.split(/\s+/).filter(Boolean));
+                    for (const t of tokens) set.delete(t);
+                    self.className = [...set].join(' ');
+                  },
+                  contains(token) {
+                    return self.className.split(/\s+/).filter(Boolean).includes(token);
+                  }
+                };
+              }
+              set innerHTML(val) {
+                this._innerHTML = String(val);
+                if (val === '') this.children = [];
+              }
+              get innerHTML() { return this._innerHTML || ''; }
+              get value() {
+                if (this.tagName === 'SELECT') {
+                  if (this.children.some(c => c.value === this._value)) return this._value;
+                  return this.children.length > 0 ? this.children[0].value : '';
+                }
+                return this._value;
+              }
+              set value(v) {
+                this._value = String(v ?? '');
+              }
+              appendChild(child) {
+                this.children.push(child);
+                if (this.tagName === 'SELECT' && this.children.length === 1 && this._value === '') {
+                  this._value = child.value;
+                }
+                return child;
+              }
+              setAttribute(k, v) { this._attrs.set(k, String(v)); }
+              getAttribute(k) { return this._attrs.get(k) ?? null; }
+              addEventListener(type, fn) {
+                if (!this._listeners.has(type)) this._listeners.set(type, []);
+                this._listeners.get(type).push(fn);
+              }
+              async dispatchAsync(type) {
+                const list = this._listeners.get(type) || [];
+                const ev = { type, preventDefault() {} };
+                for (const fn of list) {
+                  await fn(ev);
+                }
+              }
+            }
+
+            const elements = new Map();
+            function reg(tag, id, init) {
+              const el = new MockElement(tag, id);
+              if (init) init(el);
+              elements.set(id, el);
+              return el;
+            }
+
+            const guildSelect = reg('select', 'guild-select', el => {
+              const o0 = new MockElement('option'); o0.value = ''; el.appendChild(o0);
+              const oA = new MockElement('option'); oA.value = '1001'; el.appendChild(oA);
+              const oB = new MockElement('option'); oB.value = '2002'; el.appendChild(oB);
+              el.value = '';
+            });
+            const panel = reg('section', 'guild-settings-panel', el => { el.className = 'card hidden'; });
+            const panelTitle = reg('h2', 'panel-guild-title');
+            const statusBadge = reg('span', 'apply-status-badge');
+            const versionLabel = reg('span', 'apply-version-label');
+            const uiAlert = reg('div', 'ui-alert', el => { el.className = 'alert hidden'; });
+            const failureBox = reg('div', 'failure-box', el => { el.className = 'alert alert-error hidden'; });
+            const appliedSummaryText = reg('span', 'applied-summary-text');
+            const enabledTrue = reg('input', 'enabled-true', el => { el.checked = true; });
+            const enabledFalse = reg('input', 'enabled-false', el => { el.checked = false; });
+            const welcomeFields = reg('div', 'welcome-fields');
+            const channelSelect = reg('select', 'channel-select');
+            const messageInput = reg('textarea', 'welcome-message');
+            const form = reg('form', 'welcome-form');
+            const saveBtn = reg('button', 'save-welcome-btn', el => { el.disabled = initialSaveDisabledAttr; });
+            const reloadBtn = reg('button', 'reload-guild-btn');
+
+            const csrfMeta = new MockElement('meta');
+            csrfMeta.setAttribute('content', csrfTokenValue);
+
+            globalThis.document = {
+              getElementById(id) { return elements.get(id) ?? null; },
+              querySelector(sel) {
+                if (sel === 'meta[name="csrf-token"]') return csrfMeta;
+                return null;
+              },
+              createElement(tag) { return new MockElement(tag); }
+            };
+
+            function deferred() {
+              let resolve, reject;
+              const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+              return { promise, resolve, reject };
+            }
+
+            const gateA = deferred();
+            const gateB = deferred();
+            const startedA = deferred();
+            const startedB = deferred();
+            let signalA = null;
+            const putRequests = [];
+
+            const realFetch = globalThis.fetch;
+            globalThis.fetch = async function (input, init = {}) {
+              const relUrl = String(input);
+              const method = (init.method || 'GET').toUpperCase();
+              const headers = Object.assign({}, init.headers || {}, {
+                'X-Test-User-Id': authUserId,
+                'Cookie': cookieHeader
+              });
+
+              if (method === 'PUT') {
+                putRequests.push({ url: relUrl, body: init.body ? JSON.parse(init.body) : null });
+                return await realFetch(baseUrl + relUrl, {
+                  method,
+                  headers,
+                  body: init.body
+                });
+              }
+
+              if (relUrl.includes('/1001/welcome') && !signalA) {
+                signalA = init.signal || null;
+              }
+
+              // Fetch real response from Kestrel first, then control arrival order via gateA / gateB!
+              const upstreamResp = await realFetch(baseUrl + relUrl, { method, headers });
+              const rawText = await upstreamResp.text();
+
+              if (relUrl.includes('/1001/welcome')) {
+                startedA.resolve();
+                await gateA.promise;
+              } else if (relUrl.includes('/2002/welcome')) {
+                startedB.resolve();
+                await gateB.promise;
+              }
+
+              return {
+                ok: upstreamResp.ok,
+                status: upstreamResp.status,
+                async json() { return JSON.parse(rawText); }
+              };
+            };
+
+            // Prevent 3s background interval from keeping Node process alive
+            const realSetInterval = globalThis.setInterval;
+            globalThis.setInterval = (fn, ms) => {
+              const t = realSetInterval(fn, ms);
+              if (t && typeof t.unref === 'function') t.unref();
+              return t;
+            };
+
+            // Load unmodified production script from PortalPageRenderer
+            {{portalScript}}
+
+            async function flushMicrotasks() {
+              for (let i = 0; i < 10; i++) {
+                await new Promise(r => setTimeout(r, 5));
+              }
+            }
+
+            function assert(cond, msg) {
+              if (!cond) {
+                console.error('RACE_TEST_FAIL: ' + msg);
+                process.exit(1);
+              }
+            }
+
+            // 1. Select Guild A (1001)
+            guildSelect.value = '1001';
+            guildSelect.dispatchAsync('change');
+            await startedA.promise;
+            assert(saveBtn.disabled === true, 'Save button must be disabled while Guild A is loading');
+
+            // 2. Rapidly switch to Guild B (2002) BEFORE Guild A responds
+            guildSelect.value = '2002';
+            guildSelect.dispatchAsync('change');
+            assert(signalA !== null && signalA.aborted === true, 'Switching to Guild B must abort Guild A in-flight request');
+            await startedB.promise;
+
+            // Must disable save while Guild B is still loading, and ignore premature form submit
+            assert(saveBtn.disabled === true, 'Save button must be disabled while Guild B is loading');
+            await form.dispatchAsync('submit');
+            assert(putRequests.length === 0, 'Submitting form before Guild B finishes loading must not send PUT');
+
+            // 3. Guild B's response arrives FIRST
+            gateB.resolve();
+            await flushMicrotasks();
+
+            assert(saveBtn.disabled === false, 'Save button must enable once Guild B finishes loading');
+            assert(panelTitle.textContent.includes('Beta Server (2002)'), 'Title should show Beta Server after B arrives');
+            assert(channelSelect.value === '2201', 'Channel select should be Beta channel 2201 after B arrives');
+            assert(messageInput.value === 'Welcome to Beta, {user}!', 'Message should be Beta message after B arrives');
+
+            // 4. Guild A's stale response arrives LAST
+            gateA.resolve();
+            await flushMicrotasks();
+
+            assert(
+              panelTitle.textContent.includes('Beta Server (2002)'),
+              `Stale Guild A response overwrote panelTitle: ${panelTitle.textContent}`
+            );
+            assert(
+              channelSelect.value === '2201',
+              `Stale Guild A response overwrote channelSelect.value to '${channelSelect.value}'`
+            );
+            assert(
+              messageInput.value === 'Welcome to Beta, {user}!',
+              `Stale Guild A response overwrote messageInput.value to '${messageInput.value}'`
+            );
+            assert(saveBtn.disabled === false, 'Save button should remain enabled for loaded Guild B');
+
+            // 5. Submit Save -> must send PUT to Guild B (2002) with Guild B's channel & data
+            await form.dispatchAsync('submit');
+            await flushMicrotasks();
+
+            assert(putRequests.length === 1, `Expected exactly 1 PUT request, got ${putRequests.length}`);
+            assert(putRequests[0].url === '/api/guilds/2002/welcome', `Expected PUT to 2002, got ${putRequests[0].url}`);
+            assert(putRequests[0].body.channelId === '2201', `Expected PUT channelId 2201, got ${putRequests[0].body.channelId}`);
+            assert(
+              putRequests[0].body.welcomeMessage === 'Welcome to Beta, {user}!',
+              `Expected Beta message in PUT body, got '${putRequests[0].body.welcomeMessage}'`
+            );
+            console.log('RACE_TEST_OK');
+            process.exit(0);
+            """;
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = "node",
+            Arguments = "--input-type=module -",
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start node process");
+        await proc.StandardInput.WriteAsync(harnessJs);
+        proc.StandardInput.Close();
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        await proc.WaitForExitAsync();
+        var stdout = await stdoutTask;
+        var stderr = await stderrTask;
+
+        Assert(
+            proc.ExitCode == 0 && stdout.Contains("RACE_TEST_OK"),
+            $"Frontend race test failed (exit {proc.ExitCode}). stderr: {stderr.Trim()} stdout: {stdout.Trim()}");
+
+        // Also verify server-side state: Guild B got v2 Pending with channel 2201, while Guild A remained untouched at v1!
+        using (var checkA = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/welcome"))
+        {
+            checkA.Headers.Add(TestHeaderAuthHandler.UserIdHeader, dualGuildAdmin);
+            var viewA = await (await h.Client.SendAsync(checkA)).Content.ReadFromJsonAsync<GuildWelcomeViewDto>();
+            Assert(viewA!.LatestAttempt?.Version == 1, "Guild A must remain at v1");
+            Assert(viewA.AppliedConfig?.ChannelId == "1101", "Guild A channel must remain 1101");
+        }
+
+        using (var checkB = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/2002/welcome"))
+        {
+            checkB.Headers.Add(TestHeaderAuthHandler.UserIdHeader, dualGuildAdmin);
+            var viewB = await (await h.Client.SendAsync(checkB)).Content.ReadFromJsonAsync<GuildWelcomeViewDto>();
+            Assert(viewB!.LatestAttempt?.Version == 2, "Guild B should have v2 saved");
+            Assert(viewB.LatestAttempt?.ChannelId == "2201", "Guild B pending channelId must be 2201");
+            Assert(viewB.LatestAttempt?.WelcomeMessage == "Welcome to Beta, {user}!", "Guild B pending message must match Beta");
+        }
+    }
+
+    private static HttpMessageHandler GetFieldHandler(TestServerHarness h)
+    {
+        var field = typeof(HttpMessageInvoker).GetField("_handler", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("Unable to inspect HttpClient handler");
+        return (HttpMessageHandler)field.GetValue(h.Client)!;
     }
 
     private sealed class SingleClientFactory(HttpClient client) : IHttpClientFactory
