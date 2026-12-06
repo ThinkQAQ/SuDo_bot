@@ -1,0 +1,265 @@
+import os
+from typing import Any, Dict, List, Optional, Tuple
+import aiohttp
+import disnake
+from disnake.ext import commands, tasks
+from core.any import CogExtension
+from util.welcome_store import DEFAULT_WELCOME_MESSAGE, WelcomeStore, get_welcome_store
+
+
+class PortalSync(CogExtension):
+    """
+    Synchronizes Bot connection status, joined guilds, sendable welcome channels,
+    and versioned welcome settings with the C# SuDo_bot Web Management Portal.
+    """
+
+    def __init__(
+        self,
+        bot,
+        store: Optional[WelcomeStore] = None,
+        portal_api_url: Optional[str] = None,
+        shared_secret: Optional[str] = None,
+    ):
+        super().__init__(bot)
+        self._custom_store = store
+        self._portal_api_url = (
+            portal_api_url if portal_api_url is not None else os.getenv("PORTAL_API_URL", "")
+        ).strip().rstrip("/")
+        self._shared_secret = (
+            shared_secret if shared_secret is not None else os.getenv("PORTAL_SHARED_SECRET", "")
+        ).strip()
+
+        interval_raw = os.getenv("PORTAL_SYNC_INTERVAL_SECONDS", "5").strip()
+        try:
+            interval = max(2.0, float(interval_raw))
+        except ValueError:
+            interval = 5.0
+
+        self.sync_loop.change_interval(seconds=interval)
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    @property
+    def store(self) -> WelcomeStore:
+        return self._custom_store or get_welcome_store()
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self._portal_api_url and self._shared_secret)
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        if self.is_configured and not self.sync_loop.is_running():
+            self.sync_loop.start()
+
+    def cog_unload(self):
+        if self.sync_loop.is_running():
+            self.sync_loop.cancel()
+        if self._session and not self._session.closed:
+            self.bot.loop.create_task(self._close_after_final_report())
+
+    async def _close_after_final_report(self):
+        try:
+            if self.is_configured:
+                await self.sync_once(override_connected=False)
+        except Exception:
+            pass
+        finally:
+            if self._session and not self._session.closed:
+                await self._session.close()
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=8)
+            self._session = aiohttp.ClientSession(timeout=timeout)
+        return self._session
+
+    @tasks.loop(seconds=5.0)
+    async def sync_loop(self):
+        if not self.is_configured:
+            return
+        try:
+            await self.sync_once()
+        except Exception:
+            # Transient portal unavailability must never crash the Discord Bot event loop
+            pass
+
+    async def sync_once(self, override_connected: Optional[bool] = None) -> List[Dict[str, Any]]:
+        if not self.is_configured:
+            return []
+
+        payload = self.build_sync_payload(override_connected=override_connected)
+        session = await self._get_session()
+        headers = {
+            "X-Bot-Shared-Secret": self._shared_secret,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+        async with session.post(f"{self._portal_api_url}/internal/bot/sync", json=payload, headers=headers) as resp:
+            if resp.status != 200:
+                return []
+            body = await resp.json()
+
+        directives = body.get("pendingDirectives") or []
+        results: List[Dict[str, Any]] = []
+        for directive in directives:
+            ack_payload = self.apply_directive_locally(directive)
+            results.append(ack_payload)
+            await session.post(f"{self._portal_api_url}/internal/bot/ack", json=ack_payload, headers=headers)
+
+        return results
+
+    def build_sync_payload(self, override_connected: Optional[bool] = None) -> Dict[str, Any]:
+        is_connected = (
+            override_connected
+            if override_connected is not None
+            else bool(self.bot.is_ready() and not self.bot.is_closed())
+        )
+        bot_tag = str(self.bot.user) if getattr(self.bot, "user", None) else None
+
+        guilds_payload: List[Dict[str, Any]] = []
+        for guild in getattr(self.bot, "guilds", []):
+            me = getattr(guild, "me", None)
+            if me is None and getattr(self.bot, "user", None) is not None and hasattr(guild, "get_member"):
+                me = guild.get_member(self.bot.user.id)
+
+            channels_payload: List[Dict[str, Any]] = []
+            for ch in getattr(guild, "text_channels", []):
+                can_send = self._can_bot_send_in_channel(ch, me)
+                channels_payload.append(
+                    {
+                        "id": str(ch.id),
+                        "name": ch.name,
+                        "canSendWelcomeMessage": can_send,
+                    }
+                )
+
+            cfg = self.store.get_guild_config(guild.id)
+            active_welcome = None
+            if cfg is not None:
+                active_welcome = {
+                    "enabled": cfg.enabled,
+                    "channelId": cfg.channel_id,
+                    "welcomeMessage": cfg.welcome_message,
+                    "appliedVersion": cfg.applied_version,
+                }
+
+            member_count = getattr(guild, "member_count", None)
+            if member_count is None:
+                member_count = len(getattr(guild, "members", []))
+
+            guilds_payload.append(
+                {
+                    "id": str(guild.id),
+                    "name": guild.name,
+                    "memberCount": int(member_count or 0),
+                    "channels": channels_payload,
+                    "activeWelcome": active_welcome,
+                }
+            )
+
+        return {
+            "isConnected": is_connected,
+            "botTag": bot_tag,
+            "guilds": guilds_payload,
+        }
+
+    def apply_directive_locally(self, directive: Dict[str, Any]) -> Dict[str, Any]:
+        guild_id_str = str(directive.get("guildId", "")).strip()
+        version = int(directive.get("version", 0))
+        enabled = bool(directive.get("enabled", False))
+        channel_id_str = str(directive.get("channelId", "") or "").strip()
+        welcome_message = str(directive.get("welcomeMessage", "") or "")
+
+        ok, error_reason = self._validate_directive_against_bot(
+            guild_id_str=guild_id_str,
+            enabled=enabled,
+            channel_id_str=channel_id_str,
+            welcome_message=welcome_message,
+        )
+        if not ok:
+            return {
+                "guildId": guild_id_str,
+                "version": version,
+                "success": False,
+                "reason": error_reason,
+            }
+
+        try:
+            self.store.apply_portal_directive(
+                guild_id=guild_id_str,
+                version=version,
+                enabled=enabled,
+                channel_id=channel_id_str,
+                welcome_message=welcome_message if welcome_message.strip() else DEFAULT_WELCOME_MESSAGE,
+            )
+        except Exception as exc:
+            return {
+                "guildId": guild_id_str,
+                "version": version,
+                "success": False,
+                "reason": f"Bot 寫入歡迎設定檔失敗：{type(exc).__name__}",
+            }
+
+        return {
+            "guildId": guild_id_str,
+            "version": version,
+            "success": True,
+            "reason": None,
+        }
+
+    def _validate_directive_against_bot(
+        self,
+        guild_id_str: str,
+        enabled: bool,
+        channel_id_str: str,
+        welcome_message: str,
+    ) -> Tuple[bool, Optional[str]]:
+        if not guild_id_str.isdigit():
+            return False, "無效的目標伺服器 ID。"
+
+        guild = self.bot.get_guild(int(guild_id_str))
+        if guild is None:
+            return False, "Bot 目前不在目標伺服器中，無法套用設定。"
+
+        if not enabled:
+            if len(welcome_message.strip()) > 2000:
+                return False, "歡迎訊息超過 2000 字元上限。"
+            return True, None
+
+        trimmed_msg = welcome_message.strip()
+        if not trimmed_msg:
+            return False, "啟用歡迎訊息時，訊息內容不可為空白。"
+        if len(trimmed_msg) > 2000:
+            return False, "歡迎訊息超過 2000 字元上限。"
+
+        if not channel_id_str.isdigit():
+            return False, "無效的歡迎頻道 ID。"
+
+        channel = guild.get_channel(int(channel_id_str))
+        if channel is None:
+            return False, f"目標伺服器中找不到頻道 ID {channel_id_str}（可能已被刪除）。"
+
+        text_channels = list(getattr(guild, "text_channels", []))
+        if channel not in text_channels and not isinstance(channel, disnake.TextChannel):
+            return False, f"頻道 #{getattr(channel, 'name', channel_id_str)} 不是文字頻道。"
+
+        me = getattr(guild, "me", None)
+        if me is None and getattr(self.bot, "user", None) is not None and hasattr(guild, "get_member"):
+            me = guild.get_member(self.bot.user.id)
+
+        if not self._can_bot_send_in_channel(channel, me):
+            return False, f"Bot 在頻道 #{getattr(channel, 'name', channel_id_str)} ({channel_id_str}) 缺少檢視或發送訊息權限。"
+
+        return True, None
+
+    @staticmethod
+    def _can_bot_send_in_channel(channel: Any, me: Any) -> bool:
+        if me is None or not hasattr(channel, "permissions_for"):
+            return False
+        perms = channel.permissions_for(me)
+        return bool(getattr(perms, "view_channel", False) and getattr(perms, "send_messages", False))
+
+
+def setup(bot):
+    bot.add_cog(PortalSync(bot))

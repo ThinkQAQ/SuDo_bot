@@ -1,0 +1,1342 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Claims;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
+using SuDoBot.Web;
+using SuDoBot.Web.Configuration;
+using SuDoBot.Web.Models;
+using SuDoBot.Web.Services;
+
+var runner = new PortalTestSuite();
+return await runner.RunAllAsync();
+
+internal sealed class FakeTimeProvider : TimeProvider
+{
+    private DateTimeOffset _utcNow = new(2026, 12, 5, 14, 0, 0, TimeSpan.Zero);
+
+    public override DateTimeOffset GetUtcNow() => _utcNow;
+
+    public void Advance(TimeSpan delta) => _utcNow = _utcNow.Add(delta);
+}
+
+internal sealed class FakeDiscordPermissionState
+{
+    public string OwnerUserId { get; set; } = "900000000000000001";
+
+    // userId -> set of guildIds the user currently manages
+    public Dictionary<string, HashSet<string>> UserManagedGuilds { get; } = new(StringComparer.Ordinal);
+
+    // guildId -> (GuildName, Channels)
+    public Dictionary<string, (string Name, List<GuildChannelInfo> Channels)> InstalledGuilds { get; } = new(StringComparer.Ordinal);
+}
+
+internal sealed class FakeDiscordPermissionService(FakeDiscordPermissionState state) : IDiscordPermissionService
+{
+    public bool IsBotOwner(string? userId) =>
+        !string.IsNullOrWhiteSpace(userId) &&
+        string.Equals(userId.Trim(), state.OwnerUserId, StringComparison.Ordinal);
+
+    public Task<IReadOnlyList<ManageableGuildDto>> GetManageableGuildsAsync(
+        UserAuthContext user,
+        CancellationToken ct = default)
+    {
+        if (!user.IsAuthenticated || !state.UserManagedGuilds.TryGetValue(user.UserId, out var allowedSet))
+        {
+            return Task.FromResult<IReadOnlyList<ManageableGuildDto>>([]);
+        }
+
+        var list = new List<ManageableGuildDto>();
+        foreach (var guildId in allowedSet)
+        {
+            if (state.InstalledGuilds.TryGetValue(guildId, out var g))
+            {
+                list.Add(new ManageableGuildDto
+                {
+                    Id = guildId,
+                    Name = g.Name,
+                    RoleLabel = "Administrator"
+                });
+            }
+        }
+
+        return Task.FromResult<IReadOnlyList<ManageableGuildDto>>(
+            list.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToList());
+    }
+
+    public Task<GuildAccessCheckResult> CheckGuildManageAccessAsync(
+        UserAuthContext user,
+        string guildId,
+        CancellationToken ct = default)
+    {
+        if (!user.IsAuthenticated)
+        {
+            return Task.FromResult(new GuildAccessCheckResult(false, guildId, guildId, "尚未登入"));
+        }
+
+        if (!state.InstalledGuilds.TryGetValue(guildId, out var guild))
+        {
+            return Task.FromResult(new GuildAccessCheckResult(false, guildId, guildId, "SuDo_bot 未加入此伺服器"));
+        }
+
+        if (!state.UserManagedGuilds.TryGetValue(user.UserId, out var allowedSet) || !allowedSet.Contains(guildId))
+        {
+            return Task.FromResult(new GuildAccessCheckResult(false, guildId, guild.Name, "您不具備或已失去此伺服器的管理資格"));
+        }
+
+        return Task.FromResult(new GuildAccessCheckResult(true, guildId, guild.Name, null));
+    }
+
+    public Task<IReadOnlyList<GuildChannelInfo>?> TryGetLiveGuildChannelsAsync(
+        string guildId,
+        CancellationToken ct = default)
+    {
+        if (state.InstalledGuilds.TryGetValue(guildId, out var g))
+        {
+            return Task.FromResult<IReadOnlyList<GuildChannelInfo>?>(g.Channels);
+        }
+        return Task.FromResult<IReadOnlyList<GuildChannelInfo>?>(null);
+    }
+
+    public Task<ChannelValidationResult> ValidateWelcomeChannelAsync(
+        string guildId,
+        string channelId,
+        CancellationToken ct = default)
+    {
+        if (!state.InstalledGuilds.TryGetValue(guildId, out var g))
+        {
+            return Task.FromResult(new ChannelValidationResult(false, "找不到目標伺服器"));
+        }
+
+        var ch = g.Channels.FirstOrDefault(c => c.Id == channelId);
+        if (ch is null)
+        {
+            return Task.FromResult(new ChannelValidationResult(false, "指定的頻道不屬於此伺服器或不存在。"));
+        }
+
+        if (!ch.CanSendWelcomeMessage)
+        {
+            return Task.FromResult(new ChannelValidationResult(false, $"Bot 在頻道 #{ch.Name} 缺少發送訊息權限。"));
+        }
+
+        return Task.FromResult(new ChannelValidationResult(true, null));
+    }
+}
+
+internal sealed class TestHeaderAuthHandler(
+    IOptionsMonitor<AuthenticationSchemeOptions> options,
+    ILoggerFactory logger,
+    UrlEncoder encoder)
+    : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
+{
+    public const string SchemeName = "TestHeaderAuth";
+    public const string UserIdHeader = "X-Test-User-Id";
+    public const string UsernameHeader = "X-Test-Username";
+
+    protected override Task<AuthenticateResult> HandleAuthenticateAsync()
+    {
+        if (!Request.Headers.TryGetValue(UserIdHeader, out var uidValues) ||
+            string.IsNullOrWhiteSpace(uidValues.ToString()))
+        {
+            return Task.FromResult(AuthenticateResult.NoResult());
+        }
+
+        var uid = uidValues.ToString().Trim();
+        var uname = Request.Headers.TryGetValue(UsernameHeader, out var un) && !string.IsNullOrWhiteSpace(un.ToString())
+            ? un.ToString().Trim()
+            : $"User_{uid}";
+
+        var claims = new[]
+        {
+            new Claim(ClaimTypes.NameIdentifier, uid),
+            new Claim(ClaimTypes.Name, uname)
+        };
+        var identity = new ClaimsIdentity(claims, SchemeName);
+        var principal = new ClaimsPrincipal(identity);
+        var ticket = new AuthenticationTicket(principal, SchemeName);
+        return Task.FromResult(AuthenticateResult.Success(ticket));
+    }
+}
+
+internal sealed class TestServerHarness : IAsyncDisposable
+{
+    public WebApplication App { get; }
+    public HttpClient Client { get; }
+    public FakeTimeProvider Time { get; }
+    public FakeDiscordPermissionState Perms { get; }
+    public string StateFilePath { get; }
+    public string TempDir { get; }
+    public const string SharedSecret = "aaaaaaaaaaaa";
+
+    private TestServerHarness(
+        WebApplication app,
+        HttpClient client,
+        FakeTimeProvider time,
+        FakeDiscordPermissionState perms,
+        string stateFilePath,
+        string tempDir)
+    {
+        App = app;
+        Client = client;
+        Time = time;
+        Perms = perms;
+        StateFilePath = stateFilePath;
+        TempDir = tempDir;
+    }
+
+    public static async Task<TestServerHarness> StartAsync()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"sudobot_portal_tests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var stateFilePath = Path.Combine(tempDir, "portal-state.json");
+
+        var time = new FakeTimeProvider();
+        var perms = new FakeDiscordPermissionState();
+
+        var overrides = new Dictionary<string, string?>
+        {
+            ["Discord:ClientId"] = "000000000000",
+            ["Discord:ClientSecret"] = "bbbbbbbbbbbb",
+            ["Discord:OwnerId"] = perms.OwnerUserId,
+            ["Discord:BotToken"] = "",
+            ["Portal:SharedSecret"] = SharedSecret,
+            ["Portal:StateFilePath"] = stateFilePath,
+            ["Portal:HeartbeatTimeoutSeconds"] = "30",
+            ["Logging:LogLevel:Default"] = "Error",
+            ["Logging:LogLevel:Microsoft"] = "Error"
+        };
+
+        var app = PortalAppHost.BuildApp(
+            args: ["--urls", "http://127.0.0.1:0"],
+            configOverrides: overrides,
+            configureTestServices: services =>
+            {
+                services.RemoveAll<TimeProvider>();
+                services.AddSingleton<TimeProvider>(time);
+
+                services.RemoveAll<IDiscordPermissionService>();
+                services.AddSingleton(perms);
+                services.AddScoped<IDiscordPermissionService, FakeDiscordPermissionService>();
+
+                services.AddAuthentication(options =>
+                {
+                    options.DefaultAuthenticateScheme = TestHeaderAuthHandler.SchemeName;
+                    options.DefaultChallengeScheme = TestHeaderAuthHandler.SchemeName;
+                })
+                .AddScheme<AuthenticationSchemeOptions, TestHeaderAuthHandler>(TestHeaderAuthHandler.SchemeName, _ => { });
+            },
+            loadDotEnv: false);
+
+        await app.StartAsync();
+        var address = app.Services.GetRequiredService<IServer>()
+            .Features.Get<IServerAddressesFeature>()!
+            .Addresses.First();
+
+        var handler = new HttpClientHandler
+        {
+            UseCookies = true,
+            CookieContainer = new CookieContainer(),
+            AllowAutoRedirect = false
+        };
+        var client = new HttpClient(handler) { BaseAddress = new Uri(address) };
+
+        return new TestServerHarness(app, client, time, perms, stateFilePath, tempDir);
+    }
+
+    public async Task<string> FetchCsrfTokenAsync(string userId)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, "/");
+        req.Headers.Add(TestHeaderAuthHandler.UserIdHeader, userId);
+        using var resp = await Client.SendAsync(req);
+        var html = await resp.Content.ReadAsStringAsync();
+        var match = Regex.Match(html, """<meta\s+name="csrf-token"\s+content="([^"]+)"\s*/>""");
+        if (!match.Success)
+        {
+            throw new InvalidOperationException($"CSRF token meta tag not found in HTML (HTTP {(int)resp.StatusCode}).");
+        }
+        return WebUtility.HtmlDecode(match.Groups[1].Value);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        Client.Dispose();
+        await App.StopAsync();
+        await App.DisposeAsync();
+        if (Directory.Exists(TempDir))
+        {
+            try { Directory.Delete(TempDir, recursive: true); } catch { /* ignore */ }
+        }
+    }
+}
+
+internal sealed class PortalTestSuite
+{
+    private int _passed;
+    private int _failed;
+
+    public async Task<int> RunAllAsync()
+    {
+        Console.WriteLine("Running SuDoBot.Web automated tests...");
+
+        await RunTestAsync("AC4_Unauthenticated_And_NoQualification_Access_Denied", TestUnauthenticatedAndGeneralUserAsync);
+        await RunTestAsync("AC1_AC2_ServerAdmin_Isolation_And_OwnerRejection", TestServerAdminIsolationAndOwnerRejectionAsync);
+        await RunTestAsync("AC3_DualQualification_ModeSwitch_NoExtraPrivilege", TestDualQualificationAndModeSwitchAsync);
+        await RunTestAsync("AC4_RevokedGuildPermission_ImmediatelyRejected", TestLiveRevocationRejectedAsync);
+        await RunTestAsync("AC5_AC6_VersionedApply_Disable_InvalidChannel_And_BotFailureRollback", TestVersionedApplyAndFailureRollbackAsync);
+        await RunTestAsync("AC7_OwnerDashboard_States_Timeout_CorruptFile_And_ReadOnly", TestOwnerDashboardStatesAndReadOnlyAsync);
+        await RunTestAsync("Security_InternalBotEndpoints_RequireSharedSecret", TestInternalBotSecretEnforcementAsync);
+        await RunTestAsync("DiscordApiPermissionService_LivePermissions_And_ChannelOverwrites", TestDiscordApiPermissionServiceAsync);
+        await RunTestAsync("Regression_SelectAThenB_LateAResponseIgnored_And_SaveDisabledWhileLoading", TestSelectAThenBOutOfOrderResponseRaceAsync);
+
+        Console.WriteLine($"Summary: {_passed} passed, {_failed} failed.");
+        return _failed == 0 ? 0 : 1;
+    }
+
+    private async Task RunTestAsync(string name, Func<Task> test)
+    {
+        try
+        {
+            await test();
+            _passed++;
+            Console.WriteLine($"  [PASS] {name}");
+        }
+        catch (Exception ex)
+        {
+            _failed++;
+            Console.WriteLine($"  [FAIL] {name}: {ex.Message}");
+            Console.WriteLine(ex);
+        }
+    }
+
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition)
+        {
+            throw new InvalidOperationException($"Assertion failed: {message}");
+        }
+    }
+
+    private static async Task SeedTwoGuildsAsync(TestServerHarness h)
+    {
+        h.Perms.InstalledGuilds["1001"] = ("Alpha Server", [
+            new GuildChannelInfo { Id = "1101", Name = "welcome", CanSendWelcomeMessage = true },
+            new GuildChannelInfo { Id = "1102", Name = "general", CanSendWelcomeMessage = true },
+            new GuildChannelInfo { Id = "1103", Name = "announcements-readonly", CanSendWelcomeMessage = false }
+        ]);
+        h.Perms.InstalledGuilds["2002"] = ("Beta Server", [
+            new GuildChannelInfo { Id = "2201", Name = "lobby", CanSendWelcomeMessage = true }
+        ]);
+
+        using var syncReq = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/sync");
+        syncReq.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+        syncReq.Content = JsonContent.Create(new BotSyncRequest
+        {
+            IsConnected = true,
+            BotTag = "SuDo_bot#0001",
+            Guilds =
+            [
+                new BotGuildSnapshot
+                {
+                    Id = "1001",
+                    Name = "Alpha Server",
+                    MemberCount = 42,
+                    Channels = h.Perms.InstalledGuilds["1001"].Channels,
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = true,
+                        ChannelId = "1101",
+                        WelcomeMessage = "Welcome {user}!"
+                    }
+                },
+                new BotGuildSnapshot
+                {
+                    Id = "2002",
+                    Name = "Beta Server",
+                    MemberCount = 18,
+                    Channels = h.Perms.InstalledGuilds["2002"].Channels,
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = true,
+                        ChannelId = "2201",
+                        WelcomeMessage = "Welcome to Beta, {user}!"
+                    }
+                }
+            ]
+        });
+        using var resp = await h.Client.SendAsync(syncReq);
+        Assert(resp.StatusCode == HttpStatusCode.OK, "Initial bot sync must succeed");
+    }
+
+    private async Task TestUnauthenticatedAndGeneralUserAsync()
+    {
+        await using var h = await TestServerHarness.StartAsync();
+        await SeedTwoGuildsAsync(h);
+
+        // Unauthenticated landing page shows login button, not guild info
+        var landing = await h.Client.GetAsync("/");
+        var landingHtml = await landing.Content.ReadAsStringAsync();
+        Assert(landing.StatusCode == HttpStatusCode.OK, "Landing should return 200");
+        Assert(landingHtml.Contains("使用 Discord 帳號登入"), "Landing should prompt Discord login");
+        Assert(!landingHtml.Contains("Alpha Server"), "Landing must not leak guild names");
+
+        // Unauthenticated API endpoints return 401
+        Assert((await h.Client.GetAsync("/api/me")).StatusCode == HttpStatusCode.Unauthorized, "/api/me 401");
+        Assert((await h.Client.GetAsync("/api/owner/dashboard")).StatusCode == HttpStatusCode.Unauthorized, "/api/owner/dashboard 401");
+        Assert((await h.Client.GetAsync("/api/guilds")).StatusCode == HttpStatusCode.Unauthorized, "/api/guilds 401");
+        Assert((await h.Client.GetAsync("/api/guilds/1001/welcome")).StatusCode == HttpStatusCode.Unauthorized, "GET welcome 401");
+
+        using var putUnauth = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/welcome")
+        {
+            Content = JsonContent.Create(new SaveWelcomeSettingRequest
+            {
+                Enabled = true,
+                ChannelId = "1102",
+                WelcomeMessage = "Hacked"
+            })
+        };
+        Assert((await h.Client.SendAsync(putUnauth)).StatusCode == HttpStatusCode.Unauthorized, "PUT welcome 401");
+
+        // Logged-in general user with no server permissions and not owner
+        const string generalUser = "300000000000000009";
+        using var homeReq = new HttpRequestMessage(HttpMethod.Get, "/");
+        homeReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, generalUser);
+        using var homeResp = await h.Client.SendAsync(homeReq);
+        var homeHtml = await homeResp.Content.ReadAsStringAsync();
+        Assert(homeHtml.Contains("無可管理的伺服器或權限不足"), "General user should see insufficient permission message");
+
+        using var ownerReq = new HttpRequestMessage(HttpMethod.Get, "/api/owner/dashboard");
+        ownerReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, generalUser);
+        Assert((await h.Client.SendAsync(ownerReq)).StatusCode == HttpStatusCode.Forbidden, "General user denied owner API");
+    }
+
+    private async Task TestServerAdminIsolationAndOwnerRejectionAsync()
+    {
+        await using var h = await TestServerHarness.StartAsync();
+        await SeedTwoGuildsAsync(h);
+
+        const string adminA = "400000000000000001";
+        h.Perms.UserManagedGuilds[adminA] = ["1001"]; // Only manages Alpha Server (1001)
+
+        var csrf = await h.FetchCsrfTokenAsync(adminA);
+
+        // 1. Direct request to owner UI and owner API must be rejected with 403
+        using (var ownerUiReq = new HttpRequestMessage(HttpMethod.Get, "/?mode=owner"))
+        {
+            ownerUiReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var ownerUiResp = await h.Client.SendAsync(ownerUiReq);
+            Assert(ownerUiResp.StatusCode == HttpStatusCode.Forbidden, "Non-owner requesting /?mode=owner must get 403");
+        }
+        using (var ownerApiReq = new HttpRequestMessage(HttpMethod.Get, "/api/owner/dashboard"))
+        {
+            ownerApiReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var ownerApiResp = await h.Client.SendAsync(ownerApiReq);
+            Assert(ownerApiResp.StatusCode == HttpStatusCode.Forbidden, "Non-owner requesting /api/owner/dashboard must get 403");
+        }
+
+        // 2. Guild list only includes Alpha Server (1001), NOT Beta Server (2002)
+        using (var guildsReq = new HttpRequestMessage(HttpMethod.Get, "/api/guilds"))
+        {
+            guildsReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var guildsResp = await h.Client.SendAsync(guildsReq);
+            var doc = await JsonDocument.ParseAsync(await guildsResp.Content.ReadAsStreamAsync());
+            var arr = doc.RootElement.GetProperty("guilds");
+            Assert(arr.GetArrayLength() == 1, "Only 1 manageable guild should be listed");
+            Assert(arr[0].GetProperty("id").GetString() == "1001", "Listed guild must be 1001");
+        }
+
+        // 3. Direct GET & PUT to Beta Server (2002) are rejected with 403 and preserve Beta's original settings
+        using (var getBeta = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/2002/welcome"))
+        {
+            getBeta.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            Assert((await h.Client.SendAsync(getBeta)).StatusCode == HttpStatusCode.Forbidden, "GET Beta must be 403");
+        }
+
+        using (var putBeta = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/2002/welcome"))
+        {
+            putBeta.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putBeta.Headers.Add("RequestVerificationToken", csrf);
+            putBeta.Content = JsonContent.Create(new SaveWelcomeSettingRequest
+            {
+                Enabled = true,
+                ChannelId = "2201",
+                WelcomeMessage = "Unauthorized overwrite!"
+            });
+            Assert((await h.Client.SendAsync(putBeta)).StatusCode == HttpStatusCode.Forbidden, "PUT Beta must be 403");
+        }
+
+        // Verify Beta's data is untouched by granting another user adminB access to 2002 and checking
+        const string adminB = "400000000000000002";
+        h.Perms.UserManagedGuilds[adminB] = ["2002"];
+        using (var checkBeta = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/2002/welcome"))
+        {
+            checkBeta.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminB);
+            var betaView = await (await h.Client.SendAsync(checkBeta)).Content.ReadFromJsonAsync<GuildWelcomeViewDto>();
+            Assert(betaView?.AppliedConfig?.WelcomeMessage == "Welcome to Beta, {user}!", "Beta welcome message must remain original");
+            Assert(betaView?.AppliedConfig?.ChannelId == "2201", "Beta welcome channel must remain 2201");
+        }
+    }
+
+    private async Task TestDualQualificationAndModeSwitchAsync()
+    {
+        await using var h = await TestServerHarness.StartAsync();
+        await SeedTwoGuildsAsync(h);
+
+        var ownerId = h.Perms.OwnerUserId;
+        // Owner manages ONLY Guild A (1001), NOT Guild B (2002)
+        h.Perms.UserManagedGuilds[ownerId] = ["1001"];
+
+        var csrf = await h.FetchCsrfTokenAsync(ownerId);
+
+        // Both modes render 200 and contain mode switch links
+        using (var serverModeReq = new HttpRequestMessage(HttpMethod.Get, "/?mode=server"))
+        {
+            serverModeReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerId);
+            var resp = await h.Client.SendAsync(serverModeReq);
+            var html = await resp.Content.ReadAsStringAsync();
+            Assert(resp.StatusCode == HttpStatusCode.OK, "Server mode should return 200");
+            Assert(html.Contains("?mode=owner"), "Dual-role user should see mode switch link to owner");
+        }
+
+        using (var ownerModeReq = new HttpRequestMessage(HttpMethod.Get, "/?mode=owner"))
+        {
+            ownerModeReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerId);
+            var resp = await h.Client.SendAsync(ownerModeReq);
+            var html = await resp.Content.ReadAsStringAsync();
+            Assert(resp.StatusCode == HttpStatusCode.OK, "Owner mode should return 200");
+            Assert(html.Contains("?mode=server"), "Dual-role user should see mode switch link to server");
+        }
+
+        // Switching mode / being Bot Owner does NOT grant access to Guild B (2002)
+        using (var getBeta = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/2002/welcome"))
+        {
+            getBeta.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerId);
+            Assert((await h.Client.SendAsync(getBeta)).StatusCode == HttpStatusCode.Forbidden, "Bot owner without Guild B admin must get 403 on Guild B");
+        }
+        using (var putBeta = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/2002/welcome"))
+        {
+            putBeta.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerId);
+            putBeta.Headers.Add("RequestVerificationToken", csrf);
+            putBeta.Content = JsonContent.Create(new SaveWelcomeSettingRequest
+            {
+                Enabled = true,
+                ChannelId = "2201",
+                WelcomeMessage = "Owner bypass attempt"
+            });
+            Assert((await h.Client.SendAsync(putBeta)).StatusCode == HttpStatusCode.Forbidden, "Bot owner without Guild B admin must get 403 on PUT Guild B");
+        }
+    }
+
+    private async Task TestLiveRevocationRejectedAsync()
+    {
+        await using var h = await TestServerHarness.StartAsync();
+        await SeedTwoGuildsAsync(h);
+
+        const string tempAdmin = "500000000000000001";
+        h.Perms.UserManagedGuilds[tempAdmin] = ["1001"];
+        var csrf = await h.FetchCsrfTokenAsync(tempAdmin);
+
+        using (var okGet = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/welcome"))
+        {
+            okGet.Headers.Add(TestHeaderAuthHandler.UserIdHeader, tempAdmin);
+            Assert((await h.Client.SendAsync(okGet)).StatusCode == HttpStatusCode.OK, "Initial GET while admin succeeds");
+        }
+
+        // Revoke Administrator permission on Guild A while user session is still active
+        h.Perms.UserManagedGuilds[tempAdmin].Clear();
+
+        using (var deniedGet = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/welcome"))
+        {
+            deniedGet.Headers.Add(TestHeaderAuthHandler.UserIdHeader, tempAdmin);
+            Assert((await h.Client.SendAsync(deniedGet)).StatusCode == HttpStatusCode.Forbidden, "GET after permission loss must be 403");
+        }
+
+        using (var deniedPut = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/welcome"))
+        {
+            deniedPut.Headers.Add(TestHeaderAuthHandler.UserIdHeader, tempAdmin);
+            deniedPut.Headers.Add("RequestVerificationToken", csrf);
+            deniedPut.Content = JsonContent.Create(new SaveWelcomeSettingRequest
+            {
+                Enabled = true,
+                ChannelId = "1102",
+                WelcomeMessage = "After revocation"
+            });
+            Assert((await h.Client.SendAsync(deniedPut)).StatusCode == HttpStatusCode.Forbidden, "PUT after permission loss must be 403");
+        }
+    }
+
+    private async Task TestVersionedApplyAndFailureRollbackAsync()
+    {
+        await using var h = await TestServerHarness.StartAsync();
+        await SeedTwoGuildsAsync(h);
+
+        const string adminA = "600000000000000001";
+        h.Perms.UserManagedGuilds[adminA] = ["1001"];
+        var csrf = await h.FetchCsrfTokenAsync(adminA);
+
+        // Check channel list only exposes sendable channels (1101, 1102) and NOT readonly 1103
+        using (var initialGet = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/welcome"))
+        {
+            initialGet.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var initialView = await (await h.Client.SendAsync(initialGet)).Content.ReadFromJsonAsync<GuildWelcomeViewDto>();
+            Assert(initialView!.SendableChannels.Count == 2, "Only 2 sendable channels should be returned");
+            Assert(initialView.SendableChannels.All(c => c.Id != "1103"), "Readonly channel 1103 must be excluded");
+            Assert(initialView.CurrentStatusText == "已套用", "Seeded config should show 已套用");
+        }
+
+        // Save valid new setting -> status becomes 等待套用 (v2), while AppliedConfig stays v1!
+        GuildWelcomeViewDto? pendingView;
+        using (var putValid = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/welcome"))
+        {
+            putValid.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putValid.Headers.Add("RequestVerificationToken", csrf);
+            putValid.Content = JsonContent.Create(new SaveWelcomeSettingRequest
+            {
+                Enabled = true,
+                ChannelId = "1102",
+                WelcomeMessage = "嗨 {user}，歡迎來到 {server}！"
+            });
+            var resp = await h.Client.SendAsync(putValid);
+            Assert(resp.StatusCode == HttpStatusCode.OK, "Valid save returns 200");
+            pendingView = await resp.Content.ReadFromJsonAsync<GuildWelcomeViewDto>();
+        }
+
+        Assert(pendingView!.CurrentStatusText == "等待套用", "Must show 等待套用 before Bot confirms");
+        Assert(pendingView.LatestAttempt?.Version == 2, "New attempt version is 2");
+        Assert(pendingView.AppliedConfig?.Version == 1, "AppliedConfig must remain v1 until Bot confirms");
+        Assert(pendingView.AppliedConfig?.ChannelId == "1101", "AppliedConfig channel still 1101");
+
+        // Bot sync fetches pending v2 directive and confirms ACK success
+        using (var syncReq = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/sync"))
+        {
+            syncReq.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            syncReq.Content = JsonContent.Create(new BotSyncRequest
+            {
+                IsConnected = true,
+                Guilds = [new BotGuildSnapshot { Id = "1001", Name = "Alpha Server", Channels = h.Perms.InstalledGuilds["1001"].Channels }]
+            });
+            var syncResp = await (await h.Client.SendAsync(syncReq)).Content.ReadFromJsonAsync<BotSyncResponse>();
+            Assert(syncResp!.PendingDirectives.Count == 1, "Bot receives 1 pending directive");
+            Assert(syncResp.PendingDirectives[0].Version == 2, "Pending directive version is 2");
+        }
+
+        using (var ackReq = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/ack"))
+        {
+            ackReq.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            ackReq.Content = JsonContent.Create(new BotAckRequest
+            {
+                GuildId = "1001",
+                Version = 2,
+                Success = true
+            });
+            Assert((await h.Client.SendAsync(ackReq)).StatusCode == HttpStatusCode.OK, "Bot ack returns 200");
+        }
+
+        // Now status is 已套用 and AppliedConfig is v2!
+        using (var afterAckGet = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/welcome"))
+        {
+            afterAckGet.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var appliedView = await (await h.Client.SendAsync(afterAckGet)).Content.ReadFromJsonAsync<GuildWelcomeViewDto>();
+            Assert(appliedView!.CurrentStatusText == "已套用", "Status becomes 已套用 after Bot confirms");
+            Assert(appliedView.AppliedConfig?.Version == 2, "AppliedConfig promoted to v2");
+            Assert(appliedView.AppliedConfig?.ChannelId == "1102", "AppliedConfig channel updated to 1102");
+        }
+
+        // Test Criterion 6A: Invalid / non-sendable channel rejected by backend on save, AppliedConfig stays v2
+        using (var putInvalidCh = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/welcome"))
+        {
+            putInvalidCh.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putInvalidCh.Headers.Add("RequestVerificationToken", csrf);
+            putInvalidCh.Content = JsonContent.Create(new SaveWelcomeSettingRequest
+            {
+                Enabled = true,
+                ChannelId = "1103", // Bot lacks send permission!
+                WelcomeMessage = "Should be rejected"
+            });
+            var resp = await h.Client.SendAsync(putInvalidCh);
+            Assert(resp.StatusCode == HttpStatusCode.BadRequest, "Readonly channel must be rejected with 400");
+        }
+
+        // Test Criterion 6B: Valid save (v3) followed by Bot apply failure -> 套用失敗 + reason, AppliedConfig stays v2!
+        using (var putV3 = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/welcome"))
+        {
+            putV3.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putV3.Headers.Add("RequestVerificationToken", csrf);
+            putV3.Content = JsonContent.Create(new SaveWelcomeSettingRequest
+            {
+                Enabled = true,
+                ChannelId = "1101",
+                WelcomeMessage = "Attempt v3 before channel deleted"
+            });
+            Assert((await h.Client.SendAsync(putV3)).StatusCode == HttpStatusCode.OK, "v3 queued");
+        }
+
+        using (var failAck = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/ack"))
+        {
+            failAck.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            failAck.Content = JsonContent.Create(new BotAckRequest
+            {
+                GuildId = "1001",
+                Version = 3,
+                Success = false,
+                Reason = "目標伺服器中找不到頻道 ID 1101（可能已被刪除）。"
+            });
+            Assert((await h.Client.SendAsync(failAck)).StatusCode == HttpStatusCode.OK, "Failure ack accepted");
+        }
+
+        // Simulate subsequent Bot heartbeat reporting v2 still active — must NOT erase Failed banner!
+        using (var nextSync = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/sync"))
+        {
+            nextSync.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            nextSync.Content = JsonContent.Create(new BotSyncRequest
+            {
+                IsConnected = true,
+                Guilds =
+                [
+                    new BotGuildSnapshot
+                    {
+                        Id = "1001",
+                        Name = "Alpha Server",
+                        Channels = h.Perms.InstalledGuilds["1001"].Channels,
+                        ActiveWelcome = new InitialWelcomeSeed
+                        {
+                            Enabled = true,
+                            ChannelId = "1102",
+                            WelcomeMessage = "嗨 {user}，歡迎來到 {server}！",
+                            AppliedVersion = 2
+                        }
+                    }
+                ]
+            });
+            await h.Client.SendAsync(nextSync);
+        }
+
+        using (var failedGet = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/welcome"))
+        {
+            failedGet.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var failedView = await (await h.Client.SendAsync(failedGet)).Content.ReadFromJsonAsync<GuildWelcomeViewDto>();
+            Assert(failedView!.CurrentStatusText == "套用失敗", "Must still show 套用失敗 after heartbeat");
+            Assert(failedView.LatestAttempt?.FailureReason?.Contains("1101") == true, "Failure reason must be preserved");
+            Assert(failedView.AppliedConfig?.Version == 2, "Previous working v2 must remain active");
+            Assert(failedView.AppliedConfig?.ChannelId == "1102", "Previous working channel 1102 must remain active");
+        }
+
+        // Test disabling welcome message (v4: Enabled = false) -> 等待套用 -> Bot ACK -> 已套用
+        using (var putDisable = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/welcome"))
+        {
+            putDisable.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putDisable.Headers.Add("RequestVerificationToken", csrf);
+            putDisable.Content = JsonContent.Create(new SaveWelcomeSettingRequest
+            {
+                Enabled = false,
+                ChannelId = "",
+                WelcomeMessage = "嗨 {user}，歡迎來到 {server}！"
+            });
+            var resp = await h.Client.SendAsync(putDisable);
+            Assert(resp.StatusCode == HttpStatusCode.OK, "Disabling welcome setting should succeed");
+            var disablePending = await resp.Content.ReadFromJsonAsync<GuildWelcomeViewDto>();
+            Assert(disablePending!.CurrentStatusText == "等待套用", "Disable shows 等待套用");
+            Assert(disablePending.LatestAttempt?.Version == 4, "Disable attempt is v4");
+        }
+
+        using (var ackDisable = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/ack"))
+        {
+            ackDisable.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            ackDisable.Content = JsonContent.Create(new BotAckRequest { GuildId = "1001", Version = 4, Success = true });
+            await h.Client.SendAsync(ackDisable);
+        }
+
+        using (var disabledGet = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/welcome"))
+        {
+            disabledGet.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var disabledView = await (await h.Client.SendAsync(disabledGet)).Content.ReadFromJsonAsync<GuildWelcomeViewDto>();
+            Assert(disabledView!.CurrentStatusText == "已套用", "Disable confirmed as 已套用");
+            Assert(disabledView.AppliedConfig?.Enabled == false, "AppliedConfig.Enabled is now false");
+        }
+    }
+
+    private async Task TestOwnerDashboardStatesAndReadOnlyAsync()
+    {
+        await using var h = await TestServerHarness.StartAsync();
+        var ownerId = h.Perms.OwnerUserId;
+
+        // 1. Before any Bot sync: status = 未知, lastHeartbeat = 尚未回報
+        using (var req1 = new HttpRequestMessage(HttpMethod.Get, "/api/owner/dashboard"))
+        {
+            req1.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerId);
+            var d1 = await (await h.Client.SendAsync(req1)).Content.ReadFromJsonAsync<OwnerDashboardDto>();
+            Assert(d1!.ConnectionStatus == "未知", "Before sync ConnectionStatus must be 未知");
+            Assert(d1.LastHeartbeatDisplay == "尚未回報", "Before sync LastHeartbeatDisplay must be 尚未回報");
+            Assert(d1.ReadOnly, "Dashboard must be marked ReadOnly");
+        }
+
+        // 2. After Bot sync + failure record: status = 已連線, guilds = 2, failure entry visible
+        await SeedTwoGuildsAsync(h);
+        const string adminA = "700000000000000001";
+        h.Perms.UserManagedGuilds[adminA] = ["1001"];
+        var csrf = await h.FetchCsrfTokenAsync(adminA);
+
+        using (var putBad = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/welcome"))
+        {
+            putBad.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putBad.Headers.Add("RequestVerificationToken", csrf);
+            putBad.Content = JsonContent.Create(new SaveWelcomeSettingRequest
+            {
+                Enabled = true,
+                ChannelId = "9999999",
+                WelcomeMessage = "Invalid channel test"
+            });
+            await h.Client.SendAsync(putBad);
+        }
+
+        using (var req2 = new HttpRequestMessage(HttpMethod.Get, "/api/owner/dashboard"))
+        {
+            req2.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerId);
+            var d2 = await (await h.Client.SendAsync(req2)).Content.ReadFromJsonAsync<OwnerDashboardDto>();
+            Assert(d2!.ConnectionStatus == "已連線", "After connected sync status must be 已連線");
+            Assert(d2.LastHeartbeatDisplay != "尚未回報", "LastHeartbeatDisplay must show timestamp");
+            Assert(d2.JoinedGuilds.Count == 2, "JoinedGuilds should contain 2 guilds");
+            Assert(d2.RecentFailures.Count == 1, "RecentFailures should contain recorded failure");
+            Assert(d2.RecentFailures[0].GuildId == "1001", "Failure entry records target guild");
+            Assert(!string.IsNullOrWhiteSpace(d2.RecentFailures[0].Reason), "Failure entry records diagnostic reason");
+        }
+
+        // 3. Heartbeat timeout (> 30s) -> status becomes 未知
+        h.Time.Advance(TimeSpan.FromSeconds(35));
+        using (var req3 = new HttpRequestMessage(HttpMethod.Get, "/api/owner/dashboard"))
+        {
+            req3.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerId);
+            var d3 = await (await h.Client.SendAsync(req3)).Content.ReadFromJsonAsync<OwnerDashboardDto>();
+            Assert(d3!.ConnectionStatus == "未知", "Stale heartbeat must transition ConnectionStatus to 未知");
+        }
+
+        // 4. Bot reports IsConnected = false -> status = 離線
+        using (var offlineSync = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/sync"))
+        {
+            offlineSync.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            offlineSync.Content = JsonContent.Create(new BotSyncRequest { IsConnected = false, Guilds = [] });
+            await h.Client.SendAsync(offlineSync);
+        }
+        using (var req4 = new HttpRequestMessage(HttpMethod.Get, "/api/owner/dashboard"))
+        {
+            req4.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerId);
+            var d4 = await (await h.Client.SendAsync(req4)).Content.ReadFromJsonAsync<OwnerDashboardDto>();
+            Assert(d4!.ConnectionStatus == "離線", "Explicit disconnected sync must show 離線");
+        }
+
+        // 5. Read-only enforcement: POST/PUT/DELETE to /api/owner/dashboard return 405
+        foreach (var method in new[] { HttpMethod.Post, HttpMethod.Put, HttpMethod.Delete })
+        {
+            using var mutReq = new HttpRequestMessage(method, "/api/owner/dashboard");
+            mutReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerId);
+            Assert((await h.Client.SendAsync(mutReq)).StatusCode == HttpStatusCode.MethodNotAllowed, $"{method} /api/owner/dashboard must be 405");
+        }
+
+        // 6. Corrupt state file -> graceful fallback to 未知 / 尚未回報
+        await File.WriteAllTextAsync(h.StateFilePath, "{corrupted-json", Encoding.UTF8);
+        using (var req5 = new HttpRequestMessage(HttpMethod.Get, "/api/owner/dashboard"))
+        {
+            req5.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerId);
+            var d5 = await (await h.Client.SendAsync(req5)).Content.ReadFromJsonAsync<OwnerDashboardDto>();
+            Assert(d5!.ConnectionStatus == "未知", "Corrupt state file must degrade gracefully to 未知");
+            Assert(d5.LastHeartbeatDisplay == "尚未回報", "Corrupt state file must degrade gracefully to 尚未回報");
+        }
+    }
+
+    private async Task TestInternalBotSecretEnforcementAsync()
+    {
+        await using var h = await TestServerHarness.StartAsync();
+
+        // Missing secret
+        var r1 = await h.Client.PostAsJsonAsync("/internal/bot/sync", new BotSyncRequest { IsConnected = true });
+        Assert(r1.StatusCode == HttpStatusCode.Unauthorized, "Sync without secret must return 401");
+
+        // Wrong secret
+        using var r2Req = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/ack");
+        r2Req.Headers.Add(PortalAppHost.BotSecretHeaderName, "wrong-secret");
+        r2Req.Content = JsonContent.Create(new BotAckRequest { GuildId = "1001", Version = 1, Success = true });
+        var r2 = await h.Client.SendAsync(r2Req);
+        Assert(r2.StatusCode == HttpStatusCode.Unauthorized, "Ack with wrong secret must return 401");
+    }
+
+    private async Task TestDiscordApiPermissionServiceAsync()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"sudobot_perm_test_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var mockHandler = new MockDiscordApiHandler();
+            var factory = new SingleClientFactory(new HttpClient(mockHandler));
+
+            var env = new MinimalHostEnv(tempDir);
+            var store = new PortalStateStore(
+                Options.Create(new PortalRuntimeOptions { StateFilePath = Path.Combine(tempDir, "state.json") }),
+                env,
+                new FakeTimeProvider(),
+                LoggerFactory.Create(_ => { }).CreateLogger<PortalStateStore>());
+
+            var svc = new DiscordApiPermissionService(
+                factory,
+                store,
+                Options.Create(new DiscordOptions
+                {
+                    OwnerId = "999",
+                    BotToken = "cccccccccccc",
+                    ApiBaseUrl = "https://discord.test/api/v10"
+                }),
+                LoggerFactory.Create(_ => { }).CreateLogger<DiscordApiPermissionService>());
+
+            // Guild Owner allowed
+            var ownerCheck = await svc.CheckGuildManageAccessAsync(new UserAuthContext(true, "101", "OwnerUser", null), "5000");
+            Assert(ownerCheck.Allowed, "Guild owner must be allowed");
+
+            // Role with Administrator (0x8) allowed
+            var adminCheck = await svc.CheckGuildManageAccessAsync(new UserAuthContext(true, "102", "AdminUser", null), "5000");
+            Assert(adminCheck.Allowed, "Administrator role member must be allowed");
+
+            // Regular member without Administrator denied
+            var regularCheck = await svc.CheckGuildManageAccessAsync(new UserAuthContext(true, "103", "RegularUser", null), "5000");
+            Assert(!regularCheck.Allowed, "Regular member without Administrator must be denied");
+
+            // Channel permission overwrite evaluation:
+            // ch 6001: Bot can view+send -> true
+            // ch 6002: @everyone denies send_messages, Bot has no allow -> false
+            // ch 6003: @everyone denies send_messages, Bot role allows send_messages -> true
+            var channels = await svc.TryGetLiveGuildChannelsAsync("5000")
+                ?? throw new InvalidOperationException("channels should not be null");
+            Assert(channels.Count == 3, "Should parse 3 text channels (excluding voice)");
+            Assert(channels.Single(c => c.Id == "6001").CanSendWelcomeMessage, "ch 6001 sendable");
+            Assert(!channels.Single(c => c.Id == "6002").CanSendWelcomeMessage, "ch 6002 denied by @everyone overwrite");
+            Assert(channels.Single(c => c.Id == "6003").CanSendWelcomeMessage, "ch 6003 re-allowed by Bot role overwrite");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { /* ignore */ }
+        }
+    }
+
+    private async Task TestSelectAThenBOutOfOrderResponseRaceAsync()
+    {
+        await using var h = await TestServerHarness.StartAsync();
+        await SeedTwoGuildsAsync(h);
+
+        const string dualGuildAdmin = "800000000000000001";
+        h.Perms.UserManagedGuilds[dualGuildAdmin] = ["1001", "2002"];
+
+        string pageHtml;
+        using (var pageReq = new HttpRequestMessage(HttpMethod.Get, "/?mode=server"))
+        {
+            pageReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, dualGuildAdmin);
+            using var pageResp = await h.Client.SendAsync(pageReq);
+            Assert(pageResp.StatusCode == HttpStatusCode.OK, "Server portal page must return 200");
+            pageHtml = await pageResp.Content.ReadAsStringAsync();
+        }
+
+        var csrfMatch = Regex.Match(pageHtml, """<meta\s+name="csrf-token"\s+content="([^"]+)"\s*/>""");
+        Assert(csrfMatch.Success, "CSRF meta tag must exist");
+        var csrfToken = WebUtility.HtmlDecode(csrfMatch.Groups[1].Value);
+
+        // Extract antiforgery cookie from HttpClientHandler so Node's live PUT carries matching cookie + token
+        var serverUri = h.Client.BaseAddress!;
+        var cookieHeader = string.Join(
+            "; ",
+            ((HttpClientHandler)GetFieldHandler(h)).CookieContainer
+                .GetCookies(serverUri)
+                .Cast<Cookie>()
+                .Select(c => $"{c.Name}={c.Value}"));
+
+        var scriptMatch = Regex.Match(pageHtml, @"<script>\s*([\s\S]*?)\s*</script>", RegexOptions.RightToLeft);
+        Assert(scriptMatch.Success, "Portal inline script must exist in rendered HTML");
+        var portalScript = scriptMatch.Groups[1].Value;
+
+        var saveBtnInitiallyDisabled = Regex.IsMatch(
+            pageHtml,
+            @"<button[^>]*id=""save-welcome-btn""[^>]*\bdisabled\b",
+            RegexOptions.IgnoreCase);
+
+        var harnessJs = $$"""
+            const baseUrl = {{JsonSerializer.Serialize(serverUri.ToString().TrimEnd('/'))}};
+            const authUserId = {{JsonSerializer.Serialize(dualGuildAdmin)}};
+            const csrfTokenValue = {{JsonSerializer.Serialize(csrfToken)}};
+            const cookieHeader = {{JsonSerializer.Serialize(cookieHeader)}};
+            const initialSaveDisabledAttr = {{(saveBtnInitiallyDisabled ? "true" : "false")}};
+
+            class MockElement {
+              constructor(tagName, id = '') {
+                this.tagName = tagName.toUpperCase();
+                this.id = id;
+                this.className = '';
+                this.textContent = '';
+                this._value = '';
+                this.checked = false;
+                this.disabled = false;
+                this.style = { opacity: '1' };
+                this.children = [];
+                this._listeners = new Map();
+                this._attrs = new Map();
+                const self = this;
+                this.classList = {
+                  add(...tokens) {
+                    const set = new Set(self.className.split(/\s+/).filter(Boolean));
+                    for (const t of tokens) set.add(t);
+                    self.className = [...set].join(' ');
+                  },
+                  remove(...tokens) {
+                    const set = new Set(self.className.split(/\s+/).filter(Boolean));
+                    for (const t of tokens) set.delete(t);
+                    self.className = [...set].join(' ');
+                  },
+                  contains(token) {
+                    return self.className.split(/\s+/).filter(Boolean).includes(token);
+                  }
+                };
+              }
+              set innerHTML(val) {
+                this._innerHTML = String(val);
+                if (val === '') this.children = [];
+              }
+              get innerHTML() { return this._innerHTML || ''; }
+              get value() {
+                if (this.tagName === 'SELECT') {
+                  if (this.children.some(c => c.value === this._value)) return this._value;
+                  return this.children.length > 0 ? this.children[0].value : '';
+                }
+                return this._value;
+              }
+              set value(v) {
+                this._value = String(v ?? '');
+              }
+              appendChild(child) {
+                this.children.push(child);
+                if (this.tagName === 'SELECT' && this.children.length === 1 && this._value === '') {
+                  this._value = child.value;
+                }
+                return child;
+              }
+              setAttribute(k, v) { this._attrs.set(k, String(v)); }
+              getAttribute(k) { return this._attrs.get(k) ?? null; }
+              addEventListener(type, fn) {
+                if (!this._listeners.has(type)) this._listeners.set(type, []);
+                this._listeners.get(type).push(fn);
+              }
+              async dispatchAsync(type) {
+                const list = this._listeners.get(type) || [];
+                const ev = { type, preventDefault() {} };
+                for (const fn of list) {
+                  await fn(ev);
+                }
+              }
+            }
+
+            const elements = new Map();
+            function reg(tag, id, init) {
+              const el = new MockElement(tag, id);
+              if (init) init(el);
+              elements.set(id, el);
+              return el;
+            }
+
+            const guildSelect = reg('select', 'guild-select', el => {
+              const o0 = new MockElement('option'); o0.value = ''; el.appendChild(o0);
+              const oA = new MockElement('option'); oA.value = '1001'; el.appendChild(oA);
+              const oB = new MockElement('option'); oB.value = '2002'; el.appendChild(oB);
+              el.value = '';
+            });
+            const panel = reg('section', 'guild-settings-panel', el => { el.className = 'card hidden'; });
+            const panelTitle = reg('h2', 'panel-guild-title');
+            const statusBadge = reg('span', 'apply-status-badge');
+            const versionLabel = reg('span', 'apply-version-label');
+            const uiAlert = reg('div', 'ui-alert', el => { el.className = 'alert hidden'; });
+            const failureBox = reg('div', 'failure-box', el => { el.className = 'alert alert-error hidden'; });
+            const appliedSummaryText = reg('span', 'applied-summary-text');
+            const enabledTrue = reg('input', 'enabled-true', el => { el.checked = true; });
+            const enabledFalse = reg('input', 'enabled-false', el => { el.checked = false; });
+            const welcomeFields = reg('div', 'welcome-fields');
+            const channelSelect = reg('select', 'channel-select');
+            const messageInput = reg('textarea', 'welcome-message');
+            const form = reg('form', 'welcome-form');
+            const saveBtn = reg('button', 'save-welcome-btn', el => { el.disabled = initialSaveDisabledAttr; });
+            const reloadBtn = reg('button', 'reload-guild-btn');
+
+            const csrfMeta = new MockElement('meta');
+            csrfMeta.setAttribute('content', csrfTokenValue);
+
+            globalThis.document = {
+              getElementById(id) { return elements.get(id) ?? null; },
+              querySelector(sel) {
+                if (sel === 'meta[name="csrf-token"]') return csrfMeta;
+                return null;
+              },
+              createElement(tag) { return new MockElement(tag); }
+            };
+
+            function deferred() {
+              let resolve, reject;
+              const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+              return { promise, resolve, reject };
+            }
+
+            const gateA = deferred();
+            const gateB = deferred();
+            const startedA = deferred();
+            const startedB = deferred();
+            let signalA = null;
+            const putRequests = [];
+
+            const realFetch = globalThis.fetch;
+            globalThis.fetch = async function (input, init = {}) {
+              const relUrl = String(input);
+              const method = (init.method || 'GET').toUpperCase();
+              const headers = Object.assign({}, init.headers || {}, {
+                'X-Test-User-Id': authUserId,
+                'Cookie': cookieHeader
+              });
+
+              if (method === 'PUT') {
+                putRequests.push({ url: relUrl, body: init.body ? JSON.parse(init.body) : null });
+                return await realFetch(baseUrl + relUrl, {
+                  method,
+                  headers,
+                  body: init.body
+                });
+              }
+
+              if (relUrl.includes('/1001/welcome') && !signalA) {
+                signalA = init.signal || null;
+              }
+
+              // Fetch real response from Kestrel first, then control arrival order via gateA / gateB!
+              const upstreamResp = await realFetch(baseUrl + relUrl, { method, headers });
+              const rawText = await upstreamResp.text();
+
+              if (relUrl.includes('/1001/welcome')) {
+                startedA.resolve();
+                await gateA.promise;
+              } else if (relUrl.includes('/2002/welcome')) {
+                startedB.resolve();
+                await gateB.promise;
+              }
+
+              return {
+                ok: upstreamResp.ok,
+                status: upstreamResp.status,
+                async json() { return JSON.parse(rawText); }
+              };
+            };
+
+            // Prevent 3s background interval from keeping Node process alive
+            const realSetInterval = globalThis.setInterval;
+            globalThis.setInterval = (fn, ms) => {
+              const t = realSetInterval(fn, ms);
+              if (t && typeof t.unref === 'function') t.unref();
+              return t;
+            };
+
+            // Load unmodified production script from PortalPageRenderer
+            {{portalScript}}
+
+            async function flushMicrotasks() {
+              for (let i = 0; i < 10; i++) {
+                await new Promise(r => setTimeout(r, 5));
+              }
+            }
+
+            function assert(cond, msg) {
+              if (!cond) {
+                console.error('RACE_TEST_FAIL: ' + msg);
+                process.exit(1);
+              }
+            }
+
+            // 1. Select Guild A (1001)
+            guildSelect.value = '1001';
+            guildSelect.dispatchAsync('change');
+            await startedA.promise;
+            assert(saveBtn.disabled === true, 'Save button must be disabled while Guild A is loading');
+
+            // 2. Rapidly switch to Guild B (2002) BEFORE Guild A responds
+            guildSelect.value = '2002';
+            guildSelect.dispatchAsync('change');
+            assert(signalA !== null && signalA.aborted === true, 'Switching to Guild B must abort Guild A in-flight request');
+            await startedB.promise;
+
+            // Must disable save while Guild B is still loading, and ignore premature form submit
+            assert(saveBtn.disabled === true, 'Save button must be disabled while Guild B is loading');
+            await form.dispatchAsync('submit');
+            assert(putRequests.length === 0, 'Submitting form before Guild B finishes loading must not send PUT');
+
+            // 3. Guild B's response arrives FIRST
+            gateB.resolve();
+            await flushMicrotasks();
+
+            assert(saveBtn.disabled === false, 'Save button must enable once Guild B finishes loading');
+            assert(panelTitle.textContent.includes('Beta Server (2002)'), 'Title should show Beta Server after B arrives');
+            assert(channelSelect.value === '2201', 'Channel select should be Beta channel 2201 after B arrives');
+            assert(messageInput.value === 'Welcome to Beta, {user}!', 'Message should be Beta message after B arrives');
+
+            // 4. Guild A's stale response arrives LAST
+            gateA.resolve();
+            await flushMicrotasks();
+
+            assert(
+              panelTitle.textContent.includes('Beta Server (2002)'),
+              `Stale Guild A response overwrote panelTitle: ${panelTitle.textContent}`
+            );
+            assert(
+              channelSelect.value === '2201',
+              `Stale Guild A response overwrote channelSelect.value to '${channelSelect.value}'`
+            );
+            assert(
+              messageInput.value === 'Welcome to Beta, {user}!',
+              `Stale Guild A response overwrote messageInput.value to '${messageInput.value}'`
+            );
+            assert(saveBtn.disabled === false, 'Save button should remain enabled for loaded Guild B');
+
+            // 5. Submit Save -> must send PUT to Guild B (2002) with Guild B's channel & data
+            await form.dispatchAsync('submit');
+            await flushMicrotasks();
+
+            assert(putRequests.length === 1, `Expected exactly 1 PUT request, got ${putRequests.length}`);
+            assert(putRequests[0].url === '/api/guilds/2002/welcome', `Expected PUT to 2002, got ${putRequests[0].url}`);
+            assert(putRequests[0].body.channelId === '2201', `Expected PUT channelId 2201, got ${putRequests[0].body.channelId}`);
+            assert(
+              putRequests[0].body.welcomeMessage === 'Welcome to Beta, {user}!',
+              `Expected Beta message in PUT body, got '${putRequests[0].body.welcomeMessage}'`
+            );
+            console.log('RACE_TEST_OK');
+            process.exit(0);
+            """;
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = "node",
+            Arguments = "--input-type=module -",
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start node process");
+        await proc.StandardInput.WriteAsync(harnessJs);
+        proc.StandardInput.Close();
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        await proc.WaitForExitAsync();
+        var stdout = await stdoutTask;
+        var stderr = await stderrTask;
+
+        Assert(
+            proc.ExitCode == 0 && stdout.Contains("RACE_TEST_OK"),
+            $"Frontend race test failed (exit {proc.ExitCode}). stderr: {stderr.Trim()} stdout: {stdout.Trim()}");
+
+        // Also verify server-side state: Guild B got v2 Pending with channel 2201, while Guild A remained untouched at v1!
+        using (var checkA = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/welcome"))
+        {
+            checkA.Headers.Add(TestHeaderAuthHandler.UserIdHeader, dualGuildAdmin);
+            var viewA = await (await h.Client.SendAsync(checkA)).Content.ReadFromJsonAsync<GuildWelcomeViewDto>();
+            Assert(viewA!.LatestAttempt?.Version == 1, "Guild A must remain at v1");
+            Assert(viewA.AppliedConfig?.ChannelId == "1101", "Guild A channel must remain 1101");
+        }
+
+        using (var checkB = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/2002/welcome"))
+        {
+            checkB.Headers.Add(TestHeaderAuthHandler.UserIdHeader, dualGuildAdmin);
+            var viewB = await (await h.Client.SendAsync(checkB)).Content.ReadFromJsonAsync<GuildWelcomeViewDto>();
+            Assert(viewB!.LatestAttempt?.Version == 2, "Guild B should have v2 saved");
+            Assert(viewB.LatestAttempt?.ChannelId == "2201", "Guild B pending channelId must be 2201");
+            Assert(viewB.LatestAttempt?.WelcomeMessage == "Welcome to Beta, {user}!", "Guild B pending message must match Beta");
+        }
+    }
+
+    private static HttpMessageHandler GetFieldHandler(TestServerHarness h)
+    {
+        var field = typeof(HttpMessageInvoker).GetField("_handler", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("Unable to inspect HttpClient handler");
+        return (HttpMessageHandler)field.GetValue(h.Client)!;
+    }
+
+    private sealed class SingleClientFactory(HttpClient client) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => client;
+    }
+
+    private sealed class MinimalHostEnv(string root) : IWebHostEnvironment
+    {
+        public string ApplicationName { get; set; } = "Tests";
+        public Microsoft.Extensions.FileProviders.IFileProvider WebRootFileProvider { get; set; } = null!;
+        public string WebRootPath { get; set; } = root;
+        public string EnvironmentName { get; set; } = "Development";
+        public string ContentRootPath { get; set; } = root;
+        public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } = null!;
+    }
+
+    private sealed class MockDiscordApiHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            string? json = path switch
+            {
+                "/api/v10/users/@me" => """{"id":"888","username":"SuDo_bot"}""",
+                "/api/v10/guilds/5000" => """
+                    {
+                      "id": "5000",
+                      "name": "Test Guild",
+                      "owner_id": "101",
+                      "roles": [
+                        { "id": "5000", "permissions": "3072" },
+                        { "id": "701", "permissions": "8" },
+                        { "id": "702", "permissions": "0" }
+                      ]
+                    }
+                    """,
+                "/api/v10/guilds/5000/members/102" => """{"roles":["701"]}""",
+                "/api/v10/guilds/5000/members/103" => """{"roles":["702"]}""",
+                "/api/v10/guilds/5000/members/888" => """{"roles":["702"]}""",
+                "/api/v10/guilds/5000/channels" => """
+                    [
+                      { "id": "6001", "name": "general", "type": 0, "permission_overwrites": [] },
+                      {
+                        "id": "6002",
+                        "name": "locked",
+                        "type": 0,
+                        "permission_overwrites": [
+                          { "id": "5000", "type": 0, "allow": "0", "deny": "2048" }
+                        ]
+                      },
+                      {
+                        "id": "6003",
+                        "name": "bot-allowed",
+                        "type": 0,
+                        "permission_overwrites": [
+                          { "id": "5000", "type": 0, "allow": "0", "deny": "2048" },
+                          { "id": "702", "type": 0, "allow": "2048", "deny": "0" }
+                        ]
+                      },
+                      { "id": "6004", "name": "voice-room", "type": 2, "permission_overwrites": [] }
+                    ]
+                    """,
+                _ => null
+            };
+
+            if (json is null)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, Encoding.UTF8, "application/json")
+            });
+        }
+    }
+}
