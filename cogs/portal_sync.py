@@ -1,3 +1,4 @@
+import asyncio
 import os
 from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
@@ -48,6 +49,7 @@ class PortalSync(CogExtension):
 
     @commands.Cog.listener()
     async def on_ready(self):
+        await asyncio.to_thread(self.store.hydrate_from_supabase)
         if self.is_configured and not self.sync_loop.is_running():
             self.sync_loop.start()
 
@@ -100,6 +102,10 @@ class PortalSync(CogExtension):
                 return []
             body = await resp.json()
 
+        authoritative = body.get("authoritativeApplied") or []
+        if authoritative:
+            self.store.reconcile_authoritative_applied(authoritative)
+
         directives = body.get("pendingDirectives") or []
         results: List[Dict[str, Any]] = []
         for directive in directives:
@@ -140,6 +146,7 @@ class PortalSync(CogExtension):
                 active_welcome = {
                     "enabled": cfg.enabled,
                     "channelId": cfg.channel_id,
+                    "removeChannelId": cfg.remove_channel_id,
                     "welcomeMessage": cfg.welcome_message,
                     "appliedVersion": cfg.applied_version,
                 }

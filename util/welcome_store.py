@@ -1,12 +1,14 @@
 import copy
+from datetime import datetime, timezone
 import json
 import os
 import re
 import tempfile
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-DEFAULT_WELCOME_MESSAGE = "Welcome {user}!"
+from util.supabase_welcome import DEFAULT_WELCOME_MESSAGE, SupabaseWelcomeClient
+
 _PLACEHOLDER_PATTERN = re.compile(r"\{(user|server)\}")
 
 
@@ -37,33 +39,98 @@ def format_welcome_message(template: str, member_id: int, guild_name: str) -> st
 class WelcomeStore:
     """
     Backward-compatible, per-guild isolated storage for welcome/leave settings.
-    Preserves existing `member_join_channel` and `member_remove_channel` keys while supporting
-    `welcome_enabled`, `welcome_message`, and `applied_version`.
+    Supports hydrating confirmed `applied_*` configurations from Supabase PostgreSQL across
+    ephemeral container restarts while maintaining local atomic cache compatibility.
     """
 
-    def __init__(self, file_path: Optional[str] = None):
+    def __init__(
+        self,
+        file_path: Optional[str] = None,
+        supabase_client: Optional[SupabaseWelcomeClient] = None,
+    ):
         self._file_path = file_path or os.getenv("WELCOME_CONFIG_PATH", "json/member_welcome.json")
+        self._supabase = supabase_client
         self._cache: Optional[Dict[str, Dict[str, Any]]] = None
+        self._supabase_hydrated = False
 
     @property
     def file_path(self) -> str:
         return self._file_path
 
-    def reload(self) -> Dict[str, Dict[str, Any]]:
-        if not os.path.exists(self._file_path):
-            self._cache = {}
-            return self._cache
+    @property
+    def supabase_client(self) -> SupabaseWelcomeClient:
+        if self._supabase is not None:
+            return self._supabase
+        return SupabaseWelcomeClient()
 
-        with open(self._file_path, "r", encoding="utf-8") as f:
-            content = f.read().strip()
-            if not content:
-                self._cache = {}
-                return self._cache
-            loaded = json.loads(content)
-            if not isinstance(loaded, dict):
-                raise ValueError("member_welcome.json root must be a JSON object")
-            self._cache = loaded
-            return self._cache
+    def reload(self) -> Dict[str, Dict[str, Any]]:
+        local_data: Dict[str, Dict[str, Any]] = {}
+        if os.path.exists(self._file_path):
+            with open(self._file_path, "r", encoding="utf-8") as f:
+                content = f.read().strip()
+                if content:
+                    loaded = json.loads(content)
+                    if not isinstance(loaded, dict):
+                        raise ValueError("member_welcome.json root must be a JSON object")
+                    local_data = loaded
+
+        self._cache = local_data
+        self.hydrate_from_supabase()
+        return self._cache
+
+    def hydrate_from_supabase(self) -> bool:
+        """
+        Loads authoritative applied welcome settings from Supabase `welcome_guild_settings` when configured,
+        overriding any stale local ephemeral container file for guilds persisted in Supabase.
+        """
+        client = self.supabase_client
+        if not client.is_configured:
+            return False
+
+        try:
+            rows = client.fetch_all_guild_rows()
+        except Exception:
+            return False
+
+        if self._cache is None:
+            self._cache = {}
+
+        merged = copy.deepcopy(self._cache)
+        changed = False
+        for row in rows:
+            gid = str(row.get("guild_id", "") or "").strip()
+            if not gid:
+                continue
+
+            existing = dict(merged.get(gid) or {"member_join_channel": "", "member_remove_channel": ""})
+            remove_ch = str(row.get("member_remove_channel", "") or "").strip()
+            if remove_ch:
+                existing["member_remove_channel"] = remove_ch
+
+            applied_ver = row.get("applied_version")
+            if isinstance(applied_ver, int):
+                enabled = bool(row.get("applied_enabled"))
+                ch_id = str(row.get("applied_channel_id", "") or "").strip() if enabled else ""
+                raw_msg = row.get("applied_welcome_message")
+                msg = raw_msg if (isinstance(raw_msg, str) and raw_msg.strip()) else DEFAULT_WELCOME_MESSAGE
+
+                existing["welcome_enabled"] = enabled
+                existing["member_join_channel"] = ch_id
+                existing["welcome_message"] = msg
+                existing["applied_version"] = applied_ver
+
+            if merged.get(gid) != existing:
+                merged[gid] = existing
+                changed = True
+
+        self._cache = merged
+        self._supabase_hydrated = True
+        if changed:
+            try:
+                self._write_atomic(merged)
+            except OSError:
+                pass
+        return True
 
     def _ensure_loaded(self) -> Dict[str, Dict[str, Any]]:
         if self._cache is None:
@@ -112,23 +179,31 @@ class WelcomeStore:
         data = copy.deepcopy(self._ensure_loaded())
         key = str(guild_id)
         entry = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
-        entry["member_join_channel"] = str(channel_id)
-        entry["welcome_enabled"] = bool(str(channel_id).strip())
+        ch_str = str(channel_id).strip()
+        prev_ver = entry.get("applied_version")
+        new_ver = (int(prev_ver) + 1) if isinstance(prev_ver, int) else 1
+
+        entry["member_join_channel"] = ch_str
+        entry["welcome_enabled"] = bool(ch_str)
         if "welcome_message" not in entry or not str(entry.get("welcome_message", "")).strip():
             entry["welcome_message"] = DEFAULT_WELCOME_MESSAGE
+        entry["applied_version"] = new_ver
+
         data[key] = entry
         self._write_atomic(data)
         self._cache = data
+        self._sync_slash_change_to_supabase(key, entry)
         return self.get_guild_config(key)  # type: ignore[return-value]
 
     def set_remove_channel(self, guild_id: int | str, channel_id: int | str) -> GuildWelcomeConfig:
         data = copy.deepcopy(self._ensure_loaded())
         key = str(guild_id)
         entry = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
-        entry["member_remove_channel"] = str(channel_id)
+        entry["member_remove_channel"] = str(channel_id).strip()
         data[key] = entry
         self._write_atomic(data)
         self._cache = data
+        self._sync_slash_change_to_supabase(key, entry)
         return self.get_guild_config(key)  # type: ignore[return-value]
 
     def apply_portal_directive(
@@ -161,6 +236,97 @@ class WelcomeStore:
         self._write_atomic(data)
         self._cache = data
         return self.get_guild_config(key)  # type: ignore[return-value]
+
+    def reconcile_authoritative_applied(self, applied_items: List[Dict[str, Any]]) -> None:
+        """
+        Ensures a restarted Bot container adopts any newer `AppliedConfig` returned by the Web Portal's
+        Supabase store without clobbering newer local versions.
+        """
+        if not applied_items:
+            return
+
+        data = copy.deepcopy(self._ensure_loaded())
+        changed = False
+
+        for item in applied_items:
+            gid = str(item.get("guildId", "") or "").strip()
+            if not gid.isdigit():
+                continue
+
+            remote_ver = int(item.get("version", 0) or 0)
+            if remote_ver <= 0:
+                continue
+
+            existing = dict(data.get(gid) or {"member_join_channel": "", "member_remove_channel": ""})
+            local_ver = existing.get("applied_version")
+            if isinstance(local_ver, int) and local_ver >= remote_ver:
+                continue
+
+            enabled = bool(item.get("enabled", False))
+            ch_id = str(item.get("channelId", "") or "").strip() if enabled else ""
+            raw_msg = str(item.get("welcomeMessage", "") or "").strip()
+            msg = raw_msg if raw_msg else DEFAULT_WELCOME_MESSAGE
+            rem_ch = str(item.get("removeChannelId", "") or "").strip()
+
+            existing["welcome_enabled"] = enabled
+            existing["member_join_channel"] = ch_id
+            existing["welcome_message"] = msg
+            existing["applied_version"] = remote_ver
+            if rem_ch and not str(existing.get("member_remove_channel", "") or "").strip():
+                existing["member_remove_channel"] = rem_ch
+
+            data[gid] = existing
+            changed = True
+
+        if changed:
+            self._cache = data
+            try:
+                self._write_atomic(data)
+            except OSError:
+                pass
+
+    def _sync_slash_change_to_supabase(self, guild_id: str, entry: Dict[str, Any]) -> None:
+        client = self.supabase_client
+        if not client.is_configured:
+            return
+
+        try:
+            existing_row = client.fetch_guild_row(guild_id)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            join_ch = str(entry.get("member_join_channel", "") or "").strip()
+            remove_ch = str(entry.get("member_remove_channel", "") or "").strip()
+            enabled = bool(entry.get("welcome_enabled", bool(join_ch))) and bool(join_ch)
+            msg = str(entry.get("welcome_message", "") or "").strip() or DEFAULT_WELCOME_MESSAGE
+
+            prev_next = int(existing_row.get("next_version", 1)) if existing_row else 1
+            ver = max(int(entry.get("applied_version") or 1), prev_next)
+            entry["applied_version"] = ver
+
+            row: Dict[str, Any] = dict(existing_row) if existing_row else {"guild_id": guild_id}
+            row["guild_id"] = guild_id
+            row["next_version"] = ver + 1
+            row["applied_version"] = ver
+            row["applied_enabled"] = enabled
+            row["applied_channel_id"] = join_ch if enabled else ""
+            row["applied_welcome_message"] = msg
+            row["applied_updated_at"] = now_iso
+            row["applied_updated_by"] = "discord-slash"
+            row["member_remove_channel"] = remove_ch
+            if not existing_row or existing_row.get("latest_status") not in ("Pending", "Failed"):
+                row["latest_version"] = ver
+                row["latest_enabled"] = enabled
+                row["latest_channel_id"] = join_ch if enabled else ""
+                row["latest_welcome_message"] = msg
+                row["latest_status"] = "Applied"
+                row["latest_failure_reason"] = None
+                row["latest_updated_at"] = now_iso
+                row["latest_updated_by"] = "discord-slash"
+            row["updated_at"] = now_iso
+
+            client.upsert_guild_row(row)
+        except Exception:
+            # Never fail Discord slash command execution on transient remote DB issues
+            pass
 
     def _write_atomic(self, data: Dict[str, Dict[str, Any]]) -> None:
         parent_dir = os.path.dirname(os.path.abspath(self._file_path))

@@ -10,11 +10,11 @@
    - 單一入口（`/`）同時提供 **伺服器管理介面**（`/?mode=server`）與 **Bot 擁有者唯讀後台**（`/?mode=owner`），並在未顯式指定 `ASPNETCORE_URLS` 時自動支援 Render 的 `PORT` 環境變數與反向代理 `X-Forwarded-Proto`。
    - 負責 Discord OAuth2 登入（`identify`、`guilds`），並透過 `ServerSideTicketStore` 將 OAuth `access_token` 保留於伺服器端記憶體，瀏覽器 Cookie（`HttpOnly`、`SameSite=Lax`）只保存不透明的 Session Key。
    - **逐次請求即時權限檢查（`DiscordApiPermissionService`）**：每次存取伺服器清單、讀取歡迎設定或送出修改時，後端皆即時向 Discord API 核對目標伺服器是否已安裝 SuDo_bot，以及登入者當下是否仍為該伺服器擁有者或具備 `Administrator`（`0x8`）權限；權限一旦撤銷或移除，後續請求立即以 `403 Forbidden` 拒絕。
-   - 單獨維護網頁端狀態檔 `web/SuDoBot.Web/App_Data/portal-state.json`（原子寫入：暫存檔寫入後覆蓋），避免與 Python Bot 同時寫入同一檔案造成競爭或損毀。
+   - 支援 **Supabase PostgreSQL 持久化（`SupabaseWelcomePersistenceBackend`）**：當設定 `SUPABASE_URL` 與 `SUPABASE_SERVICE_ROLE_KEY` 時，歡迎設定、已套用版本、待套用／失敗狀態與近期套用失敗紀錄皆持久化於 Supabase PostgreSQL（`welcome_guild_settings`、`welcome_apply_failures`）；未設定時自動退回本機 `web/SuDoBot.Web/App_Data/portal-state.json` 原子檔案儲存。
 
-2. **Python／Disnake Bot（`cogs/portal_sync.py`、`cogs/member.py`、`util/welcome_store.py`）**
-   - 保留既有 Slash 指令（`/avatar`、`/set_join_ch`、`/set_remove_ch`）與其他 Cog 行為。
-   - 單獨維護 `json/member_welcome.json`（透過 `WelcomeStore` 以暫存檔＋`fsync`＋`os.replace` 原子寫入）。
+2. **Python／Disnake Bot（`cogs/portal_sync.py`、`cogs/member.py`、`util/welcome_store.py`、`util/supabase_welcome.py`）**
+   - 保留既有 Slash 指令（`/avatar`、`/set_join_ch`、`/set_remove_ch`）與其他 Cog 行為；銀行（`bank.json`）、提醒（`reminder.json`）與身分組（`role_msg.json`）維持現狀不變。
+   - 啟動時自動從 Supabase／網頁端同步復原最新 `applied_version` 設定，確保容器重啟後即便本地 `json/member_welcome.json` 重置回舊版，也不會覆蓋雲端已生效設定。
 
 ---
 
@@ -31,6 +31,7 @@ C# 網頁端與 Python Bot 透過受內部共用密鑰保護的本機 HTTP JSON 
   - `guilds`：目前已加入的伺服器清單（ID、名稱、成員數）、各伺服器中文字頻道的發訊權限檢查結果（Bot 同時具備 `view_channel` 與 `send_messages` 時 `canSendWelcomeMessage = true`），以及各伺服器目前生效中的歡迎設定種子（供首次同步匯入既有 `member_welcome.json` 資料）。
 - **網頁端下行內容**：
   - `pendingDirectives`：各伺服器狀態為 `Pending`（`等待套用`）的最新設定版本清單（含 `guildId`、`version`、`enabled`、`channelId`、`welcomeMessage`）。
+  - `authoritativeApplied`：目前已確認生效的各伺服器設定版本摘要，供容器重啟後的 Bot 對齊最新已套用版本。
 
 ### 2.2 套用結果確認：`POST /internal/bot/ack`
 
@@ -105,7 +106,42 @@ DISCORD_CLIENT_SECRET=<YOUR_DISCORD_CLIENT_SECRET>
 PORTAL_SHARED_SECRET=<YOUR_PORTAL_SHARED_SECRET>
 PORTAL_API_URL=http://127.0.0.1:5000
 PORTAL_SYNC_INTERVAL_SECONDS=5
+# 如需啟用 Supabase PostgreSQL 持久化，請一併於本機或 Render 環境變數設定 SUPABASE_URL 與 SUPABASE_SERVICE_ROLE_KEY
 ```
+
+### 4.2.1 Supabase 資料表建立與舊 JSON 匯入
+
+1. 於獨立的 Supabase 測試／正式專案開啟 **SQL Editor**，執行 [`supabase/migrations/001_welcome_portal_persistence.sql`](../supabase/migrations/001_welcome_portal_persistence.sql) 建立 `public.welcome_guild_settings` 與 `public.welcome_apply_failures`（已預設啟用 RLS，僅允許後端 Service Role 存取）。
+2. 使用匯入工具將既有 `json/member_welcome.json` 匯入 Supabase（預設採冪等保護，不會覆蓋雲端已存在設定；銀行、提醒與身分組 JSON 不會被更動）：
+   ```powershell
+   # 先預覽將匯入的伺服器清單（不寫入雲端）
+   .\venv\Scripts\python.exe scripts/import_welcome_to_supabase.py --file json/member_welcome.json --dry-run
+
+   # 正式執行匯入（若需強制覆寫既有列可加 --force）
+   .\venv\Scripts\python.exe scripts/import_welcome_to_supabase.py --file json/member_welcome.json
+   ```
+
+### 4.2.2 Render 部署設定與環境變數對照
+
+- **C# 管理頁（Render Docker Web Service）**：
+  - `Runtime`：`Docker`
+  - `Root Directory`：`web`
+  - `Dockerfile Path`：`Dockerfile`（本機建置測試：`docker build -f web/Dockerfile web`）
+  - `Health Check Path`：`/`（自動支援 Render `PORT` 環境變數）
+- **Python Bot（Render Native Python Web Service）**：
+  - 維持既有 `pip install -r requirements.txt` 與 `python main.py` 部署流程。
+- **環境變數清單**（所有正式與測試憑證僅存放於 Render 環境變數面板，切勿提交至 Git）：
+
+| 環境變數 | C# 管理頁 | Python Bot | 用途說明 |
+| :--- | :---: | :---: | :--- |
+| `DISCORD_CLIENT_ID` | 必填 | - | Discord Application Client ID |
+| `DISCORD_CLIENT_SECRET` | 必填 | - | Discord OAuth2 Client Secret |
+| `BOT_TOKEN` | 必填 | 必填 | Discord Bot Token（管理頁用於即時權限與頻道驗證） |
+| `OWNER_ID` | 必填 | 必填 | Bot 擁有者 Discord 帳號 ID |
+| `PORTAL_SHARED_SECRET` | 必填 | 必填 | Web 與 Bot 內部同步 API 共用密鑰（兩邊須一致） |
+| `PORTAL_API_URL` | - | 必填 | C# 管理頁公開網址（例如 `https://<portal>.onrender.com`） |
+| `SUPABASE_URL` | 必填 | 必填 | Supabase 專案網址（`https://<project-ref>.supabase.co`） |
+| `SUPABASE_SERVICE_ROLE_KEY` | 必填 | 必填 | Supabase Service Role Key（僅放伺服器端環境變數） |
 
 ### 4.3 啟動網頁端與 Bot
 
@@ -157,3 +193,10 @@ dotnet run --project web/SuDoBot.Web.Tests/SuDoBot.Web.Tests.csproj --configurat
    - 選取有效頻道儲存後，在 Bot 下次同步前移除 Bot 於該頻道的「發送訊息」權限（或暫時調長 `PORTAL_SYNC_INTERVAL_SECONDS=15` 以便操作），確認同步後介面顯示 `套用失敗` 與失敗原因，且新成員加入伺服器 A 時仍以先前可用的頻道與訊息發送。
 6. **擁有者唯讀後台核對（條件 7）**
    - 切換至「Bot 擁有者後台」，確認正確顯示 `已連線`、最後回報時間、已加入的測試伺服器清單，以及步驟 5 產生的失敗紀錄（含時間、目標伺服器與原因），且頁面上無任何修改控制項。
+7. **Supabase 雙服務重啟與伺服器隔離驗證**
+   - 於獨立 Supabase 測試專案與隔離 Discord 測試伺服器 A、B 環境中：
+     1. 先匯入或建立伺服器 A、B 初始歡迎設定。
+     2. 以具備伺服器 A 管理權限的帳號透過 Discord 登入管理頁，修改伺服器 A 的歡迎頻道與歡迎訊息並儲存，確認狀態轉為 `已套用`。
+     3. **同時重啟 C# 管理頁與 Python Bot 兩個服務**（於 Render 執行 Manual Restart／Redeploy，或本機停止兩個程序並重啟）。
+     4. 重啟完成後，重新開啟管理頁確認伺服器 A 的已套用版本與設定、伺服器 B 的原設定及擁有者後台的失敗紀錄均完整保留。
+     5. 以測試小號加入伺服器 A，確認收到修改後的新歡迎訊息；加入伺服器 B，確認伺服器 B 仍維持原本的歡迎訊息與頻道。

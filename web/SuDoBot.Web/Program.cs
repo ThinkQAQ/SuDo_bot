@@ -67,6 +67,7 @@ namespace SuDoBot.Web
             }
 
             builder.Services.Configure<DiscordOptions>(builder.Configuration.GetSection(DiscordOptions.SectionName));
+            builder.Services.Configure<SupabaseOptions>(builder.Configuration.GetSection(SupabaseOptions.SectionName));
             builder.Services.Configure<PortalRuntimeOptions>(builder.Configuration.GetSection(PortalRuntimeOptions.SectionName));
 
             var configuredStatePath = builder.Configuration[$"{PortalRuntimeOptions.SectionName}:StateFilePath"] ?? "App_Data/portal-state.json";
@@ -83,6 +84,23 @@ namespace SuDoBot.Web
 
             builder.Services.AddSingleton(TimeProvider.System);
             builder.Services.AddSingleton<ServerSideTicketStore>();
+            builder.Services.AddHttpClient("SupabaseRest", client =>
+            {
+                client.Timeout = TimeSpan.FromSeconds(10);
+                client.DefaultRequestHeaders.UserAgent.ParseAdd("SuDoBotPortal/1.0");
+            });
+
+            var supabaseUrl = builder.Configuration[$"{SupabaseOptions.SectionName}:Url"];
+            var supabaseKey = builder.Configuration[$"{SupabaseOptions.SectionName}:ServiceRoleKey"];
+            if (!string.IsNullOrWhiteSpace(supabaseUrl) && !string.IsNullOrWhiteSpace(supabaseKey))
+            {
+                builder.Services.AddSingleton<IWelcomePersistenceBackend, SupabaseWelcomePersistenceBackend>();
+            }
+            else
+            {
+                builder.Services.AddSingleton<IWelcomePersistenceBackend, FileWelcomePersistenceBackend>();
+            }
+
             builder.Services.AddSingleton<PortalStateStore>();
             builder.Services.AddHttpClient("DiscordApi", client =>
             {

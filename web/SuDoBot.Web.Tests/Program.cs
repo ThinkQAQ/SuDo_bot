@@ -295,6 +295,7 @@ internal sealed class PortalTestSuite
         await RunTestAsync("Security_InternalBotEndpoints_RequireSharedSecret", TestInternalBotSecretEnforcementAsync);
         await RunTestAsync("DiscordApiPermissionService_LivePermissions_And_ChannelOverwrites", TestDiscordApiPermissionServiceAsync);
         await RunTestAsync("Regression_SelectAThenB_LateAResponseIgnored_And_SaveDisabledWhileLoading", TestSelectAThenBOutOfOrderResponseRaceAsync);
+        await RunTestAsync("SupabasePersistence_RestartRecovery_GuildIsolation_And_StaleBotProtection", TestSupabasePersistenceAndRestartRecoveryAsync);
 
         Console.WriteLine($"Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -876,9 +877,12 @@ internal sealed class PortalTestSuite
             var factory = new SingleClientFactory(new HttpClient(mockHandler));
 
             var env = new MinimalHostEnv(tempDir);
-            var store = new PortalStateStore(
+            var fileBackend = new FileWelcomePersistenceBackend(
                 Options.Create(new PortalRuntimeOptions { StateFilePath = Path.Combine(tempDir, "state.json") }),
-                env,
+                env);
+            var store = new PortalStateStore(
+                fileBackend,
+                Options.Create(new PortalRuntimeOptions { StateFilePath = Path.Combine(tempDir, "state.json") }),
                 new FakeTimeProvider(),
                 LoggerFactory.Create(_ => { }).CreateLogger<PortalStateStore>());
 
@@ -1262,6 +1266,241 @@ internal sealed class PortalTestSuite
         var field = typeof(HttpMessageInvoker).GetField("_handler", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
             ?? throw new InvalidOperationException("Unable to inspect HttpClient handler");
         return (HttpMessageHandler)field.GetValue(h.Client)!;
+    }
+
+    private async Task TestSupabasePersistenceAndRestartRecoveryAsync()
+    {
+        // Shared in-memory PostgREST database surviving across multiple PortalStateStore / backend lifecycles
+        var fakePostgRest = new InMemoryPostgRestHandler();
+        var httpFactory = new SingleClientFactory(new HttpClient(fakePostgRest));
+        var supabaseOpts = Options.Create(new SupabaseOptions
+        {
+            Url = "https://supabase.test",
+            ServiceRoleKey = "dddddddddddd"
+        });
+        var runtimeOpts = Options.Create(new PortalRuntimeOptions { MaxFailureRecords = 50 });
+        var time = new FakeTimeProvider();
+
+        // --- Service Lifecycle #1 ---
+        var backend1 = new SupabaseWelcomePersistenceBackend(httpFactory, supabaseOpts, time);
+        var store1 = new PortalStateStore(
+            backend1,
+            runtimeOpts,
+            time,
+            LoggerFactory.Create(_ => { }).CreateLogger<PortalStateStore>());
+
+        // Initial seed of Guild A (1001) and Guild B (2002)
+        await store1.ProcessBotSyncAsync(new BotSyncRequest
+        {
+            IsConnected = true,
+            BotTag = "SuDo_bot#0001",
+            Guilds =
+            [
+                new BotGuildSnapshot
+                {
+                    Id = "1001",
+                    Name = "Alpha",
+                    Channels =
+                    [
+                        new GuildChannelInfo { Id = "1101", Name = "old", CanSendWelcomeMessage = true },
+                        new GuildChannelInfo { Id = "1102", Name = "new", CanSendWelcomeMessage = true }
+                    ],
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = true,
+                        ChannelId = "1101",
+                        RemoveChannelId = "1109",
+                        WelcomeMessage = "Welcome {user}!"
+                    }
+                },
+                new BotGuildSnapshot
+                {
+                    Id = "2002",
+                    Name = "Beta",
+                    Channels = [new GuildChannelInfo { Id = "2201", Name = "beta-ch", CanSendWelcomeMessage = true }],
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = true,
+                        ChannelId = "2201",
+                        WelcomeMessage = "Beta original {user}!"
+                    }
+                }
+            ]
+        });
+
+        // Modify Guild A -> v2 Pending -> Bot ACK success -> Applied v2
+        var savedA = await store1.SavePendingWelcomeAsync(
+            "1001",
+            "Alpha",
+            new SaveWelcomeSettingRequest
+            {
+                Enabled = true,
+                ChannelId = "1102",
+                WelcomeMessage = "Persisted Alpha {user} at {server}!"
+            },
+            "admin-user");
+        Assert(savedA.LatestAttempt?.Version == 2, "Guild A pending version is 2");
+
+        var ackOk = await store1.ProcessBotAckAsync(new BotAckRequest
+        {
+            GuildId = "1001",
+            Version = 2,
+            Success = true
+        });
+        Assert(ackOk, "Bot ACK for v2 succeeded");
+
+        // Record a failed v3 attempt on Guild A so failure history is stored in Supabase
+        await store1.SavePendingWelcomeAsync(
+            "1001",
+            "Alpha",
+            new SaveWelcomeSettingRequest
+            {
+                Enabled = true,
+                ChannelId = "1101",
+                WelcomeMessage = "Will fail v3"
+            },
+            "admin-user");
+        await store1.ProcessBotAckAsync(new BotAckRequest
+        {
+            GuildId = "1001",
+            Version = 3,
+            Success = false,
+            Reason = "Bot 缺少頻道發訊權限"
+        });
+
+        // --- Service Lifecycle #2 (Fresh backend & store instance simulating Web + Bot restart!) ---
+        var backend2 = new SupabaseWelcomePersistenceBackend(httpFactory, supabaseOpts, time);
+        var store2 = new PortalStateStore(
+            backend2,
+            runtimeOpts,
+            time,
+            LoggerFactory.Create(_ => { }).CreateLogger<PortalStateStore>());
+
+        // Simulate restarted Bot syncing with stale unversioned local JSON (ChannelId = 1101, AppliedVersion = null)
+        var syncAfterRestart = await store2.ProcessBotSyncAsync(new BotSyncRequest
+        {
+            IsConnected = true,
+            BotTag = "SuDo_bot#0001",
+            Guilds =
+            [
+                new BotGuildSnapshot
+                {
+                    Id = "1001",
+                    Name = "Alpha",
+                    Channels =
+                    [
+                        new GuildChannelInfo { Id = "1101", Name = "old", CanSendWelcomeMessage = true },
+                        new GuildChannelInfo { Id = "1102", Name = "new", CanSendWelcomeMessage = true }
+                    ],
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = true,
+                        ChannelId = "1101",
+                        WelcomeMessage = "Welcome {user}!",
+                        AppliedVersion = null
+                    }
+                },
+                new BotGuildSnapshot
+                {
+                    Id = "2002",
+                    Name = "Beta",
+                    Channels = [new GuildChannelInfo { Id = "2201", Name = "beta-ch", CanSendWelcomeMessage = true }],
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = true,
+                        ChannelId = "2201",
+                        WelcomeMessage = "Beta original {user}!",
+                        AppliedVersion = null
+                    }
+                }
+            ]
+        });
+
+        // Verify restarted Web did NOT let stale Bot JSON overwrite Guild A's v2, AND returned authoritative v2 to Bot!
+        var authA = syncAfterRestart.AuthoritativeApplied.Single(x => x.GuildId == "1001");
+        Assert(authA.Version == 2, "Authoritative applied version for Guild A must remain 2 after restart");
+        Assert(authA.ChannelId == "1102", "Authoritative channel for Guild A must remain 1102");
+        Assert(authA.RemoveChannelId == "1109", "MemberRemoveChannel 1109 must be preserved in Supabase");
+        Assert(authA.WelcomeMessage == "Persisted Alpha {user} at {server}!", "Authoritative message must remain v2");
+
+        var viewAAfterRestart = await store2.GetGuildWelcomeViewAsync("1001", "Alpha");
+        Assert(viewAAfterRestart.AppliedConfig?.Version == 2, "Guild A AppliedConfig is v2 after restart");
+        Assert(viewAAfterRestart.CurrentStatusText == "套用失敗", "Guild A v3 failure status also survived restart");
+
+        var viewBAfterRestart = await store2.GetGuildWelcomeViewAsync("2002", "Beta");
+        Assert(viewBAfterRestart.AppliedConfig?.Version == 1, "Guild B stayed isolated at v1");
+        Assert(viewBAfterRestart.AppliedConfig?.ChannelId == "2201", "Guild B channel stayed 2201");
+        Assert(viewBAfterRestart.AppliedConfig?.WelcomeMessage == "Beta original {user}!", "Guild B message stayed original");
+
+        var ownerAfterRestart = await store2.GetOwnerDashboardAsync();
+        Assert(ownerAfterRestart.ConnectionStatus == "已連線", "Owner dashboard shows 已連線 after post-restart sync");
+        Assert(ownerAfterRestart.RecentFailures.Count == 1, "Persisted failure record loaded from Supabase");
+        Assert(ownerAfterRestart.RecentFailures[0].Reason.Contains("發訊權限"), "Persisted failure reason intact");
+    }
+
+    private sealed class InMemoryPostgRestHandler : HttpMessageHandler
+    {
+        private readonly Dictionary<string, JsonElement> _welcomeRows = new(StringComparer.Ordinal);
+        private readonly List<JsonElement> _failureRows = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var uri = request.RequestUri!;
+            var path = uri.AbsolutePath;
+
+            if (!request.Headers.Contains("apikey") || request.Headers.Authorization?.Scheme != "Bearer")
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            if (path == "/rest/v1/welcome_guild_settings")
+            {
+                if (request.Method == HttpMethod.Get)
+                {
+                    var query = uri.Query;
+                    var m = Regex.Match(query, @"guild_id=eq\.([^&]+)");
+                    if (m.Success)
+                    {
+                        var gid = Uri.UnescapeDataString(m.Groups[1].Value);
+                        var arr = _welcomeRows.TryGetValue(gid, out var row) ? new[] { row } : [];
+                        return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(arr));
+                    }
+
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(_welcomeRows.Values.ToArray()));
+                }
+
+                if (request.Method == HttpMethod.Post)
+                {
+                    var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+                    using var doc = JsonDocument.Parse(body);
+                    var cloned = doc.RootElement.Clone();
+                    var gid = cloned.GetProperty("guild_id").GetString()!;
+                    _welcomeRows[gid] = cloned;
+                    return new HttpResponseMessage(HttpStatusCode.Created);
+                }
+            }
+
+            if (path == "/rest/v1/welcome_apply_failures")
+            {
+                if (request.Method == HttpMethod.Post)
+                {
+                    var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+                    using var doc = JsonDocument.Parse(body);
+                    _failureRows.Insert(0, doc.RootElement.Clone());
+                    return new HttpResponseMessage(HttpStatusCode.Created);
+                }
+
+                if (request.Method == HttpMethod.Get)
+                {
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(_failureRows.ToArray()));
+                }
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }
+
+        private static HttpResponseMessage JsonResponse(HttpStatusCode code, string json) =>
+            new(code) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
     }
 
     private sealed class SingleClientFactory(HttpClient client) : IHttpClientFactory

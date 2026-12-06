@@ -32,6 +32,7 @@ public sealed class InitialWelcomeSeed
 {
     public bool Enabled { get; set; }
     public string ChannelId { get; set; } = string.Empty;
+    public string RemoveChannelId { get; set; } = string.Empty;
     public string WelcomeMessage { get; set; } = "Welcome {user}!";
     public long? AppliedVersion { get; set; }
 }
@@ -71,6 +72,7 @@ public sealed class GuildWelcomeState
 {
     public string GuildId { get; set; } = string.Empty;
     public long NextVersion { get; set; } = 1;
+    public string MemberRemoveChannel { get; set; } = string.Empty;
     public WelcomeSettingSnapshot? AppliedConfig { get; set; }
     public WelcomeAttemptRecord? LatestAttempt { get; set; }
 }
@@ -112,10 +114,21 @@ public sealed class PendingWelcomeDirective
     public string WelcomeMessage { get; set; } = string.Empty;
 }
 
+public sealed class AuthoritativeAppliedWelcomeDto
+{
+    public string GuildId { get; set; } = string.Empty;
+    public long Version { get; set; }
+    public bool Enabled { get; set; }
+    public string ChannelId { get; set; } = string.Empty;
+    public string RemoveChannelId { get; set; } = string.Empty;
+    public string WelcomeMessage { get; set; } = string.Empty;
+}
+
 public sealed class BotSyncResponse
 {
     public DateTimeOffset ServerTimeUtc { get; set; }
     public List<PendingWelcomeDirective> PendingDirectives { get; set; } = [];
+    public List<AuthoritativeAppliedWelcomeDto> AuthoritativeApplied { get; set; } = [];
 }
 
 public sealed class BotAckRequest

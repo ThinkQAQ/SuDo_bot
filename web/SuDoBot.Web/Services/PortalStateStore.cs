@@ -1,5 +1,3 @@
-using System.Text;
-using System.Text.Json;
 using Microsoft.Extensions.Options;
 using SuDoBot.Web.Configuration;
 using SuDoBot.Web.Models;
@@ -8,34 +6,24 @@ namespace SuDoBot.Web.Services;
 
 public sealed class PortalStateStore
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true
-    };
-
     private static readonly TimeSpan TaipeiOffset = TimeSpan.FromHours(8);
 
     private readonly SemaphoreSlim _mutex = new(1, 1);
-    private readonly string _stateFilePath;
+    private readonly IWelcomePersistenceBackend _backend;
     private readonly PortalRuntimeOptions _options;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<PortalStateStore> _logger;
 
     public PortalStateStore(
+        IWelcomePersistenceBackend backend,
         IOptions<PortalRuntimeOptions> options,
-        IWebHostEnvironment env,
         TimeProvider timeProvider,
         ILogger<PortalStateStore> logger)
     {
+        _backend = backend;
         _options = options.Value;
         _timeProvider = timeProvider;
         _logger = logger;
-
-        _stateFilePath = Path.IsPathRooted(_options.StateFilePath)
-            ? _options.StateFilePath
-            : Path.GetFullPath(Path.Combine(env.ContentRootPath, _options.StateFilePath));
     }
 
     public static string FormatTimestamp(DateTimeOffset utcTime)
@@ -48,17 +36,19 @@ public sealed class PortalStateStore
         await _mutex.WaitAsync(ct);
         try
         {
-            var state = await LoadStateOrCreateUnlockedAsync(ct);
             var now = _timeProvider.GetUtcNow();
+            var metadata = await SafeReadMetadataAsync(ct);
 
-            state.LastHeartbeatUtc = now;
-            state.BotIsConnected = request.IsConnected;
+            metadata.LastHeartbeatUtc = now;
+            metadata.BotIsConnected = request.IsConnected;
             if (!string.IsNullOrWhiteSpace(request.BotTag))
             {
-                state.BotTag = request.BotTag.Trim();
+                metadata.BotTag = request.BotTag.Trim();
             }
 
+            var welcomeStates = await _backend.GetAllGuildStatesAsync(ct);
             var updatedGuilds = new Dictionary<string, BotGuildSnapshot>(StringComparer.Ordinal);
+
             foreach (var guild in request.Guilds)
             {
                 if (string.IsNullOrWhiteSpace(guild.Id))
@@ -67,15 +57,23 @@ public sealed class PortalStateStore
                 }
 
                 updatedGuilds[guild.Id] = guild;
-                ReconcileGuildSeed(state, guild, now);
+                var mutatedState = ReconcileGuildSeed(welcomeStates, guild, now);
+                if (mutatedState is not null)
+                {
+                    welcomeStates[guild.Id] = mutatedState;
+                    await _backend.UpsertGuildStateAsync(mutatedState, ct);
+                }
             }
 
-            state.Guilds = updatedGuilds;
+            metadata.Guilds = updatedGuilds;
+            await _backend.WriteRuntimeMetadataAsync(metadata, ct);
 
             var directives = new List<PendingWelcomeDirective>();
-            foreach (var (guildId, welcomeState) in state.WelcomeStates)
+            var authoritativeApplied = new List<AuthoritativeAppliedWelcomeDto>();
+
+            foreach (var (guildId, welcomeState) in welcomeStates)
             {
-                if (!state.Guilds.ContainsKey(guildId))
+                if (!updatedGuilds.ContainsKey(guildId))
                 {
                     continue;
                 }
@@ -91,14 +89,26 @@ public sealed class PortalStateStore
                         WelcomeMessage = pending.WelcomeMessage
                     });
                 }
-            }
 
-            await SaveStateAtomicUnlockedAsync(state, ct);
+                if (welcomeState.AppliedConfig is { } applied)
+                {
+                    authoritativeApplied.Add(new AuthoritativeAppliedWelcomeDto
+                    {
+                        GuildId = guildId,
+                        Version = applied.Version,
+                        Enabled = applied.Enabled,
+                        ChannelId = applied.ChannelId,
+                        RemoveChannelId = welcomeState.MemberRemoveChannel,
+                        WelcomeMessage = applied.WelcomeMessage
+                    });
+                }
+            }
 
             return new BotSyncResponse
             {
                 ServerTimeUtc = now,
-                PendingDirectives = directives
+                PendingDirectives = directives,
+                AuthoritativeApplied = authoritativeApplied
             };
         }
         finally
@@ -112,12 +122,9 @@ public sealed class PortalStateStore
         await _mutex.WaitAsync(ct);
         try
         {
-            var state = await LoadStateOrCreateUnlockedAsync(ct);
             var now = _timeProvider.GetUtcNow();
-
-            if (!state.WelcomeStates.TryGetValue(ack.GuildId, out var welcomeState) ||
-                welcomeState.LatestAttempt is null ||
-                welcomeState.LatestAttempt.Version != ack.Version)
+            var welcomeState = await _backend.GetGuildStateAsync(ack.GuildId, ct);
+            if (welcomeState?.LatestAttempt is null || welcomeState.LatestAttempt.Version != ack.Version)
             {
                 return false;
             }
@@ -138,6 +145,8 @@ public sealed class PortalStateStore
                     UpdatedAtUtc = now,
                     UpdatedByUserId = attempt.UpdatedByUserId
                 };
+
+                await _backend.UpsertGuildStateAsync(welcomeState, ct);
             }
             else
             {
@@ -150,18 +159,23 @@ public sealed class PortalStateStore
                 attempt.UpdatedAtUtc = now;
 
                 // AppliedConfig is deliberately preserved untouched so the previous valid config stays active.
-                var guildName = state.Guilds.TryGetValue(ack.GuildId, out var g) ? g.Name : ack.GuildId;
-                AppendFailureUnlocked(state, new ApplyFailureEntry
-                {
-                    TimestampUtc = now,
-                    GuildId = ack.GuildId,
-                    GuildName = guildName,
-                    Version = ack.Version,
-                    Reason = reason
-                });
+                await _backend.UpsertGuildStateAsync(welcomeState, ct);
+
+                var metadata = await SafeReadMetadataAsync(ct);
+                var guildName = metadata.Guilds.TryGetValue(ack.GuildId, out var g) ? g.Name : ack.GuildId;
+                await _backend.AppendFailureAsync(
+                    new ApplyFailureEntry
+                    {
+                        TimestampUtc = now,
+                        GuildId = ack.GuildId,
+                        GuildName = guildName,
+                        Version = ack.Version,
+                        Reason = reason
+                    },
+                    _options.MaxFailureRecords,
+                    ct);
             }
 
-            await SaveStateAtomicUnlockedAsync(state, ct);
             return true;
         }
         finally
@@ -180,18 +194,13 @@ public sealed class PortalStateStore
         await _mutex.WaitAsync(ct);
         try
         {
-            var state = await LoadStateOrCreateUnlockedAsync(ct);
             var now = _timeProvider.GetUtcNow();
-
-            if (!state.WelcomeStates.TryGetValue(guildId, out var welcomeState))
-            {
-                welcomeState = new GuildWelcomeState
+            var welcomeState = await _backend.GetGuildStateAsync(guildId, ct)
+                ?? new GuildWelcomeState
                 {
                     GuildId = guildId,
                     NextVersion = 1
                 };
-                state.WelcomeStates[guildId] = welcomeState;
-            }
 
             var version = welcomeState.NextVersion++;
             var normalizedMessage = string.IsNullOrWhiteSpace(request.WelcomeMessage)
@@ -211,8 +220,11 @@ public sealed class PortalStateStore
                 UpdatedByUserId = userId
             };
 
-            await SaveStateAtomicUnlockedAsync(state, ct);
-            return MapGuildWelcomeView(state, guildId, fallbackGuildName);
+            await _backend.UpsertGuildStateAsync(welcomeState, ct);
+
+            var metadata = await SafeReadMetadataAsync(ct);
+            metadata.Guilds.TryGetValue(guildId, out var guildSnapshot);
+            return MapGuildWelcomeView(guildSnapshot, welcomeState, guildId, fallbackGuildName);
         }
         finally
         {
@@ -229,22 +241,23 @@ public sealed class PortalStateStore
         await _mutex.WaitAsync(ct);
         try
         {
-            var state = await LoadStateOrCreateUnlockedAsync(ct);
             var now = _timeProvider.GetUtcNow();
-            var guildName = state.Guilds.TryGetValue(guildId, out var g) && !string.IsNullOrWhiteSpace(g.Name)
+            var metadata = await SafeReadMetadataAsync(ct);
+            var guildName = metadata.Guilds.TryGetValue(guildId, out var g) && !string.IsNullOrWhiteSpace(g.Name)
                 ? g.Name
                 : fallbackGuildName;
 
-            AppendFailureUnlocked(state, new ApplyFailureEntry
-            {
-                TimestampUtc = now,
-                GuildId = guildId,
-                GuildName = string.IsNullOrWhiteSpace(guildName) ? guildId : guildName,
-                Version = null,
-                Reason = reason
-            });
-
-            await SaveStateAtomicUnlockedAsync(state, ct);
+            await _backend.AppendFailureAsync(
+                new ApplyFailureEntry
+                {
+                    TimestampUtc = now,
+                    GuildId = guildId,
+                    GuildName = string.IsNullOrWhiteSpace(guildName) ? guildId : guildName,
+                    Version = null,
+                    Reason = reason
+                },
+                _options.MaxFailureRecords,
+                ct);
         }
         finally
         {
@@ -261,8 +274,10 @@ public sealed class PortalStateStore
         await _mutex.WaitAsync(ct);
         try
         {
-            var state = await LoadStateOrCreateUnlockedAsync(ct);
-            return MapGuildWelcomeView(state, guildId, fallbackGuildName, liveChannelsOverride);
+            var metadata = await SafeReadMetadataAsync(ct);
+            metadata.Guilds.TryGetValue(guildId, out var guildSnapshot);
+            var welcomeState = await _backend.GetGuildStateAsync(guildId, ct);
+            return MapGuildWelcomeView(guildSnapshot, welcomeState, guildId, fallbackGuildName, liveChannelsOverride);
         }
         finally
         {
@@ -275,8 +290,8 @@ public sealed class PortalStateStore
         await _mutex.WaitAsync(ct);
         try
         {
-            var state = await LoadStateOrCreateUnlockedAsync(ct);
-            return state.Guilds.Values
+            var metadata = await SafeReadMetadataAsync(ct);
+            return metadata.Guilds.Values
                 .OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
@@ -291,8 +306,8 @@ public sealed class PortalStateStore
         await _mutex.WaitAsync(ct);
         try
         {
-            var state = await LoadStateOrCreateUnlockedAsync(ct);
-            return state.Guilds.TryGetValue(guildId, out var guild) ? guild : null;
+            var metadata = await SafeReadMetadataAsync(ct);
+            return metadata.Guilds.TryGetValue(guildId, out var guild) ? guild : null;
         }
         finally
         {
@@ -305,10 +320,12 @@ public sealed class PortalStateStore
         await _mutex.WaitAsync(ct);
         try
         {
-            PortalPersistentState state;
+            PortalRuntimeMetadata metadata;
+            IReadOnlyList<ApplyFailureEntry> recentFailures;
             try
             {
-                state = await LoadStateStrictUnlockedAsync(ct);
+                metadata = await _backend.ReadRuntimeMetadataAsync(ct);
+                recentFailures = await _backend.GetRecentFailuresAsync(_options.MaxFailureRecords, ct);
             }
             catch (Exception ex)
             {
@@ -325,22 +342,22 @@ public sealed class PortalStateStore
             string connectionStatus;
             string heartbeatDisplay;
 
-            if (state.LastHeartbeatUtc is null)
+            if (metadata.LastHeartbeatUtc is null)
             {
                 connectionStatus = "未知";
                 heartbeatDisplay = "尚未回報";
             }
             else
             {
-                heartbeatDisplay = FormatTimestamp(state.LastHeartbeatUtc.Value);
+                heartbeatDisplay = FormatTimestamp(metadata.LastHeartbeatUtc.Value);
                 var timeout = TimeSpan.FromSeconds(Math.Max(5, _options.HeartbeatTimeoutSeconds));
-                var elapsed = now - state.LastHeartbeatUtc.Value;
+                var elapsed = now - metadata.LastHeartbeatUtc.Value;
 
-                if (elapsed > timeout || state.BotIsConnected is null)
+                if (elapsed > timeout || metadata.BotIsConnected is null)
                 {
                     connectionStatus = "未知";
                 }
-                else if (state.BotIsConnected.Value)
+                else if (metadata.BotIsConnected.Value)
                 {
                     connectionStatus = "已連線";
                 }
@@ -350,7 +367,7 @@ public sealed class PortalStateStore
                 }
             }
 
-            var guilds = state.Guilds.Values
+            var guilds = metadata.Guilds.Values
                 .OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
                 .Select(g => new OwnerGuildItemDto
                 {
@@ -360,7 +377,7 @@ public sealed class PortalStateStore
                 })
                 .ToList();
 
-            var failures = state.RecentFailures
+            var failures = recentFailures
                 .OrderByDescending(f => f.TimestampUtc)
                 .Select(f => new OwnerFailureItemDto
                 {
@@ -377,8 +394,8 @@ public sealed class PortalStateStore
             {
                 ConnectionStatus = connectionStatus,
                 LastHeartbeatDisplay = heartbeatDisplay,
-                LastHeartbeatUtc = state.LastHeartbeatUtc,
-                BotTag = state.BotTag,
+                LastHeartbeatUtc = metadata.LastHeartbeatUtc,
+                BotTag = metadata.BotTag,
                 ReadOnly = true,
                 JoinedGuilds = guilds,
                 RecentFailures = failures
@@ -390,29 +407,55 @@ public sealed class PortalStateStore
         }
     }
 
-    private static void ReconcileGuildSeed(PortalPersistentState state, BotGuildSnapshot guild, DateTimeOffset now)
+    private async Task<PortalRuntimeMetadata> SafeReadMetadataAsync(CancellationToken ct)
+    {
+        try
+        {
+            return await _backend.ReadRuntimeMetadataAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not read runtime metadata; using empty runtime snapshot.");
+            return new PortalRuntimeMetadata();
+        }
+    }
+
+    /// <summary>
+    /// Seeds persistence when a guild has no stored record yet, or adopts an explicit newer version
+    /// reported by a Bot slash-command update. Never allows an unversioned/stale local Bot file
+    /// (e.g. after ephemeral container restart) to overwrite an already persisted AppliedConfig!
+    /// </summary>
+    private static GuildWelcomeState? ReconcileGuildSeed(
+        Dictionary<string, GuildWelcomeState> welcomeStates,
+        BotGuildSnapshot guild,
+        DateTimeOffset now)
     {
         if (guild.ActiveWelcome is null)
         {
-            return;
+            return null;
         }
 
         var seed = guild.ActiveWelcome;
-        var hasSeedData = seed.Enabled || !string.IsNullOrWhiteSpace(seed.ChannelId) || seed.AppliedVersion.HasValue;
+        var hasSeedData =
+            seed.Enabled ||
+            !string.IsNullOrWhiteSpace(seed.ChannelId) ||
+            !string.IsNullOrWhiteSpace(seed.RemoveChannelId) ||
+            seed.AppliedVersion.HasValue;
 
-        if (!state.WelcomeStates.TryGetValue(guild.Id, out var existing))
+        if (!welcomeStates.TryGetValue(guild.Id, out var existing))
         {
             if (!hasSeedData)
             {
-                return;
+                return null;
             }
 
             var initialVersion = Math.Max(1L, seed.AppliedVersion ?? 1L);
             var msg = string.IsNullOrWhiteSpace(seed.WelcomeMessage) ? "Welcome {user}!" : seed.WelcomeMessage;
-            var record = new GuildWelcomeState
+            return new GuildWelcomeState
             {
                 GuildId = guild.Id,
                 NextVersion = initialVersion + 1,
+                MemberRemoveChannel = seed.RemoveChannelId ?? string.Empty,
                 AppliedConfig = new WelcomeSettingSnapshot
                 {
                     Version = initialVersion,
@@ -433,96 +476,67 @@ public sealed class PortalStateStore
                     UpdatedByUserId = "bot-seed"
                 }
             };
-            state.WelcomeStates[guild.Id] = record;
-            return;
         }
 
         // Do not overwrite Pending or Failed attempts during background sync!
         if (existing.LatestAttempt is { Status: ApplyStatus.Pending or ApplyStatus.Failed })
         {
-            return;
+            return null;
         }
 
-        // If Bot reports an external update (e.g. via /set_join_ch slash command) while portal state is idle/Applied
-        var currentApplied = existing.AppliedConfig;
-        var incomingMsg = string.IsNullOrWhiteSpace(seed.WelcomeMessage) ? "Welcome {user}!" : seed.WelcomeMessage;
-        var incomingChannel = seed.ChannelId ?? string.Empty;
+        // Only adopt a Bot-reported welcome config if Bot explicitly carries a strictly newer AppliedVersion
+        // (e.g. bumped by a Discord slash command). Stale or unversioned local JSON after container restart is ignored!
+        var currentAppliedVer = existing.AppliedConfig?.Version ?? 0L;
+        var mutated = false;
 
-        if (currentApplied is null && hasSeedData)
+        if (!string.IsNullOrWhiteSpace(seed.RemoveChannelId) &&
+            string.IsNullOrWhiteSpace(existing.MemberRemoveChannel))
         {
-            var version = existing.NextVersion++;
+            existing.MemberRemoveChannel = seed.RemoveChannelId.Trim();
+            mutated = true;
+        }
+
+        if (seed.AppliedVersion.HasValue && seed.AppliedVersion.Value > currentAppliedVer)
+        {
+            var incomingMsg = string.IsNullOrWhiteSpace(seed.WelcomeMessage) ? "Welcome {user}!" : seed.WelcomeMessage;
+            var incomingChannel = seed.ChannelId ?? string.Empty;
+            var newVersion = Math.Max(seed.AppliedVersion.Value, existing.NextVersion);
+            existing.NextVersion = newVersion + 1;
+            existing.MemberRemoveChannel = !string.IsNullOrWhiteSpace(seed.RemoveChannelId)
+                ? seed.RemoveChannelId
+                : existing.MemberRemoveChannel;
             existing.AppliedConfig = new WelcomeSettingSnapshot
             {
-                Version = version,
+                Version = newVersion,
                 Enabled = seed.Enabled,
                 ChannelId = incomingChannel,
                 WelcomeMessage = incomingMsg,
                 UpdatedAtUtc = now,
-                UpdatedByUserId = "bot-sync"
+                UpdatedByUserId = "bot-slash-sync"
             };
             existing.LatestAttempt = new WelcomeAttemptRecord
             {
-                Version = version,
+                Version = newVersion,
                 Enabled = seed.Enabled,
                 ChannelId = incomingChannel,
                 WelcomeMessage = incomingMsg,
                 Status = ApplyStatus.Applied,
                 UpdatedAtUtc = now,
-                UpdatedByUserId = "bot-sync"
+                UpdatedByUserId = "bot-slash-sync"
             };
-            return;
+            mutated = true;
         }
 
-        if (currentApplied is not null &&
-            (currentApplied.Enabled != seed.Enabled ||
-             !string.Equals(currentApplied.ChannelId, incomingChannel, StringComparison.Ordinal) ||
-             !string.Equals(currentApplied.WelcomeMessage, incomingMsg, StringComparison.Ordinal)))
-        {
-            var version = existing.NextVersion++;
-            existing.AppliedConfig = new WelcomeSettingSnapshot
-            {
-                Version = version,
-                Enabled = seed.Enabled,
-                ChannelId = incomingChannel,
-                WelcomeMessage = incomingMsg,
-                UpdatedAtUtc = now,
-                UpdatedByUserId = "bot-sync"
-            };
-            existing.LatestAttempt = new WelcomeAttemptRecord
-            {
-                Version = version,
-                Enabled = seed.Enabled,
-                ChannelId = incomingChannel,
-                WelcomeMessage = incomingMsg,
-                Status = ApplyStatus.Applied,
-                UpdatedAtUtc = now,
-                UpdatedByUserId = "bot-sync"
-            };
-        }
-    }
-
-    private void AppendFailureUnlocked(PortalPersistentState state, ApplyFailureEntry entry)
-    {
-        state.RecentFailures.Add(entry);
-        var max = Math.Max(10, _options.MaxFailureRecords);
-        if (state.RecentFailures.Count > max)
-        {
-            state.RecentFailures = state.RecentFailures
-                .OrderByDescending(f => f.TimestampUtc)
-                .Take(max)
-                .ToList();
-        }
+        return mutated ? existing : null;
     }
 
     private static GuildWelcomeViewDto MapGuildWelcomeView(
-        PortalPersistentState state,
+        BotGuildSnapshot? guildSnapshot,
+        GuildWelcomeState? welcomeState,
         string guildId,
         string fallbackGuildName,
         IReadOnlyList<GuildChannelInfo>? liveChannelsOverride = null)
     {
-        state.Guilds.TryGetValue(guildId, out var guildSnapshot);
-        state.WelcomeStates.TryGetValue(guildId, out var welcomeState);
-
         var sourceChannels = liveChannelsOverride ?? (IReadOnlyList<GuildChannelInfo>?)guildSnapshot?.Channels ?? [];
         var channelLookup = sourceChannels.ToDictionary(c => c.Id, c => c.Name, StringComparer.Ordinal);
 
@@ -581,49 +595,5 @@ public sealed class PortalStateStore
             LatestAttempt = attemptDto,
             CurrentStatusText = currentStatusText
         };
-    }
-
-    private async Task<PortalPersistentState> LoadStateOrCreateUnlockedAsync(CancellationToken ct)
-    {
-        try
-        {
-            return await LoadStateStrictUnlockedAsync(ct);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Portal state file could not be read; initializing empty state.");
-            return new PortalPersistentState();
-        }
-    }
-
-    private async Task<PortalPersistentState> LoadStateStrictUnlockedAsync(CancellationToken ct)
-    {
-        if (!File.Exists(_stateFilePath))
-        {
-            return new PortalPersistentState();
-        }
-
-        var json = await File.ReadAllTextAsync(_stateFilePath, Encoding.UTF8, ct);
-        if (string.IsNullOrWhiteSpace(json))
-        {
-            return new PortalPersistentState();
-        }
-
-        var parsed = JsonSerializer.Deserialize<PortalPersistentState>(json, JsonOptions);
-        return parsed ?? new PortalPersistentState();
-    }
-
-    private async Task SaveStateAtomicUnlockedAsync(PortalPersistentState state, CancellationToken ct)
-    {
-        var directory = Path.GetDirectoryName(_stateFilePath);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        var tempFile = $"{_stateFilePath}.{Guid.NewGuid():N}.tmp";
-        var json = JsonSerializer.Serialize(state, JsonOptions);
-        await File.WriteAllTextAsync(tempFile, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct);
-        File.Move(tempFile, _stateFilePath, overwrite: true);
     }
 }
