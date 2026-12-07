@@ -25,7 +25,7 @@ Render 建立新服務時的首次部署須另行確認。此流程直接接既�
 C# 管理頁透過多階段 `.NET 10` Dockerfile（`web/Dockerfile`）部署為獨立的 Render Web Service，Python Bot 則繼續維持既有原生 Python 部署（`pip install -r requirements.txt` 與 `python main.py`）：
 
 1. **Supabase PostgreSQL 初始化與匯入**：
-   - 於 Supabase SQL Editor 執行 `supabase/migrations/001_welcome_portal_persistence.sql`，建立 `welcome_guild_settings` 與 `welcome_apply_failures` 資料表並啟用 RLS。
+   - 於 Supabase SQL Editor 執行 `supabase/migrations/001_welcome_portal_persistence.sql`，建立 `welcome_guild_settings`、`welcome_apply_failures` 資料表、RLS 與 5 個資料庫端原子更新 RPC 函式（若先前已執行過舊版 SQL，可直接重複執行此檔以補齊 RPC 函式）。
    - 若需將既有歡迎設定匯入 Supabase，於設定好環境變數後執行 `python scripts/import_welcome_to_supabase.py --file json/member_welcome.json`（可先加 `--dry-run` 預覽）。銀行（`bank.json`）、提醒（`reminder.json`）與身分組（`role_msg.json`）資料維持現狀。
 2. **Render C# 管理頁 Docker Web Service 設定**：
    - **Runtime**：`Docker`

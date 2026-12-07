@@ -10,8 +10,9 @@ DEFAULT_WELCOME_MESSAGE = "Welcome {user}!"
 
 class SupabaseWelcomeClient:
     """
-    Lightweight PostgREST client for `public.welcome_guild_settings` using Python's built-in
-    `http.client` (no extra third-party packages required; IPv4/HTTPS friendly on Render).
+    Lightweight PostgREST & PostgreSQL RPC client for `public.welcome_guild_settings` using
+    Python's built-in `http.client`. All runtime mutations execute via atomic PostgreSQL RPC
+    functions so stale application snapshots can never overwrite newer versions or unrelated columns.
     """
 
     def __init__(self, supabase_url: Optional[str] = None, service_role_key: Optional[str] = None, timeout: float = 8.0):
@@ -47,7 +48,99 @@ class SupabaseWelcomeClient:
             return rows[0]
         return None
 
-    def upsert_guild_row(self, row: Dict[str, Any]) -> None:
+    def set_remove_channel_atomic(self, guild_id: str, remove_channel_id: str) -> None:
+        """
+        Atomically updates ONLY `member_remove_channel` via PostgreSQL RPC `set_guild_remove_channel`.
+        Never reads a row snapshot and never touches welcome versions or Pending/Applied/Failed fields.
+        """
+        payload = json.dumps(
+            {
+                "p_guild_id": str(guild_id).strip(),
+                "p_remove_channel_id": str(remove_channel_id).strip(),
+            },
+            ensure_ascii=False,
+        )
+        status, _ = self._request(
+            "POST",
+            "/rest/v1/rpc/set_guild_remove_channel",
+            body=payload,
+            extra_headers={"Content-Type": "application/json"},
+        )
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase RPC set_guild_remove_channel failed with HTTP {status}")
+
+    def apply_slash_join_channel_atomic(
+        self,
+        guild_id: str,
+        channel_id: str,
+        expected_base_version: Optional[int],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Atomically updates join channel via PostgreSQL RPC `apply_slash_join_channel`, allocating the
+        new version inside PostgreSQL and refusing to overwrite if a newer version or Pending Web
+        directive already exists beyond `expected_base_version`.
+        """
+        payload = json.dumps(
+            {
+                "p_guild_id": str(guild_id).strip(),
+                "p_channel_id": str(channel_id).strip(),
+                "p_expected_base_version": int(expected_base_version) if expected_base_version is not None else None,
+            },
+            ensure_ascii=False,
+        )
+        status, body = self._request(
+            "POST",
+            "/rest/v1/rpc/apply_slash_join_channel",
+            body=payload,
+            extra_headers={"Content-Type": "application/json"},
+        )
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase RPC apply_slash_join_channel failed with HTTP {status}")
+        rows = json.loads(body) if body.strip() else []
+        return rows[0] if isinstance(rows, list) and rows else None
+
+    def seed_guild_welcome_if_absent_atomic(
+        self,
+        guild_id: str,
+        enabled: bool,
+        channel_id: str,
+        remove_channel_id: str,
+        welcome_message: str,
+        version: int = 1,
+        updated_by: str = "json-import",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Atomically inserts initial welcome settings if the guild has no welcome version yet in PostgreSQL,
+        without overwriting existing welcome settings or Pending Web versions.
+        """
+        payload = json.dumps(
+            {
+                "p_guild_id": str(guild_id).strip(),
+                "p_enabled": bool(enabled),
+                "p_channel_id": str(channel_id).strip(),
+                "p_remove_channel_id": str(remove_channel_id).strip(),
+                "p_welcome_message": welcome_message.strip() if welcome_message.strip() else DEFAULT_WELCOME_MESSAGE,
+                "p_version": max(1, int(version)),
+                "p_updated_by": updated_by,
+            },
+            ensure_ascii=False,
+        )
+        status, body = self._request(
+            "POST",
+            "/rest/v1/rpc/seed_guild_welcome_if_absent",
+            body=payload,
+            extra_headers={"Content-Type": "application/json"},
+        )
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase RPC seed_guild_welcome_if_absent failed with HTTP {status}")
+        rows = json.loads(body) if body.strip() else []
+        return rows[0] if isinstance(rows, list) and rows else None
+
+    def force_upsert_guild_row(self, row: Dict[str, Any]) -> None:
+        """
+        Used ONLY by `import_welcome_to_supabase.py --force` when an operator explicitly requests
+        overwriting existing Supabase rows from a backup JSON file.
+        """
         payload = json.dumps(row, ensure_ascii=False)
         extra_headers = {
             "Prefer": "resolution=merge-duplicates,return=minimal",
@@ -60,7 +153,7 @@ class SupabaseWelcomeClient:
             extra_headers=extra_headers,
         )
         if status < 200 or status >= 300:
-            raise RuntimeError(f"Supabase UPSERT guild {row.get('guild_id')} failed with HTTP {status}")
+            raise RuntimeError(f"Supabase force UPSERT guild {row.get('guild_id')} failed with HTTP {status}")
 
     def _request(
         self,
@@ -151,8 +244,8 @@ def import_legacy_welcome_json_to_supabase(
 ) -> Dict[str, List[str]]:
     """
     Imports legacy `member_welcome.json` into Supabase `public.welcome_guild_settings`.
-    Idempotent by default: existing guilds with an `applied_version` in Supabase are skipped
-    unless `force=True` (except backfilling missing `member_remove_channel`).
+    Idempotent & atomic by default (`seed_guild_welcome_if_absent` RPC): existing guilds with a
+    welcome version in Supabase are never overwritten unless `force=True`.
     """
     if not os.path.exists(json_path):
         raise FileNotFoundError(f"JSON file not found: {json_path}")
@@ -164,7 +257,7 @@ def import_legacy_welcome_json_to_supabase(
         raise ValueError("Root of welcome JSON must be a JSON object mapping guild_id -> settings")
 
     existing_rows: Dict[str, Dict[str, Any]] = {}
-    if not dry_run:
+    if not dry_run and not force:
         for row in client.fetch_all_guild_rows():
             gid = str(row.get("guild_id", "")).strip()
             if gid:
@@ -184,22 +277,35 @@ def import_legacy_welcome_json_to_supabase(
             imported.append(gid)
             continue
 
-        existing = existing_rows.get(gid)
-        if existing is not None and existing.get("applied_version") is not None and not force:
-            # Backfill member_remove_channel if empty in DB and present in JSON, without touching applied config!
-            existing_remove = str(existing.get("member_remove_channel", "") or "").strip()
-            new_remove = row_to_write["member_remove_channel"]
-            if not existing_remove and new_remove:
-                patched = dict(existing)
-                patched["member_remove_channel"] = new_remove
-                patched["updated_at"] = datetime.now(timezone.utc).isoformat()
-                client.upsert_guild_row(patched)
-                imported.append(gid)
-            else:
-                skipped.append(gid)
+        if force:
+            client.force_upsert_guild_row(row_to_write)
+            imported.append(gid)
             continue
 
-        client.upsert_guild_row(row_to_write)
+        existing = existing_rows.get(gid)
+        already_has_version = existing is not None and (
+            existing.get("applied_version") is not None or existing.get("latest_version") is not None
+        )
+        needs_remove_backfill = (
+            existing is not None
+            and not str(existing.get("member_remove_channel", "") or "").strip()
+            and bool(row_to_write["member_remove_channel"])
+        )
+
+        if already_has_version and not needs_remove_backfill:
+            skipped.append(gid)
+            continue
+
+        # Atomic DB-side seed_guild_welcome_if_absent ensures even concurrent Web saves during import are never overwritten
+        client.seed_guild_welcome_if_absent_atomic(
+            guild_id=gid,
+            enabled=bool(row_to_write["applied_enabled"]),
+            channel_id=str(row_to_write["applied_channel_id"] or ""),
+            remove_channel_id=str(row_to_write["member_remove_channel"] or ""),
+            welcome_message=str(row_to_write["applied_welcome_message"] or DEFAULT_WELCOME_MESSAGE),
+            version=int(row_to_write["applied_version"] or 1),
+            updated_by="json-import",
+        )
         imported.append(gid)
 
     return {"imported": imported, "skipped": skipped}

@@ -1,4 +1,4 @@
--- SuDo_bot Web Management Portal - Supabase PostgreSQL Schema
+-- SuDo_bot Web Management Portal - Supabase PostgreSQL Schema & Atomic RPC Operations
 -- Scope: Welcome settings, applied versions, pending/failed attempts, and apply failure logs.
 -- Bank, reminder, and reaction-role JSON data intentionally remain unchanged in v1.
 
@@ -46,3 +46,275 @@ create index if not exists idx_welcome_apply_failures_occurred_at
 -- Backend services access PostgREST strictly via server-side SUPABASE_SERVICE_ROLE_KEY.
 alter table public.welcome_guild_settings enable row level security;
 alter table public.welcome_apply_failures enable row level security;
+
+-- 1. Scoped update for /set_remove_ch: ONLY touches member_remove_channel (never welcome versions/status)
+create or replace function public.set_guild_remove_channel(
+    p_guild_id text,
+    p_remove_channel_id text
+)
+returns void
+language sql
+set search_path = public
+as $$
+    insert into public.welcome_guild_settings (guild_id, next_version, member_remove_channel, updated_at)
+    values (p_guild_id, 1, coalesce(btrim(p_remove_channel_id), ''), timezone('utc', now()))
+    on conflict (guild_id) do update
+    set member_remove_channel = excluded.member_remove_channel,
+        updated_at = timezone('utc', now());
+$$;
+
+-- 2. Atomic DB-side version allocation when saving a new Pending setting from the Web Portal
+create or replace function public.save_pending_welcome_setting(
+    p_guild_id text,
+    p_enabled boolean,
+    p_channel_id text,
+    p_welcome_message text,
+    p_updated_by text
+)
+returns setof public.welcome_guild_settings
+language plpgsql
+set search_path = public
+as $$
+declare
+    v_now timestamptz := timezone('utc', now());
+    v_enabled boolean := coalesce(p_enabled, false);
+    v_clean_ch text := case when coalesce(p_enabled, false) then coalesce(btrim(p_channel_id), '') else '' end;
+    v_trimmed_msg text := nullif(btrim(p_welcome_message), '');
+    v_ver bigint;
+    v_msg text;
+    v_row public.welcome_guild_settings;
+begin
+    insert into public.welcome_guild_settings (guild_id, next_version)
+    values (p_guild_id, 1)
+    on conflict (guild_id) do nothing;
+
+    select * into v_row
+    from public.welcome_guild_settings
+    where guild_id = p_guild_id
+    for update;
+
+    v_ver := greatest(
+        coalesce(v_row.next_version, 1),
+        coalesce(v_row.latest_version, 0) + 1,
+        coalesce(v_row.applied_version, 0) + 1
+    );
+    v_msg := coalesce(v_trimmed_msg, nullif(btrim(v_row.applied_welcome_message), ''), 'Welcome {user}!');
+
+    update public.welcome_guild_settings
+    set next_version = v_ver + 1,
+        latest_version = v_ver,
+        latest_enabled = v_enabled,
+        latest_channel_id = v_clean_ch,
+        latest_welcome_message = v_msg,
+        latest_status = 'Pending',
+        latest_failure_reason = null,
+        latest_updated_at = v_now,
+        latest_updated_by = coalesce(p_updated_by, ''),
+        updated_at = v_now
+    where guild_id = p_guild_id
+    returning * into v_row;
+
+    return next v_row;
+end;
+$$;
+
+-- 3. Atomic version-checked Bot ACK (refuses stale ACKs if a newer Pending version was already saved)
+create or replace function public.ack_welcome_setting_version(
+    p_guild_id text,
+    p_version bigint,
+    p_success boolean,
+    p_reason text default null
+)
+returns boolean
+language plpgsql
+set search_path = public
+as $$
+declare
+    v_now timestamptz := timezone('utc', now());
+    v_row public.welcome_guild_settings;
+begin
+    select * into v_row
+    from public.welcome_guild_settings
+    where guild_id = p_guild_id
+    for update;
+
+    if not found
+       or v_row.latest_version is distinct from p_version
+       or v_row.latest_status is distinct from 'Pending' then
+        return false;
+    end if;
+
+    if coalesce(p_success, false) then
+        update public.welcome_guild_settings
+        set latest_status = 'Applied',
+            latest_failure_reason = null,
+            latest_updated_at = v_now,
+            applied_version = v_row.latest_version,
+            applied_enabled = v_row.latest_enabled,
+            applied_channel_id = v_row.latest_channel_id,
+            applied_welcome_message = v_row.latest_welcome_message,
+            applied_updated_at = v_now,
+            applied_updated_by = v_row.latest_updated_by,
+            updated_at = v_now
+        where guild_id = p_guild_id
+          and latest_version = p_version;
+    else
+        update public.welcome_guild_settings
+        set latest_status = 'Failed',
+            latest_failure_reason = coalesce(nullif(btrim(p_reason), ''), 'Bot 套用設定時回報未知錯誤'),
+            latest_updated_at = v_now,
+            updated_at = v_now
+        where guild_id = p_guild_id
+          and latest_version = p_version;
+    end if;
+
+    return true;
+end;
+$$;
+
+-- 4. Atomic idempotent seed (first-time Bot sync or safe JSON import): never overwrites existing welcome versions
+create or replace function public.seed_guild_welcome_if_absent(
+    p_guild_id text,
+    p_enabled boolean,
+    p_channel_id text,
+    p_remove_channel_id text,
+    p_welcome_message text,
+    p_version bigint default 1,
+    p_updated_by text default 'bot-seed'
+)
+returns setof public.welcome_guild_settings
+language plpgsql
+set search_path = public
+as $$
+declare
+    v_now timestamptz := timezone('utc', now());
+    v_ver bigint := greatest(1, coalesce(p_version, 1));
+    v_enabled boolean := coalesce(p_enabled, false);
+    v_ch text := case when coalesce(p_enabled, false) then coalesce(btrim(p_channel_id), '') else '' end;
+    v_rem text := coalesce(btrim(p_remove_channel_id), '');
+    v_msg text := coalesce(nullif(btrim(p_welcome_message), ''), 'Welcome {user}!');
+    v_row public.welcome_guild_settings;
+begin
+    insert into public.welcome_guild_settings (guild_id, next_version)
+    values (p_guild_id, 1)
+    on conflict (guild_id) do nothing;
+
+    select * into v_row
+    from public.welcome_guild_settings
+    where guild_id = p_guild_id
+    for update;
+
+    if v_row.applied_version is null and v_row.latest_version is null then
+        update public.welcome_guild_settings
+        set next_version = greatest(v_row.next_version, v_ver + 1),
+            applied_version = v_ver,
+            applied_enabled = v_enabled,
+            applied_channel_id = v_ch,
+            applied_welcome_message = v_msg,
+            applied_updated_at = v_now,
+            applied_updated_by = coalesce(p_updated_by, 'bot-seed'),
+            member_remove_channel = case
+                when btrim(v_row.member_remove_channel) = '' and v_rem <> '' then v_rem
+                else v_row.member_remove_channel
+            end,
+            latest_version = v_ver,
+            latest_enabled = v_enabled,
+            latest_channel_id = v_ch,
+            latest_welcome_message = v_msg,
+            latest_status = 'Applied',
+            latest_failure_reason = null,
+            latest_updated_at = v_now,
+            latest_updated_by = coalesce(p_updated_by, 'bot-seed'),
+            updated_at = v_now
+        where guild_id = p_guild_id
+        returning * into v_row;
+    elsif btrim(v_row.member_remove_channel) = '' and v_rem <> '' then
+        update public.welcome_guild_settings
+        set member_remove_channel = v_rem,
+            updated_at = v_now
+        where guild_id = p_guild_id
+        returning * into v_row;
+    end if;
+
+    return next v_row;
+end;
+$$;
+
+-- 5. Atomic Discord /set_join_ch update: guards against stale base snapshots and never overwrites a Pending Web version
+create or replace function public.apply_slash_join_channel(
+    p_guild_id text,
+    p_channel_id text,
+    p_expected_base_version bigint default null
+)
+returns setof public.welcome_guild_settings
+language plpgsql
+set search_path = public
+as $$
+declare
+    v_now timestamptz := timezone('utc', now());
+    v_ch text := coalesce(btrim(p_channel_id), '');
+    v_enabled boolean := (coalesce(btrim(p_channel_id), '') <> '');
+    v_ver bigint;
+    v_msg text;
+    v_row public.welcome_guild_settings;
+begin
+    insert into public.welcome_guild_settings (guild_id, next_version)
+    values (p_guild_id, 1)
+    on conflict (guild_id) do nothing;
+
+    select * into v_row
+    from public.welcome_guild_settings
+    where guild_id = p_guild_id
+    for update;
+
+    -- Prevent stale Bot snapshot from overwriting a newer Web Pending version or newer committed version
+    if v_row.latest_status = 'Pending'
+       or (p_expected_base_version is not null
+           and greatest(coalesce(v_row.latest_version, 0), coalesce(v_row.applied_version, 0)) > p_expected_base_version) then
+        return next v_row;
+        return;
+    end if;
+
+    v_ver := greatest(
+        coalesce(v_row.next_version, 1),
+        coalesce(v_row.latest_version, 0) + 1,
+        coalesce(v_row.applied_version, 0) + 1
+    );
+    v_msg := coalesce(nullif(btrim(v_row.applied_welcome_message), ''), 'Welcome {user}!');
+
+    update public.welcome_guild_settings
+    set next_version = v_ver + 1,
+        applied_version = v_ver,
+        applied_enabled = v_enabled,
+        applied_channel_id = case when v_enabled then v_ch else '' end,
+        applied_welcome_message = v_msg,
+        applied_updated_at = v_now,
+        applied_updated_by = 'discord-slash',
+        latest_version = v_ver,
+        latest_enabled = v_enabled,
+        latest_channel_id = case when v_enabled then v_ch else '' end,
+        latest_welcome_message = v_msg,
+        latest_status = 'Applied',
+        latest_failure_reason = null,
+        latest_updated_at = v_now,
+        latest_updated_by = 'discord-slash',
+        updated_at = v_now
+    where guild_id = p_guild_id
+    returning * into v_row;
+
+    return next v_row;
+end;
+$$;
+
+-- Restrict RPC execution strictly to backend service_role
+revoke all on function public.set_guild_remove_channel(text, text) from public, anon, authenticated;
+revoke all on function public.save_pending_welcome_setting(text, boolean, text, text, text) from public, anon, authenticated;
+revoke all on function public.ack_welcome_setting_version(text, bigint, boolean, text) from public, anon, authenticated;
+revoke all on function public.seed_guild_welcome_if_absent(text, boolean, text, text, text, bigint, text) from public, anon, authenticated;
+revoke all on function public.apply_slash_join_channel(text, text, bigint) from public, anon, authenticated;
+
+grant execute on function public.set_guild_remove_channel(text, text) to service_role;
+grant execute on function public.save_pending_welcome_setting(text, boolean, text, text, text) to service_role;
+grant execute on function public.ack_welcome_setting_version(text, bigint, boolean, text) to service_role;
+grant execute on function public.seed_guild_welcome_if_absent(text, boolean, text, text, text, bigint, text) to service_role;
+grant execute on function public.apply_slash_join_channel(text, text, bigint) to service_role;

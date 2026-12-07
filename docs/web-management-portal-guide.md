@@ -111,7 +111,7 @@ PORTAL_SYNC_INTERVAL_SECONDS=5
 
 ### 4.2.1 Supabase 資料表建立與舊 JSON 匯入
 
-1. 於獨立的 Supabase 測試／正式專案開啟 **SQL Editor**，執行 [`supabase/migrations/001_welcome_portal_persistence.sql`](../supabase/migrations/001_welcome_portal_persistence.sql) 建立 `public.welcome_guild_settings` 與 `public.welcome_apply_failures`（已預設啟用 RLS，僅允許後端 Service Role 存取）。
+1. 於獨立的 Supabase 測試／正式專案開啟 **SQL Editor**，執行 [`supabase/migrations/001_welcome_portal_persistence.sql`](../supabase/migrations/001_welcome_portal_persistence.sql) 建立 `public.welcome_guild_settings`、`public.welcome_apply_failures` 資料表、RLS，以及資料庫端原子更新 RPC 函式（`set_guild_remove_channel`、`save_pending_welcome_setting`、`ack_welcome_setting_version`、`seed_guild_welcome_if_absent`、`apply_slash_join_channel`；可重複執行以原地升級）。
 2. 使用匯入工具將既有 `json/member_welcome.json` 匯入 Supabase（預設採冪等保護，不會覆蓋雲端已存在設定；銀行、提醒與身分組 JSON 不會被更動）：
    ```powershell
    # 先預覽將匯入的伺服器清單（不寫入雲端）

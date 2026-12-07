@@ -57,16 +57,54 @@ public sealed class PortalStateStore
                 }
 
                 updatedGuilds[guild.Id] = guild;
-                var mutatedState = ReconcileGuildSeed(welcomeStates, guild, now);
-                if (mutatedState is not null)
+                if (guild.ActiveWelcome is { } seed)
                 {
-                    welcomeStates[guild.Id] = mutatedState;
-                    await _backend.UpsertGuildStateAsync(mutatedState, ct);
+                    var hasSeedData =
+                        seed.Enabled ||
+                        !string.IsNullOrWhiteSpace(seed.ChannelId) ||
+                        !string.IsNullOrWhiteSpace(seed.RemoveChannelId) ||
+                        seed.AppliedVersion.HasValue;
+
+                    if (!welcomeStates.TryGetValue(guild.Id, out var existing) ||
+                        (existing.AppliedConfig is null && existing.LatestAttempt is null))
+                    {
+                        if (hasSeedData)
+                        {
+                            welcomeStates[guild.Id] = await _backend.SeedGuildIfAbsentAsync(guild.Id, seed, now, ct);
+                        }
+                    }
+                    else
+                    {
+                        if (string.IsNullOrWhiteSpace(existing.MemberRemoveChannel) &&
+                            !string.IsNullOrWhiteSpace(seed.RemoveChannelId))
+                        {
+                            welcomeStates[guild.Id] = await _backend.SeedGuildIfAbsentAsync(guild.Id, seed, now, ct);
+                            existing = welcomeStates[guild.Id];
+                        }
+
+                        var currentHighest = Math.Max(
+                            existing.AppliedConfig?.Version ?? 0L,
+                            existing.LatestAttempt?.Version ?? 0L);
+
+                        if (existing.LatestAttempt is not { Status: ApplyStatus.Pending } &&
+                            seed.AppliedVersion.HasValue &&
+                            seed.AppliedVersion.Value > currentHighest)
+                        {
+                            var adopted = await _backend.AdoptNewerBotSlashVersionAsync(guild.Id, seed, now, ct);
+                            if (adopted is not null)
+                            {
+                                welcomeStates[guild.Id] = adopted;
+                            }
+                        }
+                    }
                 }
             }
 
             metadata.Guilds = updatedGuilds;
             await _backend.WriteRuntimeMetadataAsync(metadata, ct);
+
+            // Re-read authoritative guild states so any concurrent DB-side update is reflected accurately
+            welcomeStates = await _backend.GetAllGuildStatesAsync(ct);
 
             var directives = new List<PendingWelcomeDirective>();
             var authoritativeApplied = new List<AuthoritativeAppliedWelcomeDto>();
@@ -123,44 +161,25 @@ public sealed class PortalStateStore
         try
         {
             var now = _timeProvider.GetUtcNow();
-            var welcomeState = await _backend.GetGuildStateAsync(ack.GuildId, ct);
-            if (welcomeState?.LatestAttempt is null || welcomeState.LatestAttempt.Version != ack.Version)
+            var reason = string.IsNullOrWhiteSpace(ack.Reason)
+                ? "Bot 套用設定時回報未知錯誤"
+                : ack.Reason.Trim();
+
+            var transitioned = await _backend.AckWelcomeVersionAtomicAsync(
+                ack.GuildId,
+                ack.Version,
+                ack.Success,
+                ack.Success ? null : reason,
+                now,
+                ct);
+
+            if (!transitioned)
             {
                 return false;
             }
 
-            var attempt = welcomeState.LatestAttempt;
-            if (ack.Success)
+            if (!ack.Success)
             {
-                attempt.Status = ApplyStatus.Applied;
-                attempt.FailureReason = null;
-                attempt.UpdatedAtUtc = now;
-
-                welcomeState.AppliedConfig = new WelcomeSettingSnapshot
-                {
-                    Version = attempt.Version,
-                    Enabled = attempt.Enabled,
-                    ChannelId = attempt.ChannelId,
-                    WelcomeMessage = attempt.WelcomeMessage,
-                    UpdatedAtUtc = now,
-                    UpdatedByUserId = attempt.UpdatedByUserId
-                };
-
-                await _backend.UpsertGuildStateAsync(welcomeState, ct);
-            }
-            else
-            {
-                var reason = string.IsNullOrWhiteSpace(ack.Reason)
-                    ? "Bot 套用設定時回報未知錯誤"
-                    : ack.Reason.Trim();
-
-                attempt.Status = ApplyStatus.Failed;
-                attempt.FailureReason = reason;
-                attempt.UpdatedAtUtc = now;
-
-                // AppliedConfig is deliberately preserved untouched so the previous valid config stays active.
-                await _backend.UpsertGuildStateAsync(welcomeState, ct);
-
                 var metadata = await SafeReadMetadataAsync(ct);
                 var guildName = metadata.Guilds.TryGetValue(ack.GuildId, out var g) ? g.Name : ack.GuildId;
                 await _backend.AppendFailureAsync(
@@ -195,36 +214,18 @@ public sealed class PortalStateStore
         try
         {
             var now = _timeProvider.GetUtcNow();
-            var welcomeState = await _backend.GetGuildStateAsync(guildId, ct)
-                ?? new GuildWelcomeState
-                {
-                    GuildId = guildId,
-                    NextVersion = 1
-                };
-
-            var version = welcomeState.NextVersion++;
-            var normalizedMessage = string.IsNullOrWhiteSpace(request.WelcomeMessage)
-                ? (welcomeState.AppliedConfig?.WelcomeMessage ?? "Welcome {user}!")
-                : request.WelcomeMessage.Trim();
-            var normalizedChannel = request.Enabled ? request.ChannelId.Trim() : string.Empty;
-
-            welcomeState.LatestAttempt = new WelcomeAttemptRecord
-            {
-                Version = version,
-                Enabled = request.Enabled,
-                ChannelId = normalizedChannel,
-                WelcomeMessage = normalizedMessage,
-                Status = ApplyStatus.Pending,
-                FailureReason = null,
-                UpdatedAtUtc = now,
-                UpdatedByUserId = userId
-            };
-
-            await _backend.UpsertGuildStateAsync(welcomeState, ct);
+            var updatedState = await _backend.SavePendingWelcomeAtomicAsync(
+                guildId,
+                request.Enabled,
+                request.ChannelId,
+                request.WelcomeMessage,
+                userId,
+                now,
+                ct);
 
             var metadata = await SafeReadMetadataAsync(ct);
             metadata.Guilds.TryGetValue(guildId, out var guildSnapshot);
-            return MapGuildWelcomeView(guildSnapshot, welcomeState, guildId, fallbackGuildName);
+            return MapGuildWelcomeView(guildSnapshot, updatedState, guildId, fallbackGuildName);
         }
         finally
         {
@@ -418,116 +419,6 @@ public sealed class PortalStateStore
             _logger.LogWarning(ex, "Could not read runtime metadata; using empty runtime snapshot.");
             return new PortalRuntimeMetadata();
         }
-    }
-
-    /// <summary>
-    /// Seeds persistence when a guild has no stored record yet, or adopts an explicit newer version
-    /// reported by a Bot slash-command update. Never allows an unversioned/stale local Bot file
-    /// (e.g. after ephemeral container restart) to overwrite an already persisted AppliedConfig!
-    /// </summary>
-    private static GuildWelcomeState? ReconcileGuildSeed(
-        Dictionary<string, GuildWelcomeState> welcomeStates,
-        BotGuildSnapshot guild,
-        DateTimeOffset now)
-    {
-        if (guild.ActiveWelcome is null)
-        {
-            return null;
-        }
-
-        var seed = guild.ActiveWelcome;
-        var hasSeedData =
-            seed.Enabled ||
-            !string.IsNullOrWhiteSpace(seed.ChannelId) ||
-            !string.IsNullOrWhiteSpace(seed.RemoveChannelId) ||
-            seed.AppliedVersion.HasValue;
-
-        if (!welcomeStates.TryGetValue(guild.Id, out var existing))
-        {
-            if (!hasSeedData)
-            {
-                return null;
-            }
-
-            var initialVersion = Math.Max(1L, seed.AppliedVersion ?? 1L);
-            var msg = string.IsNullOrWhiteSpace(seed.WelcomeMessage) ? "Welcome {user}!" : seed.WelcomeMessage;
-            return new GuildWelcomeState
-            {
-                GuildId = guild.Id,
-                NextVersion = initialVersion + 1,
-                MemberRemoveChannel = seed.RemoveChannelId ?? string.Empty,
-                AppliedConfig = new WelcomeSettingSnapshot
-                {
-                    Version = initialVersion,
-                    Enabled = seed.Enabled,
-                    ChannelId = seed.ChannelId ?? string.Empty,
-                    WelcomeMessage = msg,
-                    UpdatedAtUtc = now,
-                    UpdatedByUserId = "bot-seed"
-                },
-                LatestAttempt = new WelcomeAttemptRecord
-                {
-                    Version = initialVersion,
-                    Enabled = seed.Enabled,
-                    ChannelId = seed.ChannelId ?? string.Empty,
-                    WelcomeMessage = msg,
-                    Status = ApplyStatus.Applied,
-                    UpdatedAtUtc = now,
-                    UpdatedByUserId = "bot-seed"
-                }
-            };
-        }
-
-        // Do not overwrite Pending or Failed attempts during background sync!
-        if (existing.LatestAttempt is { Status: ApplyStatus.Pending or ApplyStatus.Failed })
-        {
-            return null;
-        }
-
-        // Only adopt a Bot-reported welcome config if Bot explicitly carries a strictly newer AppliedVersion
-        // (e.g. bumped by a Discord slash command). Stale or unversioned local JSON after container restart is ignored!
-        var currentAppliedVer = existing.AppliedConfig?.Version ?? 0L;
-        var mutated = false;
-
-        if (!string.IsNullOrWhiteSpace(seed.RemoveChannelId) &&
-            string.IsNullOrWhiteSpace(existing.MemberRemoveChannel))
-        {
-            existing.MemberRemoveChannel = seed.RemoveChannelId.Trim();
-            mutated = true;
-        }
-
-        if (seed.AppliedVersion.HasValue && seed.AppliedVersion.Value > currentAppliedVer)
-        {
-            var incomingMsg = string.IsNullOrWhiteSpace(seed.WelcomeMessage) ? "Welcome {user}!" : seed.WelcomeMessage;
-            var incomingChannel = seed.ChannelId ?? string.Empty;
-            var newVersion = Math.Max(seed.AppliedVersion.Value, existing.NextVersion);
-            existing.NextVersion = newVersion + 1;
-            existing.MemberRemoveChannel = !string.IsNullOrWhiteSpace(seed.RemoveChannelId)
-                ? seed.RemoveChannelId
-                : existing.MemberRemoveChannel;
-            existing.AppliedConfig = new WelcomeSettingSnapshot
-            {
-                Version = newVersion,
-                Enabled = seed.Enabled,
-                ChannelId = incomingChannel,
-                WelcomeMessage = incomingMsg,
-                UpdatedAtUtc = now,
-                UpdatedByUserId = "bot-slash-sync"
-            };
-            existing.LatestAttempt = new WelcomeAttemptRecord
-            {
-                Version = newVersion,
-                Enabled = seed.Enabled,
-                ChannelId = incomingChannel,
-                WelcomeMessage = incomingMsg,
-                Status = ApplyStatus.Applied,
-                UpdatedAtUtc = now,
-                UpdatedByUserId = "bot-slash-sync"
-            };
-            mutated = true;
-        }
-
-        return mutated ? existing : null;
     }
 
     private static GuildWelcomeViewDto MapGuildWelcomeView(
