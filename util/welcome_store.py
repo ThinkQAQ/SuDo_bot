@@ -3,6 +3,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -28,6 +29,13 @@ class JoinChannelUpdateResult:
     config: Optional[GuildWelcomeConfig]
 
 
+@dataclass(frozen=True)
+class RemoveChannelUpdateResult:
+    applied: bool
+    reason: Optional[str]
+    config: Optional[GuildWelcomeConfig]
+
+
 def format_welcome_message(template: str, member_id: int, guild_name: str) -> str:
     effective_template = template if (isinstance(template, str) and template.strip()) else DEFAULT_WELCOME_MESSAGE
 
@@ -44,10 +52,12 @@ def format_welcome_message(template: str, member_id: int, guild_name: str) -> st
 
 class WelcomeStore:
     """
-    Backward-compatible, per-guild isolated storage for welcome/leave settings.
-    - `/set_remove_ch` ONLY updates `member_remove_channel` via atomic DB RPC `set_guild_remove_channel`.
-    - `/set_join_ch` allocates its version atomically in DB via `apply_slash_join_channel` with stale-version guard.
-    - Never writes full-row snapshots back to Supabase.
+    Thread-safe, per-guild isolated storage for welcome/leave settings shared across
+    `/set_join_ch`, `/set_remove_ch`, and `PortalSync`.
+    - Never holds a whole-dictionary snapshot across remote Supabase network calls.
+    - Re-acquires `self._lock` after network I/O and mutates ONLY the target guild's relevant fields,
+      preventing concurrent updates across guilds (or join vs leave channel on the same guild)
+      from overwriting each other.
     """
 
     def __init__(
@@ -57,6 +67,7 @@ class WelcomeStore:
     ):
         self._file_path = file_path or os.getenv("WELCOME_CONFIG_PATH", "json/member_welcome.json")
         self._supabase = supabase_client
+        self._lock = threading.RLock()
         self._cache: Optional[Dict[str, Dict[str, Any]]] = None
         self._supabase_hydrated = False
 
@@ -70,7 +81,7 @@ class WelcomeStore:
             return self._supabase
         return SupabaseWelcomeClient()
 
-    def reload(self) -> Dict[str, Dict[str, Any]]:
+    def _load_local_file_unlocked(self) -> Dict[str, Dict[str, Any]]:
         local_data: Dict[str, Dict[str, Any]] = {}
         if os.path.exists(self._file_path):
             with open(self._file_path, "r", encoding="utf-8") as f:
@@ -80,15 +91,26 @@ class WelcomeStore:
                     if not isinstance(loaded, dict):
                         raise ValueError("member_welcome.json root must be a JSON object")
                     local_data = loaded
+        return local_data
 
-        self._cache = local_data
-        self.hydrate_from_supabase()
+    def _ensure_local_loaded_unlocked(self) -> Dict[str, Dict[str, Any]]:
+        if self._cache is None:
+            self._cache = self._load_local_file_unlocked()
         return self._cache
+
+    def reload(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            self._cache = self._load_local_file_unlocked()
+            self._supabase_hydrated = False
+        self.hydrate_from_supabase()
+        with self._lock:
+            return copy.deepcopy(self._ensure_local_loaded_unlocked())
 
     def hydrate_from_supabase(self) -> bool:
         """
-        Loads authoritative applied welcome settings from Supabase `welcome_guild_settings` when configured,
-        overriding any stale local ephemeral container file for guilds persisted in Supabase.
+        Loads authoritative applied welcome settings from Supabase `welcome_guild_settings` when configured.
+        Network fetch runs outside `self._lock`; merge runs atomically under `self._lock` with version
+        monotonicity so concurrent newer updates are never clobbered.
         """
         client = self.supabase_client
         if not client.is_configured:
@@ -99,54 +121,95 @@ class WelcomeStore:
         except Exception:
             return False
 
-        if self._cache is None:
-            self._cache = {}
+        with self._lock:
+            was_hydrated = self._supabase_hydrated
+            current = self._ensure_local_loaded_unlocked()
+            merged = copy.deepcopy(current)
+            changed = False
 
-        merged = copy.deepcopy(self._cache)
-        changed = False
-        for row in rows:
-            gid = str(row.get("guild_id", "") or "").strip()
-            if not gid:
-                continue
+            for row in rows:
+                gid = str(row.get("guild_id", "") or "").strip()
+                if not gid:
+                    continue
 
-            existing = dict(merged.get(gid) or {"member_join_channel": "", "member_remove_channel": ""})
-            if "member_remove_channel" in row and row["member_remove_channel"] is not None:
-                existing["member_remove_channel"] = str(row.get("member_remove_channel", "") or "").strip()
+                existing = dict(merged.get(gid) or {"member_join_channel": "", "member_remove_channel": ""})
 
-            applied_ver = row.get("applied_version")
-            if isinstance(applied_ver, int):
-                enabled = bool(row.get("applied_enabled"))
-                ch_id = str(row.get("applied_channel_id", "") or "").strip() if enabled else ""
-                raw_msg = row.get("applied_welcome_message")
-                msg = raw_msg if (isinstance(raw_msg, str) and raw_msg.strip()) else DEFAULT_WELCOME_MESSAGE
+                if "member_remove_channel" in row and row["member_remove_channel"] is not None:
+                    remote_rem = str(row.get("member_remove_channel", "") or "").strip()
+                    local_rem = str(existing.get("member_remove_channel", "") or "").strip()
+                    # On initial hydration adopt DB leave channel; if already hydrated do not erase a non-empty concurrent update
+                    if not was_hydrated or not local_rem or remote_rem:
+                        if not (was_hydrated and local_rem and not remote_rem):
+                            existing["member_remove_channel"] = remote_rem
 
-                existing["welcome_enabled"] = enabled
-                existing["member_join_channel"] = ch_id
-                existing["welcome_message"] = msg
-                existing["applied_version"] = applied_ver
+                applied_ver = row.get("applied_version")
+                local_ver = existing.get("applied_version")
+                if isinstance(applied_ver, int) and (not isinstance(local_ver, int) or applied_ver >= local_ver):
+                    enabled = bool(row.get("applied_enabled"))
+                    ch_id = str(row.get("applied_channel_id", "") or "").strip() if enabled else ""
+                    raw_msg = row.get("applied_welcome_message")
+                    msg = raw_msg if (isinstance(raw_msg, str) and raw_msg.strip()) else DEFAULT_WELCOME_MESSAGE
 
-            if merged.get(gid) != existing:
-                merged[gid] = existing
-                changed = True
+                    existing["welcome_enabled"] = enabled
+                    existing["member_join_channel"] = ch_id
+                    existing["welcome_message"] = msg
+                    existing["applied_version"] = applied_ver
 
-        self._cache = merged
-        self._supabase_hydrated = True
-        if changed:
-            try:
-                self._write_atomic(merged)
-            except OSError:
-                pass
-        return True
+                if merged.get(gid) != existing:
+                    merged[gid] = existing
+                    changed = True
+
+            self._cache = merged
+            self._supabase_hydrated = True
+            if changed:
+                try:
+                    self._write_atomic_unlocked(merged)
+                except OSError:
+                    pass
+            return True
 
     def _ensure_loaded(self) -> Dict[str, Dict[str, Any]]:
-        if self._cache is None:
-            return self.reload()
-        return self._cache
+        need_hydrate = False
+        with self._lock:
+            if self._cache is None:
+                self._cache = self._load_local_file_unlocked()
+                need_hydrate = self.supabase_client.is_configured and not self._supabase_hydrated
+            elif self.supabase_client.is_configured and not self._supabase_hydrated:
+                need_hydrate = True
 
-    def get_guild_config(self, guild_id: int | str) -> Optional[GuildWelcomeConfig]:
-        data = self._ensure_loaded()
-        key = str(guild_id)
-        entry = data.get(key)
+        if need_hydrate:
+            self.hydrate_from_supabase()
+
+        with self._lock:
+            return self._ensure_local_loaded_unlocked()
+
+    def peek_has_join_channel(self, guild_id: int | str) -> Optional[bool]:
+        """
+        Non-blocking check used before acknowledging a Discord interaction:
+        returns `None` if remote Supabase hydration has not occurred yet so the caller can
+        `defer()` the Discord interaction first before performing network I/O.
+        """
+        with self._lock:
+            if self.supabase_client.is_configured and not self._supabase_hydrated:
+                return None
+            data = self._ensure_local_loaded_unlocked()
+            cfg = self._parse_guild_entry(str(guild_id), data.get(str(guild_id)))
+            return bool(cfg and cfg.channel_id)
+
+    def peek_has_remove_channel(self, guild_id: int | str) -> Optional[bool]:
+        """
+        Non-blocking check used before acknowledging a Discord interaction:
+        returns `None` if remote Supabase hydration has not occurred yet.
+        """
+        with self._lock:
+            if self.supabase_client.is_configured and not self._supabase_hydrated:
+                return None
+            data = self._ensure_local_loaded_unlocked()
+            cfg = self._parse_guild_entry(str(guild_id), data.get(str(guild_id)))
+            return bool(cfg and cfg.remove_channel_id)
+
+    @staticmethod
+    def _parse_guild_entry(key: str, entry: Any) -> Optional[GuildWelcomeConfig]:
         if not isinstance(entry, dict):
             return None
 
@@ -173,6 +236,12 @@ class WelcomeStore:
             applied_version=applied_ver,
         )
 
+    def get_guild_config(self, guild_id: int | str) -> Optional[GuildWelcomeConfig]:
+        data = self._ensure_loaded()
+        with self._lock:
+            key = str(guild_id)
+            return self._parse_guild_entry(key, data.get(key))
+
     def has_join_channel(self, guild_id: int | str) -> bool:
         cfg = self.get_guild_config(guild_id)
         return bool(cfg and cfg.channel_id)
@@ -184,21 +253,22 @@ class WelcomeStore:
     def try_set_join_channel(self, guild_id: int | str, channel_id: int | str) -> JoinChannelUpdateResult:
         """
         Attempts to update the join welcome channel via `/set_join_ch`.
-        When Supabase is configured, the update must be accepted atomically by PostgreSQL.
-        If rejected (e.g. a Pending version exists on the Web Portal), local cache and disk
-        keep the confirmed `applied_*` channel and `applied=False` is returned with a user-facing reason.
+        - Reads `base_version` under `_lock`, performs Supabase RPC outside `_lock`, then re-acquires `_lock`
+          and updates ONLY `guild_id` on the latest cache so concurrent updates to other guilds or
+          `member_remove_channel` are never overwritten.
+        - If rejected (e.g. a Pending version exists on the Web Portal), preserves the confirmed `applied_*`
+          channel and returns `applied=False` with a user-facing reason.
         """
-        current_cache = self._ensure_loaded()
-        data = copy.deepcopy(current_cache)
+        self._ensure_loaded()
         key = str(guild_id)
-        existing_entry = data.get(key)
-        entry = dict(existing_entry or {"member_join_channel": "", "member_remove_channel": ""})
-
         ch_str = str(channel_id).strip()
         target_enabled = bool(ch_str)
         target_ch = ch_str if target_enabled else ""
-        prev_ver = entry.get("applied_version")
-        base_version = int(prev_ver) if isinstance(prev_ver, int) else 0
+
+        with self._lock:
+            initial_cache = self._ensure_local_loaded_unlocked()
+            prev_ver = (initial_cache.get(key) or {}).get("applied_version")
+            base_version = int(prev_ver) if isinstance(prev_ver, int) else 0
 
         client = self.supabase_client
         if client.is_configured:
@@ -235,101 +305,140 @@ class WelcomeStore:
                 and db_applied_ch == target_ch
             )
 
-            if accepted:
-                entry["member_join_channel"] = db_applied_ch if db_applied_enabled else ""
-                entry["welcome_enabled"] = db_applied_enabled
-                raw_msg = db_row.get("applied_welcome_message")
-                entry["welcome_message"] = (
-                    raw_msg if (isinstance(raw_msg, str) and raw_msg.strip()) else DEFAULT_WELCOME_MESSAGE
-                )
-                entry["applied_version"] = int(db_applied_ver)
-                if "member_remove_channel" in db_row and db_row["member_remove_channel"] is not None:
-                    entry["member_remove_channel"] = str(db_row.get("member_remove_channel", "") or "").strip()
-                data[key] = entry
-                self._write_atomic(data)
-                self._cache = data
+            with self._lock:
+                latest_cache = self._ensure_local_loaded_unlocked()
+                data = copy.deepcopy(latest_cache)
+                existing_entry = data.get(key)
+                entry = dict(existing_entry or {"member_join_channel": "", "member_remove_channel": ""})
+                current_local_ver = entry.get("applied_version")
+
+                if accepted:
+                    # Only apply if PortalSync didn't already apply an even higher version while RPC was in flight
+                    if not isinstance(current_local_ver, int) or int(db_applied_ver) >= current_local_ver:
+                        entry["member_join_channel"] = db_applied_ch if db_applied_enabled else ""
+                        entry["welcome_enabled"] = db_applied_enabled
+                        raw_msg = db_row.get("applied_welcome_message")
+                        entry["welcome_message"] = (
+                            raw_msg if (isinstance(raw_msg, str) and raw_msg.strip()) else DEFAULT_WELCOME_MESSAGE
+                        )
+                        entry["applied_version"] = int(db_applied_ver)
+                    if not str(entry.get("member_remove_channel", "") or "").strip():
+                        rem_from_db = str(db_row.get("member_remove_channel", "") or "").strip()
+                        if rem_from_db:
+                            entry["member_remove_channel"] = rem_from_db
+                    data[key] = entry
+                    if data != latest_cache:
+                        self._write_atomic_unlocked(data)
+                        self._cache = data
+                    return JoinChannelUpdateResult(
+                        applied=True,
+                        reason=None,
+                        config=self._parse_guild_entry(key, self._cache.get(key)),
+                    )
+
+                # Rejected by Supabase: keep/reconcile ONLY confirmed `applied_*` fields (never write `ch_str`!)
+                if isinstance(db_applied_ver, int):
+                    if not isinstance(current_local_ver, int) or db_applied_ver >= current_local_ver:
+                        entry["welcome_enabled"] = db_applied_enabled
+                        entry["member_join_channel"] = db_applied_ch if db_applied_enabled else ""
+                        raw_msg = db_row.get("applied_welcome_message")
+                        entry["welcome_message"] = (
+                            raw_msg if (isinstance(raw_msg, str) and raw_msg.strip()) else DEFAULT_WELCOME_MESSAGE
+                        )
+                        entry["applied_version"] = db_applied_ver
+                    if not str(entry.get("member_remove_channel", "") or "").strip():
+                        rem_from_db = str(db_row.get("member_remove_channel", "") or "").strip()
+                        if rem_from_db:
+                            entry["member_remove_channel"] = rem_from_db
+                    data[key] = entry
+                elif existing_entry is not None and not isinstance(current_local_ver, int):
+                    entry["welcome_enabled"] = False
+                    entry["member_join_channel"] = ""
+                    entry.pop("applied_version", None)
+                    if not str(entry.get("member_remove_channel", "") or "").strip():
+                        rem_from_db = str(db_row.get("member_remove_channel", "") or "").strip()
+                        if rem_from_db:
+                            entry["member_remove_channel"] = rem_from_db
+                    data[key] = entry
+
+                if data != latest_cache:
+                    self._write_atomic_unlocked(data)
+                    self._cache = data
+
+                if db_latest_status == "Pending":
+                    reject_reason = "此次設定未套用：管理頁目前有待套用的歡迎設定版本，已保留原生效頻道。"
+                else:
+                    reject_reason = "此次設定未套用：雲端歡迎設定已有較新版本，已保留目前生效頻道，請重新確認後再試。"
+
                 return JoinChannelUpdateResult(
-                    applied=True,
-                    reason=None,
-                    config=self.get_guild_config(key),
+                    applied=False,
+                    reason=reject_reason,
+                    config=self._parse_guild_entry(key, self._cache.get(key)),
                 )
-
-            # Rejected by Supabase: keep/reconcile ONLY the confirmed `applied_*` configuration (never write `ch_str`!)
-            if isinstance(db_applied_ver, int):
-                entry["welcome_enabled"] = db_applied_enabled
-                entry["member_join_channel"] = db_applied_ch if db_applied_enabled else ""
-                raw_msg = db_row.get("applied_welcome_message")
-                entry["welcome_message"] = (
-                    raw_msg if (isinstance(raw_msg, str) and raw_msg.strip()) else DEFAULT_WELCOME_MESSAGE
-                )
-                entry["applied_version"] = db_applied_ver
-                if "member_remove_channel" in db_row and db_row["member_remove_channel"] is not None:
-                    entry["member_remove_channel"] = str(db_row.get("member_remove_channel", "") or "").strip()
-                data[key] = entry
-            elif existing_entry is not None:
-                entry["welcome_enabled"] = False
-                entry["member_join_channel"] = ""
-                entry.pop("applied_version", None)
-                if "member_remove_channel" in db_row and db_row["member_remove_channel"] is not None:
-                    entry["member_remove_channel"] = str(db_row.get("member_remove_channel", "") or "").strip()
-                data[key] = entry
-
-            if data != current_cache:
-                self._write_atomic(data)
-                self._cache = data
-
-            if db_latest_status == "Pending":
-                reject_reason = "此次設定未套用：管理頁目前有待套用的歡迎設定版本，已保留原生效頻道。"
-            else:
-                reject_reason = "此次設定未套用：雲端歡迎設定已有較新版本，已保留目前生效頻道，請重新確認後再試。"
-
-            return JoinChannelUpdateResult(
-                applied=False,
-                reason=reject_reason,
-                config=self.get_guild_config(key),
-            )
 
         # Offline / local-JSON-only mode (Supabase not configured)
-        entry["member_join_channel"] = target_ch
-        entry["welcome_enabled"] = target_enabled
-        if "welcome_message" not in entry or not str(entry.get("welcome_message", "")).strip():
-            entry["welcome_message"] = DEFAULT_WELCOME_MESSAGE
-        entry["applied_version"] = base_version + 1
+        with self._lock:
+            latest_cache = self._ensure_local_loaded_unlocked()
+            data = copy.deepcopy(latest_cache)
+            entry = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
+            local_prev = entry.get("applied_version")
+            local_base = int(local_prev) if isinstance(local_prev, int) else 0
 
-        data[key] = entry
-        self._write_atomic(data)
-        self._cache = data
-        return JoinChannelUpdateResult(
-            applied=True,
-            reason=None,
-            config=self.get_guild_config(key),
-        )
+            entry["member_join_channel"] = target_ch
+            entry["welcome_enabled"] = target_enabled
+            if "welcome_message" not in entry or not str(entry.get("welcome_message", "")).strip():
+                entry["welcome_message"] = DEFAULT_WELCOME_MESSAGE
+            entry["applied_version"] = local_base + 1
+
+            data[key] = entry
+            self._write_atomic_unlocked(data)
+            self._cache = data
+            return JoinChannelUpdateResult(
+                applied=True,
+                reason=None,
+                config=self._parse_guild_entry(key, self._cache.get(key)),
+            )
 
     def set_join_channel(self, guild_id: int | str, channel_id: int | str) -> Optional[GuildWelcomeConfig]:
         return self.try_set_join_channel(guild_id, channel_id).config
 
-    def set_remove_channel(self, guild_id: int | str, channel_id: int | str) -> GuildWelcomeConfig:
+    def try_set_remove_channel(self, guild_id: int | str, channel_id: int | str) -> RemoveChannelUpdateResult:
         """
-        Updates ONLY `member_remove_channel` locally and via atomic column-scoped RPC in Supabase.
-        Never touches welcome versions, welcome message, join channel, or Pending/Applied status.
+        Updates ONLY `member_remove_channel` via atomic column-scoped RPC in Supabase (outside `_lock`),
+        then merges ONLY `member_remove_channel` into the latest cache under `_lock` so concurrent updates
+        to other guilds or welcome fields on the same guild are never overwritten.
         """
-        data = copy.deepcopy(self._ensure_loaded())
+        self._ensure_loaded()
         key = str(guild_id)
         remove_ch = str(channel_id).strip()
-        entry = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
-        entry["member_remove_channel"] = remove_ch
-        data[key] = entry
-        self._write_atomic(data)
-        self._cache = data
 
         client = self.supabase_client
         if client.is_configured:
             try:
                 client.set_remove_channel_atomic(key, remove_ch)
             except Exception:
-                pass
+                return RemoveChannelUpdateResult(
+                    applied=False,
+                    reason="此次設定未套用：無法連線更新雲端離開通知頻道，已保留原設定。",
+                    config=self.get_guild_config(key),
+                )
 
-        return self.get_guild_config(key)  # type: ignore[return-value]
+        with self._lock:
+            latest_cache = self._ensure_local_loaded_unlocked()
+            data = copy.deepcopy(latest_cache)
+            entry = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
+            entry["member_remove_channel"] = remove_ch
+            data[key] = entry
+            self._write_atomic_unlocked(data)
+            self._cache = data
+            return RemoveChannelUpdateResult(
+                applied=True,
+                reason=None,
+                config=self._parse_guild_entry(key, self._cache.get(key)),
+            )
+
+    def set_remove_channel(self, guild_id: int | str, channel_id: int | str) -> Optional[GuildWelcomeConfig]:
+        return self.try_set_remove_channel(guild_id, channel_id).config
 
     def apply_portal_directive(
         self,
@@ -340,81 +449,87 @@ class WelcomeStore:
         welcome_message: str,
     ) -> GuildWelcomeConfig:
         """
-        Atomically applies a validated portal configuration for `guild_id` without altering other guilds
-        or `member_remove_channel`. If disk write fails, in-memory cache remains unchanged.
+        Atomically applies a validated portal configuration for `guild_id` under `self._lock`
+        without altering other guilds or `member_remove_channel`.
         """
-        data = copy.deepcopy(self._ensure_loaded())
-        key = str(guild_id)
-        existing = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
+        self._ensure_loaded()
+        with self._lock:
+            latest_cache = self._ensure_local_loaded_unlocked()
+            data = copy.deepcopy(latest_cache)
+            key = str(guild_id)
+            existing = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
 
-        normalized_msg = welcome_message.strip() if welcome_message.strip() else DEFAULT_WELCOME_MESSAGE
-        normalized_ch = str(channel_id).strip() if enabled else ""
+            normalized_msg = welcome_message.strip() if welcome_message.strip() else DEFAULT_WELCOME_MESSAGE
+            normalized_ch = str(channel_id).strip() if enabled else ""
 
-        existing["welcome_enabled"] = bool(enabled)
-        existing["member_join_channel"] = normalized_ch
-        existing["welcome_message"] = normalized_msg
-        existing["applied_version"] = int(version)
-        if "member_remove_channel" not in existing:
-            existing["member_remove_channel"] = ""
+            existing["welcome_enabled"] = bool(enabled)
+            existing["member_join_channel"] = normalized_ch
+            existing["welcome_message"] = normalized_msg
+            existing["applied_version"] = int(version)
+            if "member_remove_channel" not in existing:
+                existing["member_remove_channel"] = ""
 
-        data[key] = existing
-        self._write_atomic(data)
-        self._cache = data
-        return self.get_guild_config(key)  # type: ignore[return-value]
+            data[key] = existing
+            self._write_atomic_unlocked(data)
+            self._cache = data
+            return self._parse_guild_entry(key, self._cache.get(key))  # type: ignore[return-value]
 
     def reconcile_authoritative_applied(self, applied_items: List[Dict[str, Any]]) -> None:
         """
         Ensures a restarted Bot container adopts any newer `AppliedConfig` returned by the Web Portal's
-        Supabase store without clobbering newer local versions or a newer local `member_remove_channel`.
+        Supabase store under `self._lock` without clobbering newer local versions or other guilds.
         """
         if not applied_items:
             return
 
-        data = copy.deepcopy(self._ensure_loaded())
-        changed = False
+        self._ensure_loaded()
+        with self._lock:
+            latest_cache = self._ensure_local_loaded_unlocked()
+            data = copy.deepcopy(latest_cache)
+            changed = False
 
-        for item in applied_items:
-            gid = str(item.get("guildId", "") or "").strip()
-            if not gid.isdigit():
-                continue
+            for item in applied_items:
+                gid = str(item.get("guildId", "") or "").strip()
+                if not gid.isdigit():
+                    continue
 
-            remote_ver = int(item.get("version", 0) or 0)
-            if remote_ver <= 0:
-                continue
+                remote_ver = int(item.get("version", 0) or 0)
+                if remote_ver <= 0:
+                    continue
 
-            existing = dict(data.get(gid) or {"member_join_channel": "", "member_remove_channel": ""})
-            local_ver = existing.get("applied_version")
-            rem_ch = str(item.get("removeChannelId", "") or "").strip()
+                existing = dict(data.get(gid) or {"member_join_channel": "", "member_remove_channel": ""})
+                local_ver = existing.get("applied_version")
+                rem_ch = str(item.get("removeChannelId", "") or "").strip()
 
-            if rem_ch and not str(existing.get("member_remove_channel", "") or "").strip():
-                existing["member_remove_channel"] = rem_ch
+                if rem_ch and not str(existing.get("member_remove_channel", "") or "").strip():
+                    existing["member_remove_channel"] = rem_ch
+                    data[gid] = existing
+                    changed = True
+
+                if isinstance(local_ver, int) and local_ver >= remote_ver:
+                    continue
+
+                enabled = bool(item.get("enabled", False))
+                ch_id = str(item.get("channelId", "") or "").strip() if enabled else ""
+                raw_msg = str(item.get("welcomeMessage", "") or "").strip()
+                msg = raw_msg if raw_msg else DEFAULT_WELCOME_MESSAGE
+
+                existing["welcome_enabled"] = enabled
+                existing["member_join_channel"] = ch_id
+                existing["welcome_message"] = msg
+                existing["applied_version"] = remote_ver
+
                 data[gid] = existing
                 changed = True
 
-            if isinstance(local_ver, int) and local_ver >= remote_ver:
-                continue
+            if changed:
+                self._cache = data
+                try:
+                    self._write_atomic_unlocked(data)
+                except OSError:
+                    pass
 
-            enabled = bool(item.get("enabled", False))
-            ch_id = str(item.get("channelId", "") or "").strip() if enabled else ""
-            raw_msg = str(item.get("welcomeMessage", "") or "").strip()
-            msg = raw_msg if raw_msg else DEFAULT_WELCOME_MESSAGE
-
-            existing["welcome_enabled"] = enabled
-            existing["member_join_channel"] = ch_id
-            existing["welcome_message"] = msg
-            existing["applied_version"] = remote_ver
-
-            data[gid] = existing
-            changed = True
-
-        if changed:
-            self._cache = data
-            try:
-                self._write_atomic(data)
-            except OSError:
-                pass
-
-    def _write_atomic(self, data: Dict[str, Dict[str, Any]]) -> None:
+    def _write_atomic_unlocked(self, data: Dict[str, Dict[str, Any]]) -> None:
         parent_dir = os.path.dirname(os.path.abspath(self._file_path))
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)

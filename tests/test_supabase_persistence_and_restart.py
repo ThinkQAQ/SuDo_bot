@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +31,7 @@ class _MockSupabaseState:
         self.welcome_rows: dict[str, dict] = {}
         self.failure_rows: list[dict] = []
         self.raw_welcome_table_post_count = 0
+        self.rpc_pre_hook = None
 
 
 def _now_iso() -> str:
@@ -125,6 +127,9 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
 
             if parsed.path.startswith("/rest/v1/rpc/"):
                 fn_name = parsed.path[len("/rest/v1/rpc/"):]
+                hook = state.rpc_pre_hook
+                if hook is not None:
+                    hook(fn_name, body)
                 with state.lock:
                     self._handle_rpc_locked(fn_name, body)
                 return
@@ -587,6 +592,7 @@ class SupabasePersistenceAndRestartE2ETests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             bot_welcome_path = os.path.join(tmp_dir, "member_welcome.json")
             store = WelcomeStore(bot_welcome_path, supabase_client=sb_client)
+            store.hydrate_from_supabase()
 
             ch_a = FakeTextChannel(1101, "channel-a", can_send=True)
             ch_b = FakeTextChannel(1102, "channel-b", can_send=True)
@@ -618,6 +624,7 @@ class SupabasePersistenceAndRestartE2ETests(unittest.IsolatedAsyncioTestCase):
                 author=author,
                 response=SimpleNamespace(
                     is_done=lambda: is_done,
+                    defer=AsyncMock(),
                     send_message=AsyncMock(side_effect=fake_send_message),
                 ),
                 original_response=AsyncMock(return_value=SimpleNamespace(id=901)),
@@ -675,6 +682,307 @@ class SupabasePersistenceAndRestartE2ETests(unittest.IsolatedAsyncioTestCase):
             followup_send.assert_awaited_once_with("設置成功")
             self.assertEqual(sb_client.fetch_guild_row("1001")["applied_channel_id"], "1102")
             self.assertEqual(store.get_guild_config("1001").channel_id, "1102")
+
+    async def test_concurrent_two_guilds_and_portal_sync_shared_store_no_overwrite(self):
+        """
+        Regression test for concurrent updates sharing a single `WelcomeStore` across
+        `/set_join_ch`, `/set_remove_ch`, and `PortalSync`:
+          - Guild A (1001) starts `/set_join_ch` (1102) and blocks mid-flight inside Supabase RPC.
+          - While Guild A's RPC is suspended mid-flight:
+            * Guild B (2002) executes `/set_join_ch` (2202) and `/set_remove_ch` (2299).
+            * `PortalSync` applies a directive on Guild C (3003 -> 3302, v4).
+            * Guild A (1001) also executes `/set_remove_ch` (1199).
+          - Guild A's `/set_join_ch` finishes LAST.
+          - Verifies NO concurrent update was overwritten in memory, on local JSON disk, or in Supabase.
+        """
+        sb_client = SupabaseWelcomeClient(self.supabase_url, self.supabase_key)
+        for gid, ch_id in (("1001", "1101"), ("2002", "2201"), ("3003", "3301")):
+            sb_client.seed_guild_welcome_if_absent_atomic(
+                guild_id=gid,
+                enabled=True,
+                channel_id=ch_id,
+                remove_channel_id="",
+                welcome_message=f"Init {gid} {{user}}!",
+                version=1,
+                updated_by="init",
+            )
+
+        guild_a_rpc_entered = threading.Event()
+        release_guild_a_rpc = threading.Event()
+
+        def rpc_hook(fn_name: str, body: dict) -> None:
+            if fn_name == "apply_slash_join_channel" and str(body.get("p_guild_id")) == "1001":
+                guild_a_rpc_entered.set()
+                if not release_guild_a_rpc.wait(timeout=10.0):
+                    raise RuntimeError("Timed out waiting to release Guild A RPC")
+
+        self.db_state.rpc_pre_hook = rpc_hook
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                welcome_path = os.path.join(tmp_dir, "member_welcome.json")
+                shared_store = WelcomeStore(welcome_path, supabase_client=sb_client)
+                shared_store.hydrate_from_supabase()
+
+                guild_a = FakeGuild(1001, "Alpha", [FakeTextChannel(1101, "a1"), FakeTextChannel(1102, "a2")])
+                guild_b = FakeGuild(2002, "Beta", [FakeTextChannel(2201, "b1"), FakeTextChannel(2202, "b2")])
+                guild_c = FakeGuild(3003, "Gamma", [FakeTextChannel(3301, "c1"), FakeTextChannel(3302, "c2")])
+                bot = FakeBot([guild_a, guild_b, guild_c])
+
+                member_cog = Member(bot, store=shared_store)
+                sync_cog = PortalSync(bot, store=shared_store, portal_api_url="http://127.0.0.1:9", shared_secret="aaaaaaaaaaaa")
+
+                def make_overwrite_inter(target_guild: FakeGuild, msg_id: int):
+                    holder = {}
+                    done_flag = False
+
+                    async def send_prompt(text, view=None):
+                        nonlocal done_flag
+                        done_flag = True
+                        holder["view"] = view
+
+                    followup = AsyncMock()
+                    author = SimpleNamespace(id=77)
+                    inter = SimpleNamespace(
+                        guild=target_guild,
+                        author=author,
+                        response=SimpleNamespace(
+                            is_done=lambda: done_flag,
+                            defer=AsyncMock(),
+                            send_message=AsyncMock(side_effect=send_prompt),
+                        ),
+                        original_response=AsyncMock(return_value=SimpleNamespace(id=msg_id)),
+                        followup=SimpleNamespace(send=followup),
+                    )
+                    return inter, holder, followup
+
+                def make_first_time_inter(target_guild: FakeGuild):
+                    done_flag = False
+
+                    async def do_defer():
+                        nonlocal done_flag
+                        done_flag = True
+
+                    followup = AsyncMock()
+                    inter = SimpleNamespace(
+                        guild=target_guild,
+                        author=SimpleNamespace(id=77),
+                        response=SimpleNamespace(
+                            is_done=lambda: done_flag,
+                            defer=AsyncMock(side_effect=do_defer),
+                            send_message=AsyncMock(),
+                        ),
+                        followup=SimpleNamespace(send=followup),
+                    )
+                    return inter, followup
+
+                inter_a_join, holder_a, followup_a_join = make_overwrite_inter(guild_a, 101)
+                inter_b_join, holder_b, followup_b_join = make_overwrite_inter(guild_b, 202)
+                inter_b_rem, followup_b_rem = make_first_time_inter(guild_b)
+                inter_a_rem, followup_a_rem = make_first_time_inter(guild_a)
+
+                async def auto_confirm_wait_for(_event, check=None):
+                    for h, mid in ((holder_a, 101), (holder_b, 202)):
+                        view = h.get("view")
+                        if view is not None and view.value is None:
+                            view.value = True
+                            if check is not None:
+                                check(SimpleNamespace(message=SimpleNamespace(id=mid), author=SimpleNamespace(id=77)))
+
+                bot.wait_for = auto_confirm_wait_for
+
+                # 1. Start Guild A `/set_join_ch` -> enters Supabase RPC and blocks
+                task_a_join = asyncio.create_task(
+                    member_cog.set_join_ch.callback(member_cog, inter_a_join, channel_id=1102)
+                )
+                entered = await asyncio.to_thread(guild_a_rpc_entered.wait, 5.0)
+                self.assertTrue(entered, "Guild A RPC did not enter barrier")
+
+                # 2. Concurrently execute Guild B `/set_join_ch` + `/set_remove_ch`, Guild A `/set_remove_ch`,
+                #    and `PortalSync.apply_directive_locally` on Guild C while Guild A is suspended mid-RPC!
+                await asyncio.gather(
+                    member_cog.set_join_ch.callback(member_cog, inter_b_join, channel_id=2202),
+                    member_cog.set_remove_ch.callback(member_cog, inter_b_rem, channel_id=2299),
+                    member_cog.set_remove_ch.callback(member_cog, inter_a_rem, channel_id=1199),
+                )
+                ack_c = sync_cog.apply_directive_locally(
+                    {
+                        "guildId": "3003",
+                        "version": 4,
+                        "enabled": True,
+                        "channelId": "3302",
+                        "welcomeMessage": "PortalSync Gamma {user}!",
+                    }
+                )
+                self.assertTrue(ack_c["success"])
+
+                # 3. Release Guild A so its `/set_join_ch` finishes LAST
+                release_guild_a_rpc.set()
+                await task_a_join
+
+                followup_a_join.assert_awaited_once_with("設置成功")
+                followup_b_join.assert_awaited_once_with("設置成功")
+                followup_b_rem.assert_awaited_once_with("設置成功")
+                followup_a_rem.assert_awaited_once_with("設置成功")
+
+                # 4. Verify in-memory store preserved ALL concurrent updates across Guilds A, B, and C!
+                cfg_a = shared_store.get_guild_config("1001")
+                cfg_b = shared_store.get_guild_config("2002")
+                cfg_c = shared_store.get_guild_config("3003")
+
+                self.assertEqual(cfg_a.channel_id, "1102")
+                self.assertEqual(cfg_a.remove_channel_id, "1199")
+                self.assertEqual(cfg_b.channel_id, "2202")
+                self.assertEqual(cfg_b.remove_channel_id, "2299")
+                self.assertEqual(cfg_c.channel_id, "3302")
+                self.assertEqual(cfg_c.welcome_message, "PortalSync Gamma {user}!")
+                self.assertEqual(cfg_c.applied_version, 4)
+
+                # 5. Verify on-disk JSON file ALSO has all three guilds intact!
+                with open(welcome_path, "r", encoding="utf-8") as f:
+                    disk = json.load(f)
+                self.assertEqual(disk["1001"]["member_join_channel"], "1102")
+                self.assertEqual(disk["1001"]["member_remove_channel"], "1199")
+                self.assertEqual(disk["2002"]["member_join_channel"], "2202")
+                self.assertEqual(disk["2002"]["member_remove_channel"], "2299")
+                self.assertEqual(disk["3003"]["member_join_channel"], "3302")
+                self.assertEqual(disk["3003"]["applied_version"], 4)
+        finally:
+            release_guild_a_rpc.set()
+            self.db_state.rpc_pre_hook = None
+
+    async def test_first_time_set_channel_defers_before_slow_supabase_and_replies_actual_result(self):
+        """
+        Regression test for first-time channel setup against slow Supabase responses:
+          1) First-time `/set_join_ch` (slow success): confirms interaction via `defer()` BEFORE
+             Supabase completes, waits for slow response, then replies "設置成功" via `followup.send`.
+          2) First-time `/set_join_ch` (slow rejection due to existing Pending Web version): confirms
+             interaction via `defer()` BEFORE Supabase completes, then replies actual rejected ("未套用")
+             result via `followup.send` without saving rejected channel locally.
+          3) First-time `/set_remove_ch` (slow response): confirms via `defer()` first, then replies
+             actual result via `followup.send`.
+        """
+        sb_client = SupabaseWelcomeClient(self.supabase_url, self.supabase_key)
+
+        # Pre-seed Guild 5005 with ONLY a Pending v1 Web setting (no active applied_channel_id yet!)
+        status, _ = sb_client._request(
+            "POST",
+            "/rest/v1/rpc/save_pending_welcome_setting",
+            body=json.dumps(
+                {
+                    "p_guild_id": "5005",
+                    "p_enabled": True,
+                    "p_channel_id": "5509",
+                    "p_welcome_message": "Pending first-time {user}!",
+                    "p_updated_by": "web-admin",
+                },
+                ensure_ascii=False,
+            ),
+            extra_headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+
+        rpc_entered = threading.Event()
+        release_rpc = threading.Event()
+
+        def slow_rpc_hook(_fn_name: str, _body: dict) -> None:
+            rpc_entered.set()
+            if not release_rpc.wait(timeout=10.0):
+                raise RuntimeError("Timed out waiting on slow Supabase RPC barrier")
+
+        self.db_state.rpc_pre_hook = slow_rpc_hook
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                welcome_path = os.path.join(tmp_dir, "member_welcome.json")
+                # Start with a COLD unhydrated WelcomeStore to verify even cold hydration defers first!
+                store = WelcomeStore(welcome_path, supabase_client=sb_client)
+
+                guild_4004 = FakeGuild(4004, "Delta", [FakeTextChannel(4401, "delta-welcome")])
+                guild_5005 = FakeGuild(5005, "Epsilon", [FakeTextChannel(5501, "eps-attempt"), FakeTextChannel(5509, "eps-pending")])
+                bot = FakeBot([guild_4004, guild_5005])
+                member_cog = Member(bot, store=store)
+
+                def build_inter(g: FakeGuild):
+                    done = False
+
+                    async def do_defer():
+                        nonlocal done
+                        done = True
+
+                    defer_mock = AsyncMock(side_effect=do_defer)
+                    send_msg_mock = AsyncMock()
+                    followup_mock = AsyncMock()
+                    inter = SimpleNamespace(
+                        guild=g,
+                        author=SimpleNamespace(id=99),
+                        response=SimpleNamespace(
+                            is_done=lambda: done,
+                            defer=defer_mock,
+                            send_message=send_msg_mock,
+                        ),
+                        followup=SimpleNamespace(send=followup_mock),
+                    )
+                    return inter, defer_mock, send_msg_mock, followup_mock
+
+                # Case 1: First-time `/set_join_ch` on Guild 4004 (slow success)
+                inter1, defer1, send1, followup1 = build_inter(guild_4004)
+                task1 = asyncio.create_task(member_cog.set_join_ch.callback(member_cog, inter1, channel_id=4401))
+                self.assertTrue(await asyncio.to_thread(rpc_entered.wait, 5.0))
+
+                # While Supabase RPC is STILL blocked and slow: Discord MUST already have received `defer()`!
+                defer1.assert_awaited_once()
+                send1.assert_not_awaited()
+                followup1.assert_not_awaited()
+
+                await asyncio.sleep(0.15)  # Simulate additional slow Supabase latency
+                release_rpc.set()
+                await task1
+
+                followup1.assert_awaited_once_with("設置成功")
+                send1.assert_not_awaited()
+                self.assertEqual(store.get_guild_config("4004").channel_id, "4401")
+
+                # Case 2: First-time `/set_join_ch` on Guild 5005 (warm store, slow rejection due to Pending v1)
+                rpc_entered.clear()
+                release_rpc.clear()
+                inter2, defer2, send2, followup2 = build_inter(guild_5005)
+                task2 = asyncio.create_task(member_cog.set_join_ch.callback(member_cog, inter2, channel_id=5501))
+                self.assertTrue(await asyncio.to_thread(rpc_entered.wait, 5.0))
+
+                defer2.assert_awaited_once()
+                followup2.assert_not_awaited()
+
+                await asyncio.sleep(0.15)
+                release_rpc.set()
+                await task2
+
+                followup2.assert_awaited_once()
+                reject_reply = followup2.await_args.args[0]
+                self.assertIn("未套用", reject_reply)
+                self.assertNotIn("設置成功", reject_reply)
+                send2.assert_not_awaited()
+                cfg_5005 = store.get_guild_config("5005")
+                self.assertTrue(cfg_5005 is None or cfg_5005.channel_id == "")
+
+                # Case 3: First-time `/set_remove_ch` on Guild 4004 (slow response)
+                rpc_entered.clear()
+                release_rpc.clear()
+                inter3, defer3, send3, followup3 = build_inter(guild_4004)
+                task3 = asyncio.create_task(member_cog.set_remove_ch.callback(member_cog, inter3, channel_id=4499))
+                self.assertTrue(await asyncio.to_thread(rpc_entered.wait, 5.0))
+
+                defer3.assert_awaited_once()
+                followup3.assert_not_awaited()
+
+                await asyncio.sleep(0.15)
+                release_rpc.set()
+                await task3
+
+                followup3.assert_awaited_once_with("設置成功")
+                send3.assert_not_awaited()
+                self.assertEqual(store.get_guild_config("4004").remove_channel_id, "4499")
+        finally:
+            release_rpc.set()
+            self.db_state.rpc_pre_hook = None
 
     async def test_dual_service_restart_with_supabase_and_render_port_e2e(self):
         """

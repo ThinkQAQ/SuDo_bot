@@ -226,11 +226,16 @@ class WelcomePortalPythonTests(unittest.IsolatedAsyncioTestCase):
         inter = SimpleNamespace(
             guild=guild_c,
             author=SimpleNamespace(id=1),
-            response=SimpleNamespace(is_done=lambda: False, send_message=AsyncMock()),
+            response=SimpleNamespace(
+                is_done=lambda: False,
+                defer=AsyncMock(),
+                send_message=AsyncMock(),
+            ),
             followup=SimpleNamespace(send=AsyncMock()),
         )
         await cog.set_join_ch.callback(cog, inter, channel_id=3301)
-        inter.response.send_message.assert_awaited_once_with("設置成功")
+        inter.response.defer.assert_awaited_once()
+        inter.followup.send.assert_awaited_once_with("設置成功")
         self.assertEqual(store.get_guild_config(3003).channel_id, "3301")
 
         # Updating channel via store.set_join_channel on 1001 keeps custom welcome_message
