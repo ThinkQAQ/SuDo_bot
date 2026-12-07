@@ -21,6 +21,13 @@ class GuildWelcomeConfig:
     applied_version: Optional[int]
 
 
+@dataclass(frozen=True)
+class JoinChannelUpdateResult:
+    applied: bool
+    reason: Optional[str]
+    config: Optional[GuildWelcomeConfig]
+
+
 def format_welcome_message(template: str, member_id: int, guild_name: str) -> str:
     effective_template = template if (isinstance(template, str) and template.strip()) else DEFAULT_WELCOME_MESSAGE
 
@@ -174,16 +181,26 @@ class WelcomeStore:
         cfg = self.get_guild_config(guild_id)
         return bool(cfg and cfg.remove_channel_id)
 
-    def set_join_channel(self, guild_id: int | str, channel_id: int | str) -> GuildWelcomeConfig:
-        data = copy.deepcopy(self._ensure_loaded())
+    def try_set_join_channel(self, guild_id: int | str, channel_id: int | str) -> JoinChannelUpdateResult:
+        """
+        Attempts to update the join welcome channel via `/set_join_ch`.
+        When Supabase is configured, the update must be accepted atomically by PostgreSQL.
+        If rejected (e.g. a Pending version exists on the Web Portal), local cache and disk
+        keep the confirmed `applied_*` channel and `applied=False` is returned with a user-facing reason.
+        """
+        current_cache = self._ensure_loaded()
+        data = copy.deepcopy(current_cache)
         key = str(guild_id)
-        entry = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
+        existing_entry = data.get(key)
+        entry = dict(existing_entry or {"member_join_channel": "", "member_remove_channel": ""})
+
         ch_str = str(channel_id).strip()
+        target_enabled = bool(ch_str)
+        target_ch = ch_str if target_enabled else ""
         prev_ver = entry.get("applied_version")
         base_version = int(prev_ver) if isinstance(prev_ver, int) else 0
 
         client = self.supabase_client
-        db_row: Optional[Dict[str, Any]] = None
         if client.is_configured:
             try:
                 db_row = client.apply_slash_join_channel_atomic(
@@ -192,16 +209,55 @@ class WelcomeStore:
                     expected_base_version=base_version,
                 )
             except Exception:
-                db_row = None
+                return JoinChannelUpdateResult(
+                    applied=False,
+                    reason="此次設定未套用：無法連線更新雲端歡迎設定，已保留原生效頻道。",
+                    config=self.get_guild_config(key),
+                )
 
-        if db_row is not None:
-            # If DB accepted the slash update, adopt the DB-allocated atomic version & row fields.
-            # If DB refused because a newer Pending/Applied version existed in DB, avoid claiming a bogus local version
-            # so PortalSync immediately applies the authoritative Web version on next sync.
+            if db_row is None:
+                return JoinChannelUpdateResult(
+                    applied=False,
+                    reason="此次設定未套用：雲端未回傳有效設定結果，已保留原生效頻道。",
+                    config=self.get_guild_config(key),
+                )
+
             db_applied_ver = db_row.get("applied_version")
-            if db_row.get("latest_status") != "Pending" and isinstance(db_applied_ver, int) and db_applied_ver > base_version:
-                entry["member_join_channel"] = str(db_row.get("applied_channel_id", "") or "").strip()
-                entry["welcome_enabled"] = bool(db_row.get("applied_enabled"))
+            db_latest_status = db_row.get("latest_status")
+            db_applied_ch = str(db_row.get("applied_channel_id") or "").strip()
+            db_applied_enabled = bool(db_row.get("applied_enabled"))
+
+            accepted = (
+                db_latest_status == "Applied"
+                and isinstance(db_applied_ver, int)
+                and db_applied_ver > base_version
+                and db_applied_enabled == target_enabled
+                and db_applied_ch == target_ch
+            )
+
+            if accepted:
+                entry["member_join_channel"] = db_applied_ch if db_applied_enabled else ""
+                entry["welcome_enabled"] = db_applied_enabled
+                raw_msg = db_row.get("applied_welcome_message")
+                entry["welcome_message"] = (
+                    raw_msg if (isinstance(raw_msg, str) and raw_msg.strip()) else DEFAULT_WELCOME_MESSAGE
+                )
+                entry["applied_version"] = int(db_applied_ver)
+                if "member_remove_channel" in db_row and db_row["member_remove_channel"] is not None:
+                    entry["member_remove_channel"] = str(db_row.get("member_remove_channel", "") or "").strip()
+                data[key] = entry
+                self._write_atomic(data)
+                self._cache = data
+                return JoinChannelUpdateResult(
+                    applied=True,
+                    reason=None,
+                    config=self.get_guild_config(key),
+                )
+
+            # Rejected by Supabase: keep/reconcile ONLY the confirmed `applied_*` configuration (never write `ch_str`!)
+            if isinstance(db_applied_ver, int):
+                entry["welcome_enabled"] = db_applied_enabled
+                entry["member_join_channel"] = db_applied_ch if db_applied_enabled else ""
                 raw_msg = db_row.get("applied_welcome_message")
                 entry["welcome_message"] = (
                     raw_msg if (isinstance(raw_msg, str) and raw_msg.strip()) else DEFAULT_WELCOME_MESSAGE
@@ -209,25 +265,48 @@ class WelcomeStore:
                 entry["applied_version"] = db_applied_ver
                 if "member_remove_channel" in db_row and db_row["member_remove_channel"] is not None:
                     entry["member_remove_channel"] = str(db_row.get("member_remove_channel", "") or "").strip()
+                data[key] = entry
+            elif existing_entry is not None:
+                entry["welcome_enabled"] = False
+                entry["member_join_channel"] = ""
+                entry.pop("applied_version", None)
+                if "member_remove_channel" in db_row and db_row["member_remove_channel"] is not None:
+                    entry["member_remove_channel"] = str(db_row.get("member_remove_channel", "") or "").strip()
+                data[key] = entry
+
+            if data != current_cache:
+                self._write_atomic(data)
+                self._cache = data
+
+            if db_latest_status == "Pending":
+                reject_reason = "此次設定未套用：管理頁目前有待套用的歡迎設定版本，已保留原生效頻道。"
             else:
-                # Keep current applied_version <= DB version so next sync reconciles/applies Pending Web version
-                entry["member_join_channel"] = ch_str
-                entry["welcome_enabled"] = bool(ch_str)
-                if "welcome_message" not in entry or not str(entry.get("welcome_message", "")).strip():
-                    entry["welcome_message"] = DEFAULT_WELCOME_MESSAGE
-                if isinstance(db_applied_ver, int):
-                    entry["applied_version"] = db_applied_ver
-        else:
-            entry["member_join_channel"] = ch_str
-            entry["welcome_enabled"] = bool(ch_str)
-            if "welcome_message" not in entry or not str(entry.get("welcome_message", "")).strip():
-                entry["welcome_message"] = DEFAULT_WELCOME_MESSAGE
-            entry["applied_version"] = base_version + 1
+                reject_reason = "此次設定未套用：雲端歡迎設定已有較新版本，已保留目前生效頻道，請重新確認後再試。"
+
+            return JoinChannelUpdateResult(
+                applied=False,
+                reason=reject_reason,
+                config=self.get_guild_config(key),
+            )
+
+        # Offline / local-JSON-only mode (Supabase not configured)
+        entry["member_join_channel"] = target_ch
+        entry["welcome_enabled"] = target_enabled
+        if "welcome_message" not in entry or not str(entry.get("welcome_message", "")).strip():
+            entry["welcome_message"] = DEFAULT_WELCOME_MESSAGE
+        entry["applied_version"] = base_version + 1
 
         data[key] = entry
         self._write_atomic(data)
         self._cache = data
-        return self.get_guild_config(key)  # type: ignore[return-value]
+        return JoinChannelUpdateResult(
+            applied=True,
+            reason=None,
+            config=self.get_guild_config(key),
+        )
+
+    def set_join_channel(self, guild_id: int | str, channel_id: int | str) -> Optional[GuildWelcomeConfig]:
+        return self.try_set_join_channel(guild_id, channel_id).config
 
     def set_remove_channel(self, guild_id: int | str, channel_id: int | str) -> GuildWelcomeConfig:
         """

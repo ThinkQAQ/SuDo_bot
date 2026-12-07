@@ -1,3 +1,4 @@
+import asyncio
 import disnake
 from disnake import ui, Event
 from disnake.ext import commands
@@ -67,11 +68,12 @@ class Member(CogExtension):
             if not answer.value:
                 return
 
-        self.store.set_join_channel(guild.id, channel_id)
+        result = await asyncio.to_thread(self.store.try_set_join_channel, guild.id, channel_id)
+        reply_text = "設置成功" if result.applied else (result.reason or "此次設定未套用，已保留原生效頻道。")
         if inter.response.is_done():
-            await inter.followup.send("設置成功")
+            await inter.followup.send(reply_text)
         else:
-            await inter.response.send_message("設置成功")
+            await inter.response.send_message(reply_text)
 
     @commands.slash_command(description="設定成員離開訊息頻道", dm_permission=False)
     @commands.default_member_permissions(administrator=True)
@@ -90,7 +92,7 @@ class Member(CogExtension):
             if not answer.value:
                 return
 
-        self.store.set_remove_channel(guild.id, channel_id)
+        await asyncio.to_thread(self.store.set_remove_channel, guild.id, channel_id)
         if inter.response.is_done():
             await inter.followup.send("設置成功")
         else:

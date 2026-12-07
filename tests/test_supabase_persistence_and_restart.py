@@ -11,6 +11,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, unquote, urlparse
 
 from cogs.member import Member
@@ -447,10 +448,14 @@ class SupabasePersistenceAndRestartE2ETests(unittest.IsolatedAsyncioTestCase):
                 "交錯寫入回歸：歡迎 {user} 加入 {server}！",
             )
 
-            # 3B. Even if Bot also attempts /set_join_ch based on its stale v1 snapshot, Pending v2 in DB is protected!
-            store.set_join_channel("1001", "1105")
+            # 3B. Even if Bot also attempts /set_join_ch based on its stale v1 snapshot, Pending v2 in DB is protected
+            #     AND Bot local store keeps confirmed channel 1101 (never writing rejected 1105 locally)!
+            join_res = store.try_set_join_channel("1001", "1105")
+            self.assertFalse(join_res.applied)
+            self.assertEqual(store.get_guild_config("1001").channel_id, "1101")
             row_after_stale_join = sb_client.fetch_guild_row("1001")
             self.assertEqual(row_after_stale_join["member_remove_channel"], "1199")
+            self.assertEqual(row_after_stale_join["applied_channel_id"], "1101")
             self.assertEqual(row_after_stale_join["latest_version"], 2)
             self.assertEqual(row_after_stale_join["latest_status"], "Pending")
             self.assertEqual(row_after_stale_join["latest_channel_id"], "1102")
@@ -537,6 +542,139 @@ class SupabasePersistenceAndRestartE2ETests(unittest.IsolatedAsyncioTestCase):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
+
+    async def test_slash_set_join_ch_rejected_when_pending_version_exists_keeps_channel_a(self):
+        """
+        Regression test for `/set_join_ch` when Web Portal has a Pending version:
+          - Confirmed active channel is A (1101).
+          - Web Portal has a Pending version v2 (channel 1103).
+          - Admin runs `/set_join_ch` attempting to switch to channel B (1102) and confirms Yes.
+          - Verifies:
+            1) Supabase DB still uses A (1101) as applied_channel_id.
+            2) Bot (in-memory store, local JSON file, and live `on_member_join`) still uses A (1101), never B (1102).
+            3) Slash command replies that the change was NOT applied ("未套用"), NOT "設置成功".
+            4) Pending version v2 (channel 1103) remains intact as "Pending".
+        """
+        sb_client = SupabaseWelcomeClient(self.supabase_url, self.supabase_key)
+        sb_client.seed_guild_welcome_if_absent_atomic(
+            guild_id="1001",
+            enabled=True,
+            channel_id="1101",
+            remove_channel_id="",
+            welcome_message="Active A welcome {user}!",
+            version=1,
+            updated_by="init",
+        )
+
+        # Save Pending version v2 (channel 1103) on Web Portal
+        status, _ = sb_client._request(
+            "POST",
+            "/rest/v1/rpc/save_pending_welcome_setting",
+            body=json.dumps(
+                {
+                    "p_guild_id": "1001",
+                    "p_enabled": True,
+                    "p_channel_id": "1103",
+                    "p_welcome_message": "Pending Web v2 {user}!",
+                    "p_updated_by": "web-admin",
+                },
+                ensure_ascii=False,
+            ),
+            extra_headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            bot_welcome_path = os.path.join(tmp_dir, "member_welcome.json")
+            store = WelcomeStore(bot_welcome_path, supabase_client=sb_client)
+
+            ch_a = FakeTextChannel(1101, "channel-a", can_send=True)
+            ch_b = FakeTextChannel(1102, "channel-b", can_send=True)
+            ch_pending = FakeTextChannel(1103, "channel-pending", can_send=True)
+            guild = FakeGuild(1001, "Alpha", [ch_a, ch_b, ch_pending])
+            bot = FakeBot([guild])
+
+            prompt_view_holder = {}
+            is_done = False
+
+            async def fake_send_message(text, view=None):
+                nonlocal is_done
+                is_done = True
+                prompt_view_holder["text"] = text
+                prompt_view_holder["view"] = view
+
+            async def fake_wait_for(_event, check=None):
+                # Simulate admin clicking "Yes" on YesNoButton overwrite confirmation
+                view = prompt_view_holder["view"]
+                view.value = True
+                if check is not None:
+                    check(SimpleNamespace(message=SimpleNamespace(id=901), author=author))
+
+            bot.wait_for = fake_wait_for
+            author = SimpleNamespace(id=42)
+            followup_send = AsyncMock()
+            inter = SimpleNamespace(
+                guild=guild,
+                author=author,
+                response=SimpleNamespace(
+                    is_done=lambda: is_done,
+                    send_message=AsyncMock(side_effect=fake_send_message),
+                ),
+                original_response=AsyncMock(return_value=SimpleNamespace(id=901)),
+                followup=SimpleNamespace(send=followup_send),
+            )
+
+            member_cog = Member(bot, store=store)
+
+            # Execute `/set_join_ch` trying to switch from A (1101) to B (1102)
+            await member_cog.set_join_ch.callback(member_cog, inter, channel_id=1102)
+
+            # 1) Command reply clearly tells user it was NOT applied (and never says "設置成功")
+            followup_send.assert_awaited_once()
+            reply_msg = followup_send.await_args.args[0]
+            self.assertIn("未套用", reply_msg)
+            self.assertNotIn("設置成功", reply_msg)
+
+            # 2) Database continues using A (1101), and Pending version v2 (1103) is still preserved!
+            db_row = sb_client.fetch_guild_row("1001")
+            self.assertIsNotNone(db_row)
+            self.assertEqual(db_row["applied_version"], 1)
+            self.assertEqual(db_row["applied_channel_id"], "1101")
+            self.assertEqual(db_row["applied_welcome_message"], "Active A welcome {user}!")
+            self.assertEqual(db_row["latest_version"], 2)
+            self.assertEqual(db_row["latest_status"], "Pending")
+            self.assertEqual(db_row["latest_channel_id"], "1103")
+            self.assertEqual(db_row["latest_welcome_message"], "Pending Web v2 {user}!")
+
+            # 3) Bot store (in-memory AND local JSON file on disk) continues using A (1101), never B (1102)!
+            active_cfg = store.get_guild_config("1001")
+            self.assertIsNotNone(active_cfg)
+            self.assertEqual(active_cfg.channel_id, "1101")
+            with open(bot_welcome_path, "r", encoding="utf-8") as f:
+                disk_json = json.load(f)
+            self.assertEqual(disk_json["1001"]["member_join_channel"], "1101")
+
+            # 4) Live member join event sends welcome message to A (1101), with 0 messages sent to B (1102)
+            await member_cog.on_member_join(SimpleNamespace(id=7777, guild=guild))
+            self.assertEqual(ch_a.sent_messages, ["Active A welcome <@7777>!"])
+            self.assertEqual(ch_b.sent_messages, [])
+
+            # 5) Once Pending v2 is settled (ACKed as Applied), /set_join_ch to B (1102) succeeds normally!
+            ack_status, _ = sb_client._request(
+                "POST",
+                "/rest/v1/rpc/ack_welcome_setting_version",
+                body=json.dumps({"p_guild_id": "1001", "p_version": 2, "p_success": True}),
+                extra_headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(ack_status, 200)
+            store.hydrate_from_supabase()
+
+            is_done = False
+            followup_send.reset_mock()
+            await member_cog.set_join_ch.callback(member_cog, inter, channel_id=1102)
+            followup_send.assert_awaited_once_with("設置成功")
+            self.assertEqual(sb_client.fetch_guild_row("1001")["applied_channel_id"], "1102")
+            self.assertEqual(store.get_guild_config("1001").channel_id, "1102")
 
     async def test_dual_service_restart_with_supabase_and_render_port_e2e(self):
         """
