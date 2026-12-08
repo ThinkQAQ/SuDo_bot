@@ -295,6 +295,8 @@ internal sealed class PortalTestSuite
         await RunTestAsync("Security_InternalBotEndpoints_RequireSharedSecret", TestInternalBotSecretEnforcementAsync);
         await RunTestAsync("DiscordApiPermissionService_LivePermissions_And_ChannelOverwrites", TestDiscordApiPermissionServiceAsync);
         await RunTestAsync("Regression_SelectAThenB_LateAResponseIgnored_And_SaveDisabledWhileLoading", TestSelectAThenBOutOfOrderResponseRaceAsync);
+        await RunTestAsync("SupabasePersistence_RestartRecovery_GuildIsolation_And_StaleBotProtection", TestSupabasePersistenceAndRestartRecoveryAsync);
+        await RunTestAsync("Regression_InterleavedWrite_PreservesPendingVersion_And_UpdatesRemoveChannel", TestInterleavedWritePreservesPendingAndRemoveChannelAsync);
 
         Console.WriteLine($"Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -876,9 +878,12 @@ internal sealed class PortalTestSuite
             var factory = new SingleClientFactory(new HttpClient(mockHandler));
 
             var env = new MinimalHostEnv(tempDir);
-            var store = new PortalStateStore(
+            var fileBackend = new FileWelcomePersistenceBackend(
                 Options.Create(new PortalRuntimeOptions { StateFilePath = Path.Combine(tempDir, "state.json") }),
-                env,
+                env);
+            var store = new PortalStateStore(
+                fileBackend,
+                Options.Create(new PortalRuntimeOptions { StateFilePath = Path.Combine(tempDir, "state.json") }),
                 new FakeTimeProvider(),
                 LoggerFactory.Create(_ => { }).CreateLogger<PortalStateStore>());
 
@@ -1262,6 +1267,610 @@ internal sealed class PortalTestSuite
         var field = typeof(HttpMessageInvoker).GetField("_handler", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
             ?? throw new InvalidOperationException("Unable to inspect HttpClient handler");
         return (HttpMessageHandler)field.GetValue(h.Client)!;
+    }
+
+    private async Task TestSupabasePersistenceAndRestartRecoveryAsync()
+    {
+        // Shared in-memory PostgREST database surviving across multiple PortalStateStore / backend lifecycles
+        var fakePostgRest = new InMemoryPostgRestHandler();
+        var httpFactory = new SingleClientFactory(new HttpClient(fakePostgRest));
+        var supabaseOpts = Options.Create(new SupabaseOptions
+        {
+            Url = "https://supabase.test",
+            ServiceRoleKey = "dddddddddddd"
+        });
+        var runtimeOpts = Options.Create(new PortalRuntimeOptions { MaxFailureRecords = 50 });
+        var time = new FakeTimeProvider();
+
+        // --- Service Lifecycle #1 ---
+        var backend1 = new SupabaseWelcomePersistenceBackend(httpFactory, supabaseOpts);
+        var store1 = new PortalStateStore(
+            backend1,
+            runtimeOpts,
+            time,
+            LoggerFactory.Create(_ => { }).CreateLogger<PortalStateStore>());
+
+        // Initial seed of Guild A (1001) and Guild B (2002)
+        await store1.ProcessBotSyncAsync(new BotSyncRequest
+        {
+            IsConnected = true,
+            BotTag = "SuDo_bot#0001",
+            Guilds =
+            [
+                new BotGuildSnapshot
+                {
+                    Id = "1001",
+                    Name = "Alpha",
+                    Channels =
+                    [
+                        new GuildChannelInfo { Id = "1101", Name = "old", CanSendWelcomeMessage = true },
+                        new GuildChannelInfo { Id = "1102", Name = "new", CanSendWelcomeMessage = true }
+                    ],
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = true,
+                        ChannelId = "1101",
+                        RemoveChannelId = "1109",
+                        WelcomeMessage = "Welcome {user}!"
+                    }
+                },
+                new BotGuildSnapshot
+                {
+                    Id = "2002",
+                    Name = "Beta",
+                    Channels = [new GuildChannelInfo { Id = "2201", Name = "beta-ch", CanSendWelcomeMessage = true }],
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = true,
+                        ChannelId = "2201",
+                        WelcomeMessage = "Beta original {user}!"
+                    }
+                }
+            ]
+        });
+
+        // Modify Guild A -> v2 Pending -> Bot ACK success -> Applied v2
+        var savedA = await store1.SavePendingWelcomeAsync(
+            "1001",
+            "Alpha",
+            new SaveWelcomeSettingRequest
+            {
+                Enabled = true,
+                ChannelId = "1102",
+                WelcomeMessage = "Persisted Alpha {user} at {server}!"
+            },
+            "admin-user");
+        Assert(savedA.LatestAttempt?.Version == 2, "Guild A pending version is 2");
+
+        var ackOk = await store1.ProcessBotAckAsync(new BotAckRequest
+        {
+            GuildId = "1001",
+            Version = 2,
+            Success = true
+        });
+        Assert(ackOk, "Bot ACK for v2 succeeded");
+
+        // Record a failed v3 attempt on Guild A so failure history is stored in Supabase
+        await store1.SavePendingWelcomeAsync(
+            "1001",
+            "Alpha",
+            new SaveWelcomeSettingRequest
+            {
+                Enabled = true,
+                ChannelId = "1101",
+                WelcomeMessage = "Will fail v3"
+            },
+            "admin-user");
+        await store1.ProcessBotAckAsync(new BotAckRequest
+        {
+            GuildId = "1001",
+            Version = 3,
+            Success = false,
+            Reason = "Bot 缺少頻道發訊權限"
+        });
+
+        // --- Service Lifecycle #2 (Fresh backend & store instance simulating Web + Bot restart!) ---
+        var backend2 = new SupabaseWelcomePersistenceBackend(httpFactory, supabaseOpts);
+        var store2 = new PortalStateStore(
+            backend2,
+            runtimeOpts,
+            time,
+            LoggerFactory.Create(_ => { }).CreateLogger<PortalStateStore>());
+
+        // Simulate restarted Bot syncing with stale unversioned local JSON (ChannelId = 1101, AppliedVersion = null)
+        var syncAfterRestart = await store2.ProcessBotSyncAsync(new BotSyncRequest
+        {
+            IsConnected = true,
+            BotTag = "SuDo_bot#0001",
+            Guilds =
+            [
+                new BotGuildSnapshot
+                {
+                    Id = "1001",
+                    Name = "Alpha",
+                    Channels =
+                    [
+                        new GuildChannelInfo { Id = "1101", Name = "old", CanSendWelcomeMessage = true },
+                        new GuildChannelInfo { Id = "1102", Name = "new", CanSendWelcomeMessage = true }
+                    ],
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = true,
+                        ChannelId = "1101",
+                        WelcomeMessage = "Welcome {user}!",
+                        AppliedVersion = null
+                    }
+                },
+                new BotGuildSnapshot
+                {
+                    Id = "2002",
+                    Name = "Beta",
+                    Channels = [new GuildChannelInfo { Id = "2201", Name = "beta-ch", CanSendWelcomeMessage = true }],
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = true,
+                        ChannelId = "2201",
+                        WelcomeMessage = "Beta original {user}!",
+                        AppliedVersion = null
+                    }
+                }
+            ]
+        });
+
+        // Verify restarted Web did NOT let stale Bot JSON overwrite Guild A's v2, AND returned authoritative v2 to Bot!
+        var authA = syncAfterRestart.AuthoritativeApplied.Single(x => x.GuildId == "1001");
+        Assert(authA.Version == 2, "Authoritative applied version for Guild A must remain 2 after restart");
+        Assert(authA.ChannelId == "1102", "Authoritative channel for Guild A must remain 1102");
+        Assert(authA.RemoveChannelId == "1109", "MemberRemoveChannel 1109 must be preserved in Supabase");
+        Assert(authA.WelcomeMessage == "Persisted Alpha {user} at {server}!", "Authoritative message must remain v2");
+
+        var viewAAfterRestart = await store2.GetGuildWelcomeViewAsync("1001", "Alpha");
+        Assert(viewAAfterRestart.AppliedConfig?.Version == 2, "Guild A AppliedConfig is v2 after restart");
+        Assert(viewAAfterRestart.CurrentStatusText == "套用失敗", "Guild A v3 failure status also survived restart");
+
+        var viewBAfterRestart = await store2.GetGuildWelcomeViewAsync("2002", "Beta");
+        Assert(viewBAfterRestart.AppliedConfig?.Version == 1, "Guild B stayed isolated at v1");
+        Assert(viewBAfterRestart.AppliedConfig?.ChannelId == "2201", "Guild B channel stayed 2201");
+        Assert(viewBAfterRestart.AppliedConfig?.WelcomeMessage == "Beta original {user}!", "Guild B message stayed original");
+
+        var ownerAfterRestart = await store2.GetOwnerDashboardAsync();
+        Assert(ownerAfterRestart.ConnectionStatus == "已連線", "Owner dashboard shows 已連線 after post-restart sync");
+        Assert(ownerAfterRestart.RecentFailures.Count == 1, "Persisted failure record loaded from Supabase");
+        Assert(ownerAfterRestart.RecentFailures[0].Reason.Contains("發訊權限"), "Persisted failure reason intact");
+        Assert(fakePostgRest.RawWelcomeTableUpsertCount == 0, "Runtime must never issue full-row welcome_guild_settings upserts");
+    }
+
+    private async Task TestInterleavedWritePreservesPendingAndRemoveChannelAsync()
+    {
+        var fakePostgRest = new InMemoryPostgRestHandler();
+        var client = new HttpClient(fakePostgRest);
+        var httpFactory = new SingleClientFactory(client);
+        var supabaseOpts = Options.Create(new SupabaseOptions
+        {
+            Url = "https://supabase.test",
+            ServiceRoleKey = "dddddddddddd"
+        });
+        var runtimeOpts = Options.Create(new PortalRuntimeOptions { MaxFailureRecords = 50 });
+        var time = new FakeTimeProvider();
+
+        var backend = new SupabaseWelcomePersistenceBackend(httpFactory, supabaseOpts);
+        var store = new PortalStateStore(
+            backend,
+            runtimeOpts,
+            time,
+            LoggerFactory.Create(_ => { }).CreateLogger<PortalStateStore>());
+
+        // 1. Initial v1 state on Guild 1001
+        await store.ProcessBotSyncAsync(new BotSyncRequest
+        {
+            IsConnected = true,
+            BotTag = "SuDo_bot#0001",
+            Guilds =
+            [
+                new BotGuildSnapshot
+                {
+                    Id = "1001",
+                    Name = "Alpha",
+                    Channels =
+                    [
+                        new GuildChannelInfo { Id = "1101", Name = "welcome-v1", CanSendWelcomeMessage = true },
+                        new GuildChannelInfo { Id = "1102", Name = "welcome-v2", CanSendWelcomeMessage = true }
+                    ],
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = true,
+                        ChannelId = "1101",
+                        RemoveChannelId = "1108",
+                        WelcomeMessage = "Initial v1 {user}!",
+                        AppliedVersion = 1
+                    }
+                }
+            ]
+        });
+
+        // Simulate Step 1: Bot reads Guild 1001 snapshot at t1 (seeing v1, remove_channel = 1108)
+        using (var botReadReq = new HttpRequestMessage(HttpMethod.Get, "https://supabase.test/rest/v1/welcome_guild_settings?guild_id=eq.1001&select=*&limit=1"))
+        {
+            botReadReq.Headers.TryAddWithoutValidation("apikey", "dddddddddddd");
+            botReadReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "dddddddddddd");
+            using var botReadResp = await client.SendAsync(botReadReq);
+            Assert(botReadResp.StatusCode == HttpStatusCode.OK, "Bot t1 snapshot read succeeds");
+        }
+
+        // Simulate Step 2: Web Portal saves a new Pending v2 ("等待套用") at t2
+        var pendingV2 = await store.SavePendingWelcomeAsync(
+            "1001",
+            "Alpha",
+            new SaveWelcomeSettingRequest
+            {
+                Enabled = true,
+                ChannelId = "1102",
+                WelcomeMessage = "New Pending v2 {user}!"
+            },
+            "web-admin");
+        Assert(pendingV2.CurrentStatusText == "等待套用", "Web saved v2 as 等待套用");
+        Assert(pendingV2.LatestAttempt?.Version == 2, "Web allocated atomic version 2");
+
+        // Simulate Step 3A: Bot executes /set_remove_ch (updating leave channel to 1199) at t3 after t2
+        using (var removeRpcReq = new HttpRequestMessage(HttpMethod.Post, "https://supabase.test/rest/v1/rpc/set_guild_remove_channel"))
+        {
+            removeRpcReq.Headers.TryAddWithoutValidation("apikey", "dddddddddddd");
+            removeRpcReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "dddddddddddd");
+            removeRpcReq.Content = JsonContent.Create(new
+            {
+                p_guild_id = "1001",
+                p_remove_channel_id = "1199"
+            });
+            using var removeRpcResp = await client.SendAsync(removeRpcReq);
+            Assert(removeRpcResp.IsSuccessStatusCode, "RPC set_guild_remove_channel must succeed");
+        }
+
+        // Simulate Step 3B: Bot also sends a stale v1-based /set_join_ch RPC (p_expected_base_version = 1) AND stale ACK(v1)
+        using (var staleSlashReq = new HttpRequestMessage(HttpMethod.Post, "https://supabase.test/rest/v1/rpc/apply_slash_join_channel"))
+        {
+            staleSlashReq.Headers.TryAddWithoutValidation("apikey", "dddddddddddd");
+            staleSlashReq.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", "dddddddddddd");
+            staleSlashReq.Content = JsonContent.Create(new
+            {
+                p_guild_id = "1001",
+                p_channel_id = "1105",
+                p_expected_base_version = 1
+            });
+            using var staleSlashResp = await client.SendAsync(staleSlashReq);
+            Assert(staleSlashResp.IsSuccessStatusCode, "RPC apply_slash_join_channel returns current row cleanly");
+        }
+
+        var staleAckApplied = await store.ProcessBotAckAsync(new BotAckRequest
+        {
+            GuildId = "1001",
+            Version = 1,
+            Success = true
+        });
+        Assert(!staleAckApplied, "Stale ACK for v1 must be rejected when v2 is Pending");
+
+        // Verify Step 4: v2 is STILL Pending ("等待套用") AND leave channel is updated to "1199"!
+        var viewAfterInterleave = await store.GetGuildWelcomeViewAsync("1001", "Alpha");
+        Assert(viewAfterInterleave.CurrentStatusText == "等待套用", "v2 must still be 等待套用 after interleaved Bot writes");
+        Assert(viewAfterInterleave.LatestAttempt?.Version == 2, "LatestAttempt version must remain 2");
+        Assert(viewAfterInterleave.LatestAttempt?.Status == "Pending", "LatestAttempt status must remain Pending");
+        Assert(viewAfterInterleave.LatestAttempt?.ChannelId == "1102", "Pending channelId must remain 1102");
+        Assert(viewAfterInterleave.LatestAttempt?.WelcomeMessage == "New Pending v2 {user}!", "Pending message must remain intact");
+
+        var syncCheck = await store.ProcessBotSyncAsync(new BotSyncRequest
+        {
+            IsConnected = true,
+            Guilds =
+            [
+                new BotGuildSnapshot
+                {
+                    Id = "1001",
+                    Name = "Alpha",
+                    Channels =
+                    [
+                        new GuildChannelInfo { Id = "1101", Name = "welcome-v1", CanSendWelcomeMessage = true },
+                        new GuildChannelInfo { Id = "1102", Name = "welcome-v2", CanSendWelcomeMessage = true }
+                    ]
+                }
+            ]
+        });
+        Assert(syncCheck.PendingDirectives.Count == 1 && syncCheck.PendingDirectives[0].Version == 2, "Bot sync still receives Pending v2 directive");
+        Assert(syncCheck.AuthoritativeApplied.Single(a => a.GuildId == "1001").RemoveChannelId == "1199", "Leave channel 1199 must be preserved and returned");
+    }
+
+    private sealed class InMemoryPostgRestHandler : HttpMessageHandler
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<string, MutableRow> _welcomeRows = new(StringComparer.Ordinal);
+        private readonly List<JsonElement> _failureRows = [];
+
+        public int RawWelcomeTableUpsertCount { get; private set; }
+
+        private sealed class MutableRow
+        {
+            public string GuildId { get; set; } = string.Empty;
+            public long NextVersion { get; set; } = 1;
+            public long? AppliedVersion { get; set; }
+            public bool? AppliedEnabled { get; set; }
+            public string? AppliedChannelId { get; set; }
+            public string? AppliedWelcomeMessage { get; set; }
+            public DateTimeOffset? AppliedUpdatedAt { get; set; }
+            public string? AppliedUpdatedBy { get; set; }
+            public string MemberRemoveChannel { get; set; } = string.Empty;
+            public long RemoveChannelVersion { get; set; }
+            public long? LatestVersion { get; set; }
+            public bool? LatestEnabled { get; set; }
+            public string? LatestChannelId { get; set; }
+            public string? LatestWelcomeMessage { get; set; }
+            public string? LatestStatus { get; set; }
+            public string? LatestFailureReason { get; set; }
+            public DateTimeOffset? LatestUpdatedAt { get; set; }
+            public string? LatestUpdatedBy { get; set; }
+            public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+        }
+
+        private static readonly JsonSerializerOptions SnakeOpts = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower
+        };
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var uri = request.RequestUri!;
+            var path = uri.AbsolutePath;
+
+            if (!request.Headers.Contains("apikey") || request.Headers.Authorization?.Scheme != "Bearer")
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            }
+
+            if (path == "/rest/v1/welcome_guild_settings")
+            {
+                if (request.Method == HttpMethod.Get)
+                {
+                    lock (_gate)
+                    {
+                        var m = Regex.Match(uri.Query, @"guild_id=eq\.([^&]+)");
+                        if (m.Success)
+                        {
+                            var gid = Uri.UnescapeDataString(m.Groups[1].Value);
+                            var arr = _welcomeRows.TryGetValue(gid, out var row) ? new[] { row } : [];
+                            return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(arr, SnakeOpts));
+                        }
+
+                        return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(_welcomeRows.Values.ToArray(), SnakeOpts));
+                    }
+                }
+
+                if (request.Method == HttpMethod.Post)
+                {
+                    RawWelcomeTableUpsertCount++;
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest);
+                }
+            }
+
+            if (path.StartsWith("/rest/v1/rpc/", StringComparison.Ordinal) && request.Method == HttpMethod.Post)
+            {
+                var fn = path["/rest/v1/rpc/".Length..];
+                var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+                using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+                var args = doc.RootElement;
+
+                lock (_gate)
+                {
+                    return ExecuteRpcLocked(fn, args);
+                }
+            }
+
+            if (path == "/rest/v1/welcome_apply_failures")
+            {
+                if (request.Method == HttpMethod.Post)
+                {
+                    var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+                    using var doc = JsonDocument.Parse(body);
+                    lock (_gate)
+                    {
+                        _failureRows.Insert(0, doc.RootElement.Clone());
+                    }
+                    return new HttpResponseMessage(HttpStatusCode.Created);
+                }
+
+                if (request.Method == HttpMethod.Get)
+                {
+                    lock (_gate)
+                    {
+                        return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(_failureRows.ToArray()));
+                    }
+                }
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }
+
+        private HttpResponseMessage ExecuteRpcLocked(string fn, JsonElement args)
+        {
+            var now = DateTimeOffset.UtcNow;
+
+            MutableRow EnsureRow(string gid)
+            {
+                if (!_welcomeRows.TryGetValue(gid, out var r))
+                {
+                    r = new MutableRow { GuildId = gid, NextVersion = 1, UpdatedAt = now };
+                    _welcomeRows[gid] = r;
+                }
+                return r;
+            }
+
+            switch (fn)
+            {
+                case "set_guild_remove_channel":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    var rem = (args.GetProperty("p_remove_channel_id").GetString() ?? string.Empty).Trim();
+                    var row = EnsureRow(gid);
+                    row.MemberRemoveChannel = rem;
+                    row.RemoveChannelVersion += 1;
+                    row.UpdatedAt = now;
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
+                }
+
+                case "save_pending_welcome_setting":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    var enabled = args.GetProperty("p_enabled").GetBoolean();
+                    var ch = enabled ? (args.GetProperty("p_channel_id").GetString() ?? string.Empty).Trim() : string.Empty;
+                    var rawMsg = (args.GetProperty("p_welcome_message").GetString() ?? string.Empty).Trim();
+                    var by = args.GetProperty("p_updated_by").GetString() ?? string.Empty;
+
+                    var row = EnsureRow(gid);
+                    var ver = Math.Max(row.NextVersion, Math.Max((row.LatestVersion ?? 0L) + 1, (row.AppliedVersion ?? 0L) + 1));
+                    var msg = !string.IsNullOrEmpty(rawMsg)
+                        ? rawMsg
+                        : (!string.IsNullOrWhiteSpace(row.AppliedWelcomeMessage) ? row.AppliedWelcomeMessage! : "Welcome {user}!");
+
+                    row.NextVersion = ver + 1;
+                    row.LatestVersion = ver;
+                    row.LatestEnabled = enabled;
+                    row.LatestChannelId = ch;
+                    row.LatestWelcomeMessage = msg;
+                    row.LatestStatus = "Pending";
+                    row.LatestFailureReason = null;
+                    row.LatestUpdatedAt = now;
+                    row.LatestUpdatedBy = by;
+                    row.UpdatedAt = now;
+
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
+                }
+
+                case "ack_welcome_setting_version":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    var ver = args.GetProperty("p_version").GetInt64();
+                    var ok = args.GetProperty("p_success").GetBoolean();
+                    var reason = args.TryGetProperty("p_reason", out var rp) && rp.ValueKind == JsonValueKind.String
+                        ? rp.GetString()
+                        : null;
+
+                    if (!_welcomeRows.TryGetValue(gid, out var row) ||
+                        row.LatestVersion != ver ||
+                        row.LatestStatus != "Pending")
+                    {
+                        return JsonResponse(HttpStatusCode.OK, "false");
+                    }
+
+                    if (ok)
+                    {
+                        row.LatestStatus = "Applied";
+                        row.LatestFailureReason = null;
+                        row.LatestUpdatedAt = now;
+                        row.AppliedVersion = row.LatestVersion;
+                        row.AppliedEnabled = row.LatestEnabled;
+                        row.AppliedChannelId = row.LatestChannelId;
+                        row.AppliedWelcomeMessage = row.LatestWelcomeMessage;
+                        row.AppliedUpdatedAt = now;
+                        row.AppliedUpdatedBy = row.LatestUpdatedBy;
+                        row.UpdatedAt = now;
+                    }
+                    else
+                    {
+                        row.LatestStatus = "Failed";
+                        row.LatestFailureReason = string.IsNullOrWhiteSpace(reason) ? "Bot 套用設定時回報未知錯誤" : reason.Trim();
+                        row.LatestUpdatedAt = now;
+                        row.UpdatedAt = now;
+                    }
+
+                    return JsonResponse(HttpStatusCode.OK, "true");
+                }
+
+                case "seed_guild_welcome_if_absent":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    var enabled = args.GetProperty("p_enabled").GetBoolean();
+                    var ch = enabled ? (args.GetProperty("p_channel_id").GetString() ?? string.Empty).Trim() : string.Empty;
+                    var rem = (args.GetProperty("p_remove_channel_id").GetString() ?? string.Empty).Trim();
+                    var rawMsg = (args.GetProperty("p_welcome_message").GetString() ?? string.Empty).Trim();
+                    var ver = Math.Max(1L, args.TryGetProperty("p_version", out var vp) && vp.ValueKind == JsonValueKind.Number ? vp.GetInt64() : 1L);
+                    var by = args.TryGetProperty("p_updated_by", out var bp) && bp.ValueKind == JsonValueKind.String ? (bp.GetString() ?? "bot-seed") : "bot-seed";
+                    var msg = string.IsNullOrEmpty(rawMsg) ? "Welcome {user}!" : rawMsg;
+
+                    var row = EnsureRow(gid);
+                    if (row.AppliedVersion is null && row.LatestVersion is null)
+                    {
+                        row.NextVersion = Math.Max(row.NextVersion, ver + 1);
+                        row.AppliedVersion = ver;
+                        row.AppliedEnabled = enabled;
+                        row.AppliedChannelId = ch;
+                        row.AppliedWelcomeMessage = msg;
+                        row.AppliedUpdatedAt = now;
+                        row.AppliedUpdatedBy = by;
+                        if (string.IsNullOrWhiteSpace(row.MemberRemoveChannel) && !string.IsNullOrEmpty(rem))
+                        {
+                            row.MemberRemoveChannel = rem;
+                        }
+                        row.LatestVersion = ver;
+                        row.LatestEnabled = enabled;
+                        row.LatestChannelId = ch;
+                        row.LatestWelcomeMessage = msg;
+                        row.LatestStatus = "Applied";
+                        row.LatestFailureReason = null;
+                        row.LatestUpdatedAt = now;
+                        row.LatestUpdatedBy = by;
+                        row.UpdatedAt = now;
+                    }
+                    else if (string.IsNullOrWhiteSpace(row.MemberRemoveChannel) && !string.IsNullOrEmpty(rem))
+                    {
+                        row.MemberRemoveChannel = rem;
+                        row.UpdatedAt = now;
+                    }
+
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
+                }
+
+                case "apply_slash_join_channel":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    var ch = (args.GetProperty("p_channel_id").GetString() ?? string.Empty).Trim();
+                    long? expectedBase = args.TryGetProperty("p_expected_base_version", out var ep) && ep.ValueKind == JsonValueKind.Number
+                        ? ep.GetInt64()
+                        : null;
+
+                    var row = EnsureRow(gid);
+                    var highest = Math.Max(row.LatestVersion ?? 0L, row.AppliedVersion ?? 0L);
+                    if (row.LatestStatus == "Pending" || (expectedBase.HasValue && highest > expectedBase.Value))
+                    {
+                        return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
+                    }
+
+                    var enabled = !string.IsNullOrEmpty(ch);
+                    var ver = Math.Max(row.NextVersion, highest + 1);
+                    var msg = !string.IsNullOrWhiteSpace(row.AppliedWelcomeMessage) ? row.AppliedWelcomeMessage! : "Welcome {user}!";
+
+                    row.NextVersion = ver + 1;
+                    row.AppliedVersion = ver;
+                    row.AppliedEnabled = enabled;
+                    row.AppliedChannelId = enabled ? ch : string.Empty;
+                    row.AppliedWelcomeMessage = msg;
+                    row.AppliedUpdatedAt = now;
+                    row.AppliedUpdatedBy = "discord-slash";
+                    row.LatestVersion = ver;
+                    row.LatestEnabled = enabled;
+                    row.LatestChannelId = enabled ? ch : string.Empty;
+                    row.LatestWelcomeMessage = msg;
+                    row.LatestStatus = "Applied";
+                    row.LatestFailureReason = null;
+                    row.LatestUpdatedAt = now;
+                    row.LatestUpdatedBy = "discord-slash";
+                    row.UpdatedAt = now;
+
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
+                }
+
+                default:
+                    return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+        }
+
+        private static HttpResponseMessage JsonResponse(HttpStatusCode code, string json) =>
+            new(code) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
     }
 
     private sealed class SingleClientFactory(HttpClient client) : IHttpClientFactory

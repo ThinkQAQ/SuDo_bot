@@ -1,0 +1,820 @@
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.Extensions.Options;
+using SuDoBot.Web.Configuration;
+using SuDoBot.Web.Models;
+
+namespace SuDoBot.Web.Services;
+
+public interface IWelcomePersistenceBackend
+{
+    string BackendKind { get; }
+
+    Task<PortalRuntimeMetadata> ReadRuntimeMetadataAsync(CancellationToken ct = default);
+
+    Task WriteRuntimeMetadataAsync(PortalRuntimeMetadata metadata, CancellationToken ct = default);
+
+    Task<Dictionary<string, GuildWelcomeState>> GetAllGuildStatesAsync(CancellationToken ct = default);
+
+    Task<GuildWelcomeState?> GetGuildStateAsync(string guildId, CancellationToken ct = default);
+
+    Task<GuildWelcomeState> SeedGuildIfAbsentAsync(
+        string guildId,
+        InitialWelcomeSeed seed,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default);
+
+    Task<GuildWelcomeState?> AdoptNewerBotSlashVersionAsync(
+        string guildId,
+        InitialWelcomeSeed seed,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default);
+
+    Task<GuildWelcomeState> SavePendingWelcomeAtomicAsync(
+        string guildId,
+        bool enabled,
+        string channelId,
+        string welcomeMessage,
+        string updatedByUserId,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default);
+
+    Task<bool> AckWelcomeVersionAtomicAsync(
+        string guildId,
+        long version,
+        bool success,
+        string? failureReason,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default);
+
+    Task AppendFailureAsync(ApplyFailureEntry entry, int maxRecords, CancellationToken ct = default);
+
+    Task<IReadOnlyList<ApplyFailureEntry>> GetRecentFailuresAsync(int limit, CancellationToken ct = default);
+}
+
+public sealed class PortalRuntimeMetadata
+{
+    public DateTimeOffset? LastHeartbeatUtc { get; set; }
+    public bool? BotIsConnected { get; set; }
+    public string? BotTag { get; set; }
+    public Dictionary<string, BotGuildSnapshot> Guilds { get; set; } = new(StringComparer.Ordinal);
+}
+
+/// <summary>
+/// Supabase PostgreSQL persistence via PostgREST (/rest/v1/ and /rest/v1/rpc/*) using server-side
+/// SUPABASE_SERVICE_ROLE_KEY. All version allocations, ACKs, and seeds run atomically inside PostgreSQL
+/// with row-level locking so stale application snapshots can never overwrite newer versions or other columns.
+/// </summary>
+public sealed class SupabaseWelcomePersistenceBackend : IWelcomePersistenceBackend
+{
+    private static readonly JsonSerializerOptions SnakeCaseJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.Never
+    };
+
+    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly SupabaseOptions _options;
+    private PortalRuntimeMetadata _runtimeMetadata = new();
+
+    public SupabaseWelcomePersistenceBackend(
+        IHttpClientFactory httpClientFactory,
+        IOptions<SupabaseOptions> options)
+    {
+        _httpClientFactory = httpClientFactory;
+        _options = options.Value;
+    }
+
+    public string BackendKind => "Supabase";
+
+    public Task<PortalRuntimeMetadata> ReadRuntimeMetadataAsync(CancellationToken ct = default)
+    {
+        return Task.FromResult(_runtimeMetadata);
+    }
+
+    public Task WriteRuntimeMetadataAsync(PortalRuntimeMetadata metadata, CancellationToken ct = default)
+    {
+        _runtimeMetadata = metadata;
+        return Task.CompletedTask;
+    }
+
+    public async Task<Dictionary<string, GuildWelcomeState>> GetAllGuildStatesAsync(CancellationToken ct = default)
+    {
+        using var req = CreateRequest(HttpMethod.Get, "/rest/v1/welcome_guild_settings?select=*");
+        using var resp = await SendRequiredAsync(req, ct);
+        var rows = await JsonSerializer.DeserializeAsync<List<SupabaseWelcomeRow>>(
+            await resp.Content.ReadAsStreamAsync(ct),
+            SnakeCaseJsonOptions,
+            ct) ?? [];
+
+        var map = new Dictionary<string, GuildWelcomeState>(StringComparer.Ordinal);
+        foreach (var row in rows)
+        {
+            if (string.IsNullOrWhiteSpace(row.GuildId))
+            {
+                continue;
+            }
+            map[row.GuildId] = MapRowToDomain(row);
+        }
+
+        return map;
+    }
+
+    public async Task<GuildWelcomeState?> GetGuildStateAsync(string guildId, CancellationToken ct = default)
+    {
+        var encodedId = Uri.EscapeDataString(guildId);
+        using var req = CreateRequest(HttpMethod.Get, $"/rest/v1/welcome_guild_settings?guild_id=eq.{encodedId}&select=*&limit=1");
+        using var resp = await SendRequiredAsync(req, ct);
+        var rows = await JsonSerializer.DeserializeAsync<List<SupabaseWelcomeRow>>(
+            await resp.Content.ReadAsStreamAsync(ct),
+            SnakeCaseJsonOptions,
+            ct);
+
+        var first = rows?.FirstOrDefault();
+        return first is null ? null : MapRowToDomain(first);
+    }
+
+    public async Task<GuildWelcomeState> SeedGuildIfAbsentAsync(
+        string guildId,
+        InitialWelcomeSeed seed,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        var args = new
+        {
+            p_guild_id = guildId,
+            p_enabled = seed.Enabled,
+            p_channel_id = seed.ChannelId ?? string.Empty,
+            p_remove_channel_id = seed.RemoveChannelId ?? string.Empty,
+            p_welcome_message = string.IsNullOrWhiteSpace(seed.WelcomeMessage) ? "Welcome {user}!" : seed.WelcomeMessage,
+            p_version = Math.Max(1L, seed.AppliedVersion ?? 1L),
+            p_updated_by = "bot-seed"
+        };
+
+        var row = await InvokeSingleRowRpcAsync("seed_guild_welcome_if_absent", args, ct);
+        return MapRowToDomain(row);
+    }
+
+    public async Task<GuildWelcomeState?> AdoptNewerBotSlashVersionAsync(
+        string guildId,
+        InitialWelcomeSeed seed,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        if (!seed.AppliedVersion.HasValue || seed.AppliedVersion.Value <= 0)
+        {
+            return null;
+        }
+
+        var args = new
+        {
+            p_guild_id = guildId,
+            p_channel_id = seed.Enabled ? (seed.ChannelId ?? string.Empty) : string.Empty,
+            p_expected_base_version = Math.Max(0L, seed.AppliedVersion.Value - 1)
+        };
+
+        var row = await InvokeSingleRowRpcAsync("apply_slash_join_channel", args, ct);
+        return MapRowToDomain(row);
+    }
+
+    public async Task<GuildWelcomeState> SavePendingWelcomeAtomicAsync(
+        string guildId,
+        bool enabled,
+        string channelId,
+        string welcomeMessage,
+        string updatedByUserId,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        var args = new
+        {
+            p_guild_id = guildId,
+            p_enabled = enabled,
+            p_channel_id = enabled ? channelId.Trim() : string.Empty,
+            p_welcome_message = welcomeMessage?.Trim() ?? string.Empty,
+            p_updated_by = updatedByUserId
+        };
+
+        var row = await InvokeSingleRowRpcAsync("save_pending_welcome_setting", args, ct);
+        return MapRowToDomain(row);
+    }
+
+    public async Task<bool> AckWelcomeVersionAtomicAsync(
+        string guildId,
+        long version,
+        bool success,
+        string? failureReason,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        var args = new
+        {
+            p_guild_id = guildId,
+            p_version = version,
+            p_success = success,
+            p_reason = failureReason
+        };
+        var payload = JsonSerializer.Serialize(args, SnakeCaseJsonOptions);
+
+        using var req = CreateRequest(HttpMethod.Post, "/rest/v1/rpc/ack_welcome_setting_version");
+        req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+        using var resp = await SendRequiredAsync(req, ct);
+        var result = await JsonSerializer.DeserializeAsync<bool>(
+            await resp.Content.ReadAsStreamAsync(ct),
+            SnakeCaseJsonOptions,
+            ct);
+        return result;
+    }
+
+    public async Task AppendFailureAsync(ApplyFailureEntry entry, int maxRecords, CancellationToken ct = default)
+    {
+        var row = new SupabaseFailureInsertRow
+        {
+            OccurredAt = entry.TimestampUtc,
+            GuildId = entry.GuildId,
+            GuildName = entry.GuildName,
+            Version = entry.Version,
+            Reason = entry.Reason
+        };
+        var payload = JsonSerializer.Serialize(row, SnakeCaseJsonOptions);
+
+        using var req = CreateRequest(HttpMethod.Post, "/rest/v1/welcome_apply_failures");
+        req.Headers.TryAddWithoutValidation("Prefer", "return=minimal");
+        req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+        using var _ = await SendRequiredAsync(req, ct);
+    }
+
+    public async Task<IReadOnlyList<ApplyFailureEntry>> GetRecentFailuresAsync(int limit, CancellationToken ct = default)
+    {
+        var effectiveLimit = Math.Clamp(limit, 1, 500);
+        using var req = CreateRequest(
+            HttpMethod.Get,
+            $"/rest/v1/welcome_apply_failures?select=occurred_at,guild_id,guild_name,version,reason&order=occurred_at.desc,id.desc&limit={effectiveLimit}");
+        using var resp = await SendRequiredAsync(req, ct);
+
+        var rows = await JsonSerializer.DeserializeAsync<List<SupabaseFailureInsertRow>>(
+            await resp.Content.ReadAsStreamAsync(ct),
+            SnakeCaseJsonOptions,
+            ct) ?? [];
+
+        return rows.Select(r => new ApplyFailureEntry
+        {
+            TimestampUtc = r.OccurredAt,
+            GuildId = r.GuildId,
+            GuildName = r.GuildName,
+            Version = r.Version,
+            Reason = r.Reason
+        }).ToList();
+    }
+
+    private async Task<SupabaseWelcomeRow> InvokeSingleRowRpcAsync(
+        string functionName,
+        object args,
+        CancellationToken ct)
+    {
+        var payload = JsonSerializer.Serialize(args, SnakeCaseJsonOptions);
+        using var req = CreateRequest(HttpMethod.Post, $"/rest/v1/rpc/{functionName}");
+        req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+        using var resp = await SendRequiredAsync(req, ct);
+        var rows = await JsonSerializer.DeserializeAsync<List<SupabaseWelcomeRow>>(
+            await resp.Content.ReadAsStreamAsync(ct),
+            SnakeCaseJsonOptions,
+            ct);
+
+        return rows?.FirstOrDefault()
+               ?? throw new InvalidOperationException($"Supabase RPC {functionName} returned no rows.");
+    }
+
+    private HttpRequestMessage CreateRequest(HttpMethod method, string relativePathAndQuery)
+    {
+        var baseUrl = _options.Url.Trim().TrimEnd('/');
+        var key = _options.ServiceRoleKey.Trim();
+        var req = new HttpRequestMessage(method, $"{baseUrl}{relativePathAndQuery}");
+        req.Headers.TryAddWithoutValidation("apikey", key);
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        return req;
+    }
+
+    private async Task<HttpResponseMessage> SendRequiredAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        var client = _httpClientFactory.CreateClient("SupabaseRest");
+        var resp = await client.SendAsync(request, ct);
+        if (!resp.IsSuccessStatusCode)
+        {
+            resp.Dispose();
+            throw new HttpRequestException(
+                $"Supabase REST request failed with HTTP {(int)resp.StatusCode} for {request.Method} {request.RequestUri?.AbsolutePath}.");
+        }
+        return resp;
+    }
+
+    private static GuildWelcomeState MapRowToDomain(SupabaseWelcomeRow row)
+    {
+        WelcomeSettingSnapshot? applied = null;
+        if (row.AppliedVersion.HasValue)
+        {
+            applied = new WelcomeSettingSnapshot
+            {
+                Version = row.AppliedVersion.Value,
+                Enabled = row.AppliedEnabled ?? false,
+                ChannelId = row.AppliedChannelId ?? string.Empty,
+                WelcomeMessage = string.IsNullOrWhiteSpace(row.AppliedWelcomeMessage)
+                    ? "Welcome {user}!"
+                    : row.AppliedWelcomeMessage,
+                UpdatedAtUtc = row.AppliedUpdatedAt ?? row.UpdatedAt ?? DateTimeOffset.UnixEpoch,
+                UpdatedByUserId = row.AppliedUpdatedBy ?? string.Empty
+            };
+        }
+
+        WelcomeAttemptRecord? attempt = null;
+        if (row.LatestVersion.HasValue)
+        {
+            var status = Enum.TryParse<ApplyStatus>(row.LatestStatus, ignoreCase: true, out var parsed)
+                ? parsed
+                : ApplyStatus.Applied;
+            attempt = new WelcomeAttemptRecord
+            {
+                Version = row.LatestVersion.Value,
+                Enabled = row.LatestEnabled ?? false,
+                ChannelId = row.LatestChannelId ?? string.Empty,
+                WelcomeMessage = string.IsNullOrWhiteSpace(row.LatestWelcomeMessage)
+                    ? "Welcome {user}!"
+                    : row.LatestWelcomeMessage,
+                Status = status,
+                FailureReason = row.LatestFailureReason,
+                UpdatedAtUtc = row.LatestUpdatedAt ?? row.UpdatedAt ?? DateTimeOffset.UnixEpoch,
+                UpdatedByUserId = row.LatestUpdatedBy ?? string.Empty
+            };
+        }
+
+        return new GuildWelcomeState
+        {
+            GuildId = row.GuildId,
+            NextVersion = Math.Max(1L, row.NextVersion),
+            MemberRemoveChannel = row.MemberRemoveChannel ?? string.Empty,
+            AppliedConfig = applied,
+            LatestAttempt = attempt
+        };
+    }
+
+    private sealed class SupabaseWelcomeRow
+    {
+        public string GuildId { get; set; } = string.Empty;
+        public long NextVersion { get; set; } = 1;
+        public long? AppliedVersion { get; set; }
+        public bool? AppliedEnabled { get; set; }
+        public string? AppliedChannelId { get; set; }
+        public string? AppliedWelcomeMessage { get; set; }
+        public DateTimeOffset? AppliedUpdatedAt { get; set; }
+        public string? AppliedUpdatedBy { get; set; }
+        public string? MemberRemoveChannel { get; set; }
+        public long? LatestVersion { get; set; }
+        public bool? LatestEnabled { get; set; }
+        public string? LatestChannelId { get; set; }
+        public string? LatestWelcomeMessage { get; set; }
+        public string? LatestStatus { get; set; }
+        public string? LatestFailureReason { get; set; }
+        public DateTimeOffset? LatestUpdatedAt { get; set; }
+        public string? LatestUpdatedBy { get; set; }
+        public DateTimeOffset? UpdatedAt { get; set; }
+    }
+
+    private sealed class SupabaseFailureInsertRow
+    {
+        public DateTimeOffset OccurredAt { get; set; }
+        public string GuildId { get; set; } = string.Empty;
+        public string GuildName { get; set; } = string.Empty;
+        public long? Version { get; set; }
+        public string Reason { get; set; } = string.Empty;
+    }
+}
+
+/// <summary>
+/// Local JSON file persistence fallback used when Supabase credentials are not configured.
+/// Mirrors the same atomic state transition guards under an in-process lock.
+/// </summary>
+public sealed class FileWelcomePersistenceBackend : IWelcomePersistenceBackend
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
+    private readonly SemaphoreSlim _fileLock = new(1, 1);
+    private readonly string _stateFilePath;
+
+    public FileWelcomePersistenceBackend(IOptions<PortalRuntimeOptions> options, IWebHostEnvironment env)
+    {
+        var raw = options.Value.StateFilePath;
+        _stateFilePath = Path.IsPathRooted(raw)
+            ? raw
+            : Path.GetFullPath(Path.Combine(env.ContentRootPath, raw));
+    }
+
+    public string BackendKind => "LocalFile";
+
+    public async Task<PortalRuntimeMetadata> ReadRuntimeMetadataAsync(CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadStrictUnlockedAsync(ct);
+            return new PortalRuntimeMetadata
+            {
+                LastHeartbeatUtc = state.LastHeartbeatUtc,
+                BotIsConnected = state.BotIsConnected,
+                BotTag = state.BotTag,
+                Guilds = state.Guilds
+            };
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task WriteRuntimeMetadataAsync(PortalRuntimeMetadata metadata, CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            state.LastHeartbeatUtc = metadata.LastHeartbeatUtc;
+            state.BotIsConnected = metadata.BotIsConnected;
+            state.BotTag = metadata.BotTag;
+            state.Guilds = metadata.Guilds;
+            await SaveAtomicUnlockedAsync(state, ct);
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<Dictionary<string, GuildWelcomeState>> GetAllGuildStatesAsync(CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            return new Dictionary<string, GuildWelcomeState>(state.WelcomeStates, StringComparer.Ordinal);
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<GuildWelcomeState?> GetGuildStateAsync(string guildId, CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            return state.WelcomeStates.TryGetValue(guildId, out var found) ? found : null;
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<GuildWelcomeState> SeedGuildIfAbsentAsync(
+        string guildId,
+        InitialWelcomeSeed seed,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            if (!state.WelcomeStates.TryGetValue(guildId, out var existing) ||
+                (existing.AppliedConfig is null && existing.LatestAttempt is null))
+            {
+                var initialVersion = Math.Max(1L, seed.AppliedVersion ?? 1L);
+                var msg = string.IsNullOrWhiteSpace(seed.WelcomeMessage) ? "Welcome {user}!" : seed.WelcomeMessage;
+                var rem = !string.IsNullOrWhiteSpace(existing?.MemberRemoveChannel)
+                    ? existing!.MemberRemoveChannel
+                    : (seed.RemoveChannelId ?? string.Empty);
+
+                var created = new GuildWelcomeState
+                {
+                    GuildId = guildId,
+                    NextVersion = Math.Max(existing?.NextVersion ?? 1L, initialVersion + 1),
+                    MemberRemoveChannel = rem,
+                    AppliedConfig = new WelcomeSettingSnapshot
+                    {
+                        Version = initialVersion,
+                        Enabled = seed.Enabled,
+                        ChannelId = seed.Enabled ? (seed.ChannelId ?? string.Empty) : string.Empty,
+                        WelcomeMessage = msg,
+                        UpdatedAtUtc = nowUtc,
+                        UpdatedByUserId = "bot-seed"
+                    },
+                    LatestAttempt = new WelcomeAttemptRecord
+                    {
+                        Version = initialVersion,
+                        Enabled = seed.Enabled,
+                        ChannelId = seed.Enabled ? (seed.ChannelId ?? string.Empty) : string.Empty,
+                        WelcomeMessage = msg,
+                        Status = ApplyStatus.Applied,
+                        UpdatedAtUtc = nowUtc,
+                        UpdatedByUserId = "bot-seed"
+                    }
+                };
+                state.WelcomeStates[guildId] = created;
+                await SaveAtomicUnlockedAsync(state, ct);
+                return created;
+            }
+
+            if (string.IsNullOrWhiteSpace(existing.MemberRemoveChannel) &&
+                !string.IsNullOrWhiteSpace(seed.RemoveChannelId))
+            {
+                existing.MemberRemoveChannel = seed.RemoveChannelId.Trim();
+                await SaveAtomicUnlockedAsync(state, ct);
+            }
+
+            return existing;
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<GuildWelcomeState?> AdoptNewerBotSlashVersionAsync(
+        string guildId,
+        InitialWelcomeSeed seed,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        if (!seed.AppliedVersion.HasValue || seed.AppliedVersion.Value <= 0)
+        {
+            return null;
+        }
+
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            if (!state.WelcomeStates.TryGetValue(guildId, out var existing))
+            {
+                return null;
+            }
+
+            if (existing.LatestAttempt is { Status: ApplyStatus.Pending })
+            {
+                return existing;
+            }
+
+            var currentHighest = Math.Max(
+                existing.AppliedConfig?.Version ?? 0L,
+                existing.LatestAttempt?.Version ?? 0L);
+
+            if (seed.AppliedVersion.Value <= currentHighest)
+            {
+                return existing;
+            }
+
+            var newVersion = Math.Max(seed.AppliedVersion.Value, existing.NextVersion);
+            var incomingMsg = string.IsNullOrWhiteSpace(seed.WelcomeMessage)
+                ? (existing.AppliedConfig?.WelcomeMessage ?? "Welcome {user}!")
+                : seed.WelcomeMessage;
+            var incomingCh = seed.Enabled ? (seed.ChannelId ?? string.Empty) : string.Empty;
+
+            existing.NextVersion = newVersion + 1;
+            if (!string.IsNullOrWhiteSpace(seed.RemoveChannelId))
+            {
+                existing.MemberRemoveChannel = seed.RemoveChannelId;
+            }
+            existing.AppliedConfig = new WelcomeSettingSnapshot
+            {
+                Version = newVersion,
+                Enabled = seed.Enabled,
+                ChannelId = incomingCh,
+                WelcomeMessage = incomingMsg,
+                UpdatedAtUtc = nowUtc,
+                UpdatedByUserId = "discord-slash"
+            };
+            existing.LatestAttempt = new WelcomeAttemptRecord
+            {
+                Version = newVersion,
+                Enabled = seed.Enabled,
+                ChannelId = incomingCh,
+                WelcomeMessage = incomingMsg,
+                Status = ApplyStatus.Applied,
+                UpdatedAtUtc = nowUtc,
+                UpdatedByUserId = "discord-slash"
+            };
+
+            await SaveAtomicUnlockedAsync(state, ct);
+            return existing;
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<GuildWelcomeState> SavePendingWelcomeAtomicAsync(
+        string guildId,
+        bool enabled,
+        string channelId,
+        string welcomeMessage,
+        string updatedByUserId,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            if (!state.WelcomeStates.TryGetValue(guildId, out var welcomeState))
+            {
+                welcomeState = new GuildWelcomeState
+                {
+                    GuildId = guildId,
+                    NextVersion = 1
+                };
+                state.WelcomeStates[guildId] = welcomeState;
+            }
+
+            var version = Math.Max(
+                welcomeState.NextVersion,
+                Math.Max(welcomeState.LatestAttempt?.Version ?? 0L, welcomeState.AppliedConfig?.Version ?? 0L) + 1);
+            welcomeState.NextVersion = version + 1;
+
+            var normalizedMessage = string.IsNullOrWhiteSpace(welcomeMessage)
+                ? (welcomeState.AppliedConfig?.WelcomeMessage ?? "Welcome {user}!")
+                : welcomeMessage.Trim();
+            var normalizedChannel = enabled ? channelId.Trim() : string.Empty;
+
+            welcomeState.LatestAttempt = new WelcomeAttemptRecord
+            {
+                Version = version,
+                Enabled = enabled,
+                ChannelId = normalizedChannel,
+                WelcomeMessage = normalizedMessage,
+                Status = ApplyStatus.Pending,
+                FailureReason = null,
+                UpdatedAtUtc = nowUtc,
+                UpdatedByUserId = updatedByUserId
+            };
+
+            await SaveAtomicUnlockedAsync(state, ct);
+            return welcomeState;
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<bool> AckWelcomeVersionAtomicAsync(
+        string guildId,
+        long version,
+        bool success,
+        string? failureReason,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            if (!state.WelcomeStates.TryGetValue(guildId, out var welcomeState) ||
+                welcomeState.LatestAttempt is null ||
+                welcomeState.LatestAttempt.Version != version ||
+                welcomeState.LatestAttempt.Status != ApplyStatus.Pending)
+            {
+                return false;
+            }
+
+            var attempt = welcomeState.LatestAttempt;
+            if (success)
+            {
+                attempt.Status = ApplyStatus.Applied;
+                attempt.FailureReason = null;
+                attempt.UpdatedAtUtc = nowUtc;
+
+                welcomeState.AppliedConfig = new WelcomeSettingSnapshot
+                {
+                    Version = attempt.Version,
+                    Enabled = attempt.Enabled,
+                    ChannelId = attempt.ChannelId,
+                    WelcomeMessage = attempt.WelcomeMessage,
+                    UpdatedAtUtc = nowUtc,
+                    UpdatedByUserId = attempt.UpdatedByUserId
+                };
+            }
+            else
+            {
+                attempt.Status = ApplyStatus.Failed;
+                attempt.FailureReason = string.IsNullOrWhiteSpace(failureReason)
+                    ? "Bot 套用設定時回報未知錯誤"
+                    : failureReason.Trim();
+                attempt.UpdatedAtUtc = nowUtc;
+            }
+
+            await SaveAtomicUnlockedAsync(state, ct);
+            return true;
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task AppendFailureAsync(ApplyFailureEntry entry, int maxRecords, CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            state.RecentFailures.Add(entry);
+            var cap = Math.Max(10, maxRecords);
+            if (state.RecentFailures.Count > cap)
+            {
+                state.RecentFailures = state.RecentFailures
+                    .OrderByDescending(f => f.TimestampUtc)
+                    .Take(cap)
+                    .ToList();
+            }
+            await SaveAtomicUnlockedAsync(state, ct);
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<ApplyFailureEntry>> GetRecentFailuresAsync(int limit, CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadStrictUnlockedAsync(ct);
+            return state.RecentFailures
+                .OrderByDescending(f => f.TimestampUtc)
+                .Take(Math.Max(1, limit))
+                .ToList();
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    private async Task<PortalPersistentState> LoadOrCreateUnlockedAsync(CancellationToken ct)
+    {
+        try
+        {
+            return await LoadStrictUnlockedAsync(ct);
+        }
+        catch
+        {
+            return new PortalPersistentState();
+        }
+    }
+
+    private async Task<PortalPersistentState> LoadStrictUnlockedAsync(CancellationToken ct)
+    {
+        if (!File.Exists(_stateFilePath))
+        {
+            return new PortalPersistentState();
+        }
+
+        var json = await File.ReadAllTextAsync(_stateFilePath, Encoding.UTF8, ct);
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return new PortalPersistentState();
+        }
+
+        return JsonSerializer.Deserialize<PortalPersistentState>(json, JsonOptions)
+               ?? new PortalPersistentState();
+    }
+
+    private async Task SaveAtomicUnlockedAsync(PortalPersistentState state, CancellationToken ct)
+    {
+        var directory = Path.GetDirectoryName(_stateFilePath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var tempFile = $"{_stateFilePath}.{Guid.NewGuid():N}.tmp";
+        var json = JsonSerializer.Serialize(state, JsonOptions);
+        await File.WriteAllTextAsync(tempFile, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct);
+        File.Move(tempFile, _stateFilePath, overwrite: true);
+    }
+}

@@ -11,6 +11,18 @@ public sealed class DiscordOptions
     public string ApiBaseUrl { get; set; } = "https://discord.com/api/v10";
 }
 
+public sealed class SupabaseOptions
+{
+    public const string SectionName = "Supabase";
+
+    public string Url { get; set; } = string.Empty;
+    public string ServiceRoleKey { get; set; } = string.Empty;
+
+    public bool IsConfigured =>
+        !string.IsNullOrWhiteSpace(Url) &&
+        !string.IsNullOrWhiteSpace(ServiceRoleKey);
+}
+
 public sealed class PortalRuntimeOptions
 {
     public const string SectionName = "Portal";
@@ -29,6 +41,8 @@ public static class DotEnvConfigurationLoader
         ["DISCORD_CLIENT_SECRET"] = "Discord:ClientSecret",
         ["BOT_TOKEN"] = "Discord:BotToken",
         ["OWNER_ID"] = "Discord:OwnerId",
+        ["SUPABASE_URL"] = "Supabase:Url",
+        ["SUPABASE_SERVICE_ROLE_KEY"] = "Supabase:ServiceRoleKey",
         ["PORTAL_SHARED_SECRET"] = "Portal:SharedSecret",
         ["PORTAL_STATE_FILE"] = "Portal:StateFilePath",
         ["PORTAL_HEARTBEAT_TIMEOUT_SECONDS"] = "Portal:HeartbeatTimeoutSeconds",

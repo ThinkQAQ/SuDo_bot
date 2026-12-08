@@ -1,3 +1,4 @@
+import asyncio
 import disnake
 from disnake import ui, Event
 from disnake.ext import commands
@@ -56,9 +57,22 @@ class Member(CogExtension):
         guild = inter.guild
         answer = YesNoButton()
 
-        if self.store.has_join_channel(guild.id):
-            await inter.response.send_message("此伺服器已經設定過成員加入通知頻道\n是否要重新設置(y/n)", view=answer)
-            msg = await inter.original_response()
+        cached_has = self.store.peek_has_join_channel(guild.id)
+        deferred = False
+        if cached_has is None:
+            await inter.response.defer()
+            deferred = True
+            has_existing = await asyncio.to_thread(self.store.has_join_channel, guild.id)
+        else:
+            has_existing = cached_has
+
+        if has_existing:
+            prompt_text = "此伺服器已經設定過成員加入通知頻道\n是否要重新設置(y/n)"
+            if deferred or inter.response.is_done():
+                msg = await inter.followup.send(prompt_text, view=answer, wait=True)
+            else:
+                await inter.response.send_message(prompt_text, view=answer)
+                msg = await inter.original_response()
 
             def check(i: disnake.MessageInteraction):
                 return i.message.id == msg.id and i.author == inter.author
@@ -66,12 +80,16 @@ class Member(CogExtension):
             await self.bot.wait_for(Event.button_click, check=check)
             if not answer.value:
                 return
+        elif not deferred and not inter.response.is_done():
+            await inter.response.defer()
+            deferred = True
 
-        self.store.set_join_channel(guild.id, channel_id)
-        if inter.response.is_done():
-            await inter.followup.send("設置成功")
+        result = await asyncio.to_thread(self.store.try_set_join_channel, guild.id, channel_id)
+        reply_text = "設置成功" if result.applied else (result.reason or "此次設定未套用，已保留原生效頻道。")
+        if deferred or inter.response.is_done():
+            await inter.followup.send(reply_text)
         else:
-            await inter.response.send_message("設置成功")
+            await inter.response.send_message(reply_text)
 
     @commands.slash_command(description="設定成員離開訊息頻道", dm_permission=False)
     @commands.default_member_permissions(administrator=True)
@@ -79,9 +97,22 @@ class Member(CogExtension):
         guild = inter.guild
         answer = YesNoButton()
 
-        if self.store.has_remove_channel(guild.id):
-            await inter.response.send_message("此伺服器已經設定過成員離開通知頻道\n是否要重新設置(y/n)", view=answer)
-            msg = await inter.original_response()
+        cached_has = self.store.peek_has_remove_channel(guild.id)
+        deferred = False
+        if cached_has is None:
+            await inter.response.defer()
+            deferred = True
+            has_existing = await asyncio.to_thread(self.store.has_remove_channel, guild.id)
+        else:
+            has_existing = cached_has
+
+        if has_existing:
+            prompt_text = "此伺服器已經設定過成員離開通知頻道\n是否要重新設置(y/n)"
+            if deferred or inter.response.is_done():
+                msg = await inter.followup.send(prompt_text, view=answer, wait=True)
+            else:
+                await inter.response.send_message(prompt_text, view=answer)
+                msg = await inter.original_response()
 
             def check(i: disnake.MessageInteraction):
                 return i.message.id == msg.id and i.author == inter.author
@@ -89,12 +120,16 @@ class Member(CogExtension):
             await self.bot.wait_for(Event.button_click, check=check)
             if not answer.value:
                 return
+        elif not deferred and not inter.response.is_done():
+            await inter.response.defer()
+            deferred = True
 
-        self.store.set_remove_channel(guild.id, channel_id)
-        if inter.response.is_done():
-            await inter.followup.send("設置成功")
+        result = await asyncio.to_thread(self.store.try_set_remove_channel, guild.id, channel_id)
+        reply_text = "設置成功" if result.applied else (result.reason or "此次設定未套用，已保留原離開通知頻道。")
+        if deferred or inter.response.is_done():
+            await inter.followup.send(reply_text)
         else:
-            await inter.response.send_message("設置成功")
+            await inter.response.send_message(reply_text)
 
     @commands.Cog.listener()
     async def on_member_join(self, member):

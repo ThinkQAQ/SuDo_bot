@@ -20,8 +20,22 @@ Render 建立新服務時的首次部署須另行確認。此流程直接接既�
 
 每週一台北時間 02:17 重跑檢查。設定 GitHub repository variable `BOT_HEALTH_URL` 後，可探測 Render 上既有 Bot 的 HTTPS 根網址。HTTP 回應用來檢查 Web 程序，Discord Gateway 連線從 Bot 實際回應或心跳判斷。
 
-## 管理頁與資料
+## 管理頁、Render Docker 與 Supabase 持久化
 
-等 C# 管理頁進入受驗收的版本後，在同一 Render workspace 建立獨立的 Docker Web Service，使用 .NET 10 runtime、Render 提供的 HTTP 埠及相同的部署門檻。確認公開 HTTPS 網域及 Discord OAuth 回呼，並驗證 Bot 從服務間的介面同步設定。現有主線只有 Python Bot。
+C# 管理頁透過多階段 `.NET 10` Dockerfile（`web/Dockerfile`）部署為獨立的 Render Web Service，Python Bot 則繼續維持既有原生 Python 部署（`pip install -r requirements.txt` 與 `python main.py`）：
 
-部署前備份既有 `json/`，確認 Render 上的資料位置與持久化設定。免費 Web Service 的可寫檔案會在重啟、休眠或重新部署後遺失。付費磁碟只供掛載的服務使用。管理頁狀態與登入金鑰亦要保留。回滾時從 Render Events 選前一個已驗證部署，並重新確認自動部署模式及資料相容性。
+1. **Supabase PostgreSQL 初始化與匯入**：
+   - 於 Supabase SQL Editor 執行 `supabase/migrations/001_welcome_portal_persistence.sql`，建立 `welcome_guild_settings`、`welcome_apply_failures` 資料表、RLS 與 5 個資料庫端原子更新 RPC 函式（若先前已執行過舊版 SQL，可直接重複執行此檔以補齊 RPC 函式）。
+   - 若需將既有歡迎設定匯入 Supabase，於設定好環境變數後執行 `python scripts/import_welcome_to_supabase.py --file json/member_welcome.json`（可先加 `--dry-run` 預覽）。銀行（`bank.json`）、提醒（`reminder.json`）與身分組（`role_msg.json`）資料維持現狀。
+2. **Render C# 管理頁 Docker Web Service 設定**：
+   - **Runtime**：`Docker`
+   - **Root Directory**：`web`
+   - **Dockerfile Path**：`Dockerfile`（本機驗證建置指令：`docker build -f web/Dockerfile web`）
+   - **Auto-Deploy**：`After CI Checks Pass`
+   - **Health Check Path**：`/`（Kestrel 自動讀取 Render 注入的 `PORT` 環境變數監聽 `0.0.0.0:$PORT`）
+   - **Discord OAuth2 Redirect URI**：於 Discord Developer Portal 新增 `https://<你的管理頁網域>.onrender.com/signin-discord`
+3. **Render 環境變數（正式與測試憑證僅存放於 Render 環境變數，不得進入 Git）**：
+   - **C# 管理頁 Web Service**：`DISCORD_CLIENT_ID`、`DISCORD_CLIENT_SECRET`、`BOT_TOKEN`、`OWNER_ID`、`PORTAL_SHARED_SECRET`、`SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY`。
+   - **Python Bot Web Service**：保留既有 `BOT_TOKEN`、`OWNER_ID`，並新增 `PORTAL_API_URL`（指向管理頁 HTTPS 網址）、`PORTAL_SHARED_SECRET`（與管理頁一致）、`SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY`。
+
+部署前備份既有 `json/`。免費 Web Service 的容器本地檔案會在重啟、休眠或重新部署後重置；歡迎設定、已套用版本與套用失敗紀錄已改存於 Supabase PostgreSQL，雙服務重啟後皆可自動復原，不會被容器內舊 `member_welcome.json` 覆蓋。登入 Session Ticket 目前保存於管理頁記憶體，重啟後重新登入 Discord 即可。回滾時從 Render Events 選前一個已驗證部署，並重新確認自動部署模式及資料相容性。
