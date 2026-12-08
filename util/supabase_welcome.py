@@ -48,10 +48,12 @@ class SupabaseWelcomeClient:
             return rows[0]
         return None
 
-    def set_remove_channel_atomic(self, guild_id: str, remove_channel_id: str) -> None:
+    def set_remove_channel_atomic(self, guild_id: str, remove_channel_id: str) -> Optional[Dict[str, Any]]:
         """
-        Atomically updates ONLY `member_remove_channel` via PostgreSQL RPC `set_guild_remove_channel`.
-        Never reads a row snapshot and never touches welcome versions or Pending/Applied/Failed fields.
+        Atomically updates ONLY `member_remove_channel` (and monotonic `remove_channel_version`)
+        via PostgreSQL RPC `set_guild_remove_channel`. Returns the committed row when available
+        (or `None` if talking to a legacy void/204 RPC). Never reads a row snapshot and never touches
+        welcome versions or Pending/Applied/Failed fields.
         """
         payload = json.dumps(
             {
@@ -60,7 +62,7 @@ class SupabaseWelcomeClient:
             },
             ensure_ascii=False,
         )
-        status, _ = self._request(
+        status, body = self._request(
             "POST",
             "/rest/v1/rpc/set_guild_remove_channel",
             body=payload,
@@ -68,6 +70,14 @@ class SupabaseWelcomeClient:
         )
         if status < 200 or status >= 300:
             raise RuntimeError(f"Supabase RPC set_guild_remove_channel failed with HTTP {status}")
+        if not body.strip():
+            return None
+        rows = json.loads(body)
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            return rows[0]
+        if isinstance(rows, dict):
+            return rows
+        return None
 
     def apply_slash_join_channel_atomic(
         self,

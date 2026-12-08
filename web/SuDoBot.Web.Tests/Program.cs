@@ -1596,6 +1596,7 @@ internal sealed class PortalTestSuite
             public DateTimeOffset? AppliedUpdatedAt { get; set; }
             public string? AppliedUpdatedBy { get; set; }
             public string MemberRemoveChannel { get; set; } = string.Empty;
+            public long RemoveChannelVersion { get; set; }
             public long? LatestVersion { get; set; }
             public bool? LatestEnabled { get; set; }
             public string? LatestChannelId { get; set; }
@@ -1707,8 +1708,9 @@ internal sealed class PortalTestSuite
                     var rem = (args.GetProperty("p_remove_channel_id").GetString() ?? string.Empty).Trim();
                     var row = EnsureRow(gid);
                     row.MemberRemoveChannel = rem;
+                    row.RemoveChannelVersion += 1;
                     row.UpdatedAt = now;
-                    return new HttpResponseMessage(HttpStatusCode.NoContent);
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
                 }
 
                 case "save_pending_welcome_setting":

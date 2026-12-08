@@ -72,6 +72,7 @@ class WelcomeStore:
         self._supabase_hydrated = False
         self._mutation_seq = 0
         self._remove_channel_epoch: Dict[str, int] = {}
+        self._remove_db_version: Dict[str, int] = {}
         self._welcome_epoch: Dict[str, int] = {}
 
     @property
@@ -155,13 +156,21 @@ class WelcomeStore:
                 existing = dict(merged.get(gid) or {"member_join_channel": "", "member_remove_channel": ""})
 
                 # Only apply `member_remove_channel` from this GET if no `/set_remove_ch` mutated `gid`
-                # after `read_started_seq` was captured before the network read began!
+                # after `read_started_seq` was captured before the network read began and DB revision is not older!
+                raw_rem_ver = row.get("remove_channel_version")
+                rem_ver_ok = (
+                    not isinstance(raw_rem_ver, int)
+                    or raw_rem_ver >= self._remove_db_version.get(gid, 0)
+                )
                 if (
                     "member_remove_channel" in row
                     and row["member_remove_channel"] is not None
                     and self._remove_channel_epoch.get(gid, 0) <= read_started_seq
+                    and rem_ver_ok
                 ):
                     existing["member_remove_channel"] = str(row.get("member_remove_channel", "") or "").strip()
+                    if isinstance(raw_rem_ver, int) and raw_rem_ver > self._remove_db_version.get(gid, 0):
+                        self._remove_db_version[gid] = raw_rem_ver
 
                 applied_ver = row.get("applied_version")
                 local_ver = existing.get("applied_version")
@@ -446,24 +455,92 @@ class WelcomeStore:
     def try_set_remove_channel(self, guild_id: int | str, channel_id: int | str) -> RemoveChannelUpdateResult:
         """
         Updates ONLY `member_remove_channel` via atomic column-scoped RPC in Supabase (outside `_lock`),
-        then bumps `_remove_channel_epoch[key]` and merges ONLY `member_remove_channel` into the latest
-        cache under `_lock`. Does NOT force a redundant pre-read `hydrate_from_supabase()`, and any
-        already-in-flight `hydrate_from_supabase()` whose `read_started_seq` predates this commit will
-        preserve `remove_ch` in both `_cache` and the JSON file on disk.
+        then validates the committed `remove_channel_version` (with a safe authoritative DB fallback for
+        legacy 204/void RPC responses) under `_lock` so out-of-order responses from two concurrent
+        `/set_remove_ch` calls on the same guild never overwrite the newer committed value in `_cache` or JSON.
         """
         key = str(guild_id)
         remove_ch = str(channel_id).strip()
 
+        with self._lock:
+            call_started_remove_epoch = self._remove_channel_epoch.get(key, 0)
+
         client = self.supabase_client
+        db_row: Optional[Dict[str, Any]] = None
         if client.is_configured:
             try:
-                client.set_remove_channel_atomic(key, remove_ch)
+                db_row = client.set_remove_channel_atomic(key, remove_ch)
             except Exception:
                 return RemoveChannelUpdateResult(
                     applied=False,
                     reason="此次設定未套用：無法連線更新雲端離開通知頻道，已保留原設定。",
                     config=self.get_guild_config(key),
                 )
+
+            db_rem_ver = db_row.get("remove_channel_version") if isinstance(db_row, dict) else None
+            if isinstance(db_rem_ver, int):
+                with self._lock:
+                    latest_cache = self._ensure_local_loaded_unlocked()
+                    current_db_ver = self._remove_db_version.get(key, 0)
+                    if db_rem_ver < current_db_ver:
+                        return RemoveChannelUpdateResult(
+                            applied=True,
+                            reason=None,
+                            config=self._parse_guild_entry(key, latest_cache.get(key)),
+                        )
+
+                    effective_rem = str(db_row.get("member_remove_channel", remove_ch) or "").strip()
+                    data = copy.deepcopy(latest_cache)
+                    entry = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
+                    entry["member_remove_channel"] = effective_rem
+                    data[key] = entry
+                    self._remove_db_version[key] = db_rem_ver
+                    self._bump_remove_epoch_unlocked(key)
+                    self._write_atomic_unlocked(data)
+                    self._cache = data
+                    return RemoveChannelUpdateResult(
+                        applied=True,
+                        reason=None,
+                        config=self._parse_guild_entry(key, self._cache.get(key)),
+                    )
+
+            # Fallback for legacy 204/void RPC responses when another `/set_remove_ch` finished while we were in flight
+            need_reconcile = False
+            reconcile_epoch = 0
+            with self._lock:
+                current_epoch = self._remove_channel_epoch.get(key, 0)
+                if current_epoch > call_started_remove_epoch:
+                    need_reconcile = True
+                    reconcile_epoch = current_epoch
+
+            if need_reconcile:
+                fresh_row: Optional[Dict[str, Any]] = None
+                try:
+                    fresh_row = client.fetch_guild_row(key)
+                except Exception:
+                    fresh_row = None
+
+                with self._lock:
+                    latest_cache = self._ensure_local_loaded_unlocked()
+                    if fresh_row is not None and self._remove_channel_epoch.get(key, 0) == reconcile_epoch:
+                        authoritative_rem = str(fresh_row.get("member_remove_channel", "") or "").strip()
+                        fresh_ver = fresh_row.get("remove_channel_version")
+                        if isinstance(fresh_ver, int) and fresh_ver > self._remove_db_version.get(key, 0):
+                            self._remove_db_version[key] = fresh_ver
+                        existing_rem = str((latest_cache.get(key) or {}).get("member_remove_channel", "") or "").strip()
+                        if existing_rem != authoritative_rem:
+                            data = copy.deepcopy(latest_cache)
+                            entry = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
+                            entry["member_remove_channel"] = authoritative_rem
+                            data[key] = entry
+                            self._bump_remove_epoch_unlocked(key)
+                            self._write_atomic_unlocked(data)
+                            self._cache = data
+                    return RemoveChannelUpdateResult(
+                        applied=True,
+                        reason=None,
+                        config=self._parse_guild_entry(key, self._ensure_local_loaded_unlocked().get(key)),
+                    )
 
         with self._lock:
             latest_cache = self._ensure_local_loaded_unlocked()

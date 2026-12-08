@@ -32,6 +32,8 @@ class _MockSupabaseState:
         self.failure_rows: list[dict] = []
         self.raw_welcome_table_post_count = 0
         self.rpc_pre_hook = None
+        self.rpc_post_hook = None
+        self.legacy_remove_rpc_204 = False
         self.get_welcome_post_snapshot_hook = None
 
 
@@ -52,6 +54,7 @@ def _ensure_row_locked(state: _MockSupabaseState, gid: str) -> dict:
             "applied_updated_at": None,
             "applied_updated_by": None,
             "member_remove_channel": "",
+            "remove_channel_version": 0,
             "latest_version": None,
             "latest_enabled": None,
             "latest_channel_id": None,
@@ -136,7 +139,15 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                 if hook is not None:
                     hook(fn_name, body)
                 with state.lock:
-                    self._handle_rpc_locked(fn_name, body)
+                    status_code, resp_payload = self._compute_rpc_locked(fn_name, body)
+                post_hook = state.rpc_post_hook
+                if post_hook is not None:
+                    post_hook(fn_name, body, resp_payload)
+                if status_code == 204 or resp_payload is None:
+                    self.send_response(status_code)
+                    self.end_headers()
+                else:
+                    self._send_json(status_code, resp_payload)
                 return
 
             if parsed.path == "/rest/v1/welcome_guild_settings":
@@ -163,7 +174,7 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
             self.send_response(404)
             self.end_headers()
 
-        def _handle_rpc_locked(self, fn_name: str, args: dict) -> None:
+        def _compute_rpc_locked(self, fn_name: str, args: dict) -> tuple[int, object]:
             now_iso = _now_iso()
 
             if fn_name == "set_guild_remove_channel":
@@ -171,10 +182,11 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                 rem_ch = str(args.get("p_remove_channel_id") or "").strip()
                 row = _ensure_row_locked(state, gid)
                 row["member_remove_channel"] = rem_ch
+                row["remove_channel_version"] = int(row.get("remove_channel_version") or 0) + 1
                 row["updated_at"] = now_iso
-                self.send_response(204)
-                self.end_headers()
-                return
+                if state.legacy_remove_rpc_204:
+                    return 204, None
+                return 200, [dict(row)]
 
             if fn_name == "save_pending_welcome_setting":
                 gid = str(args["p_guild_id"]).strip()
@@ -201,8 +213,7 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                 row["latest_updated_at"] = now_iso
                 row["latest_updated_by"] = updated_by
                 row["updated_at"] = now_iso
-                self._send_json(200, [dict(row)])
-                return
+                return 200, [dict(row)]
 
             if fn_name == "ack_welcome_setting_version":
                 gid = str(args["p_guild_id"]).strip()
@@ -212,8 +223,7 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
 
                 row = state.welcome_rows.get(gid)
                 if row is None or row.get("latest_version") != ver or row.get("latest_status") != "Pending":
-                    self._send_json(200, False)
-                    return
+                    return 200, False
 
                 if ok:
                     row["latest_status"] = "Applied"
@@ -232,8 +242,7 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                     row["latest_updated_at"] = now_iso
                     row["updated_at"] = now_iso
 
-                self._send_json(200, True)
-                return
+                return 200, True
 
             if fn_name == "seed_guild_welcome_if_absent":
                 gid = str(args["p_guild_id"]).strip()
@@ -255,6 +264,7 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                     row["applied_updated_by"] = updated_by
                     if not str(row.get("member_remove_channel") or "").strip() and rem:
                         row["member_remove_channel"] = rem
+                        row["remove_channel_version"] = max(int(row.get("remove_channel_version") or 0), 1)
                     row["latest_version"] = ver
                     row["latest_enabled"] = enabled
                     row["latest_channel_id"] = ch
@@ -266,10 +276,10 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                     row["updated_at"] = now_iso
                 elif not str(row.get("member_remove_channel") or "").strip() and rem:
                     row["member_remove_channel"] = rem
+                    row["remove_channel_version"] = max(int(row.get("remove_channel_version") or 0), 1)
                     row["updated_at"] = now_iso
 
-                self._send_json(200, [dict(row)])
-                return
+                return 200, [dict(row)]
 
             if fn_name == "apply_slash_join_channel":
                 gid = str(args["p_guild_id"]).strip()
@@ -281,8 +291,7 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                 if row.get("latest_status") == "Pending" or (
                     expected_base is not None and highest > int(expected_base)
                 ):
-                    self._send_json(200, [dict(row)])
-                    return
+                    return 200, [dict(row)]
 
                 enabled = bool(ch)
                 ver = max(int(row.get("next_version") or 1), highest + 1)
@@ -305,11 +314,9 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                 row["latest_updated_by"] = "discord-slash"
                 row["updated_at"] = now_iso
 
-                self._send_json(200, [dict(row)])
-                return
+                return 200, [dict(row)]
 
-            self.send_response(404)
-            self.end_headers()
+            return 404, None
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
@@ -1202,6 +1209,140 @@ class SupabasePersistenceAndRestartE2ETests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release_stale_read.set()
                 self.db_state.get_welcome_post_snapshot_hook = None
+
+    async def test_same_guild_two_set_remove_ch_out_of_order_responses_keep_second_value(self):
+        """
+        Regression test for two concurrent `/set_remove_ch` calls on the SAME guild returning out of order:
+          1) First `/set_remove_ch` (channel 1150) writes "1150" to Supabase DB FIRST, and its HTTP response
+             is held before returning to the Bot.
+          2) Second `/set_remove_ch` (channel 1199) runs on the same guild, writes "1199" to Supabase DB,
+             receives its response, updates local cache + JSON, and completes.
+          3) First `/set_remove_ch`'s delayed response ("1150") is then released and finishes.
+          4) Verifies Supabase DB, in-memory `WelcomeStore` cache, on-disk JSON file, and live
+             `on_member_remove` delivery ALL retain the second value ("1199"), both for the versioned RPC
+             response and for the legacy 204/void RPC fallback.
+        """
+        sb_client = SupabaseWelcomeClient(self.supabase_url, self.supabase_key)
+        sb_client.seed_guild_welcome_if_absent_atomic(
+            guild_id="1001",
+            enabled=True,
+            channel_id="1101",
+            remove_channel_id="1108",
+            welcome_message="Welcome {user}!",
+            version=1,
+            updated_by="init",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            for legacy_204, first_ch, second_ch, file_name in (
+                (False, 1150, 1199, "member_welcome_v200.json"),
+                (True, 1250, 1299, "member_welcome_v204.json"),
+            ):
+                self.db_state.legacy_remove_rpc_204 = legacy_204
+                welcome_path = os.path.join(tmp_dir, file_name)
+                store = WelcomeStore(welcome_path, supabase_client=sb_client)
+                self.assertTrue(store.hydrate_from_supabase())
+
+                ch_join = FakeTextChannel(1101, "join-ch", can_send=True)
+                ch_first = FakeTextChannel(first_ch, "leave-first", can_send=True)
+                ch_second = FakeTextChannel(second_ch, "leave-second", can_send=True)
+                guild = FakeGuild(1001, "Alpha", [ch_join, ch_first, ch_second])
+                bot = FakeBot([guild])
+                member_cog = Member(bot, store=store)
+
+                first_written_to_db = threading.Event()
+                release_first_response = threading.Event()
+
+                def post_rpc_hook(fn_name: str, body: dict, _resp_payload: object) -> None:
+                    if (
+                        fn_name == "set_guild_remove_channel"
+                        and str(body.get("p_guild_id")) == "1001"
+                        and str(body.get("p_remove_channel_id")) == str(first_ch)
+                    ):
+                        first_written_to_db.set()
+                        if not release_first_response.wait(timeout=10.0):
+                            raise RuntimeError("Timed out waiting to release first /set_remove_ch response")
+
+                def make_overwrite_inter(msg_id: int, author_id: int, holders: dict):
+                    done = False
+
+                    async def send_prompt(text, view=None):
+                        nonlocal done
+                        done = True
+                        holders[msg_id] = view
+
+                    followup = AsyncMock()
+                    author = SimpleNamespace(id=author_id)
+                    inter = SimpleNamespace(
+                        guild=guild,
+                        author=author,
+                        response=SimpleNamespace(
+                            is_done=lambda: done,
+                            defer=AsyncMock(),
+                            send_message=AsyncMock(side_effect=send_prompt),
+                        ),
+                        original_response=AsyncMock(return_value=SimpleNamespace(id=msg_id)),
+                        followup=SimpleNamespace(send=followup),
+                    )
+                    return inter, followup
+
+                holders = {}
+                inter1, followup1 = make_overwrite_inter(701, 41, holders)
+                inter2, followup2 = make_overwrite_inter(702, 42, holders)
+
+                async def auto_yes_wait_for(_event, check=None):
+                    for mid, author_id in ((701, 41), (702, 42)):
+                        view = holders.get(mid)
+                        if view is not None and view.value is None:
+                            view.value = True
+                            if check is not None:
+                                check(SimpleNamespace(message=SimpleNamespace(id=mid), author=SimpleNamespace(id=author_id)))
+
+                bot.wait_for = auto_yes_wait_for
+                self.db_state.rpc_post_hook = post_rpc_hook
+                try:
+                    # 1) Launch first `/set_remove_ch` -> writes `first_ch` to DB first, then holds its HTTP response
+                    task1 = asyncio.create_task(
+                        member_cog.set_remove_ch.callback(member_cog, inter1, channel_id=first_ch)
+                    )
+                    self.assertTrue(await asyncio.to_thread(first_written_to_db.wait, 5.0))
+                    with self.db_state.lock:
+                        self.assertEqual(
+                            self.db_state.welcome_rows["1001"]["member_remove_channel"],
+                            str(first_ch),
+                        )
+
+                    # 2) Execute second `/set_remove_ch` (`second_ch`) to completion BEFORE releasing first response
+                    await member_cog.set_remove_ch.callback(member_cog, inter2, channel_id=second_ch)
+                    followup2.assert_awaited_once_with("設置成功")
+                    self.assertFalse(task1.done(), "First /set_remove_ch must still be awaiting its held HTTP response")
+                    self.assertEqual(store.get_guild_config("1001").remove_channel_id, str(second_ch))
+
+                    # 3) Release first `/set_remove_ch`'s delayed response and await completion
+                    release_first_response.set()
+                    await task1
+                    followup1.assert_awaited_once_with("設置成功")
+
+                    # 4) Verify Supabase, in-memory cache, on-disk JSON, and live member-remove event ALL kept `second_ch`!
+                    db_row_final = sb_client.fetch_guild_row("1001")
+                    self.assertIsNotNone(db_row_final)
+                    self.assertEqual(db_row_final["member_remove_channel"], str(second_ch))
+
+                    cfg_final = store.get_guild_config("1001")
+                    self.assertIsNotNone(cfg_final)
+                    self.assertEqual(cfg_final.remove_channel_id, str(second_ch))
+
+                    with open(welcome_path, "r", encoding="utf-8") as f:
+                        disk_final = json.load(f)
+                    self.assertEqual(disk_final["1001"]["member_remove_channel"], str(second_ch))
+
+                    await member_cog.on_member_remove(SimpleNamespace(id=8801, guild=guild))
+                    self.assertEqual(ch_first.sent_messages, [])
+                    self.assertEqual(ch_second.sent_messages, ["Bye <@8801>!"])
+                finally:
+                    release_first_response.set()
+                    self.db_state.rpc_post_hook = None
+                    self.db_state.legacy_remove_rpc_204 = False
 
     async def test_dual_service_restart_with_supabase_and_render_port_e2e(self):
         """

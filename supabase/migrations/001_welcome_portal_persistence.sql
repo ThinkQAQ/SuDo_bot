@@ -16,6 +16,7 @@ create table if not exists public.welcome_guild_settings (
 
     -- Preserved leave notification channel for backward compatibility with /set_remove_ch
     member_remove_channel text not null default '',
+    remove_channel_version bigint not null default 0 check (remove_channel_version >= 0),
 
     -- Latest configuration attempt (Pending / Applied / Failed)
     latest_version bigint null,
@@ -29,6 +30,9 @@ create table if not exists public.welcome_guild_settings (
 
     updated_at timestamptz not null default timezone('utc', now())
 );
+
+alter table public.welcome_guild_settings
+    add column if not exists remove_channel_version bigint not null default 0;
 
 create table if not exists public.welcome_apply_failures (
     id bigint generated always as identity primary key,
@@ -47,20 +51,36 @@ create index if not exists idx_welcome_apply_failures_occurred_at
 alter table public.welcome_guild_settings enable row level security;
 alter table public.welcome_apply_failures enable row level security;
 
--- 1. Scoped update for /set_remove_ch: ONLY touches member_remove_channel (never welcome versions/status)
+-- 1. Scoped update for /set_remove_ch: ONLY touches member_remove_channel + monotonic remove_channel_version
+--    (never welcome versions/status) and returns the committed row so out-of-order responses never overwrite newer values.
+drop function if exists public.set_guild_remove_channel(text, text);
 create or replace function public.set_guild_remove_channel(
     p_guild_id text,
     p_remove_channel_id text
 )
-returns void
+returns setof public.welcome_guild_settings
 language sql
 set search_path = public
 as $$
-    insert into public.welcome_guild_settings (guild_id, next_version, member_remove_channel, updated_at)
-    values (p_guild_id, 1, coalesce(btrim(p_remove_channel_id), ''), timezone('utc', now()))
+    insert into public.welcome_guild_settings (
+        guild_id,
+        next_version,
+        member_remove_channel,
+        remove_channel_version,
+        updated_at
+    )
+    values (
+        p_guild_id,
+        1,
+        coalesce(btrim(p_remove_channel_id), ''),
+        1,
+        timezone('utc', now())
+    )
     on conflict (guild_id) do update
     set member_remove_channel = excluded.member_remove_channel,
-        updated_at = timezone('utc', now());
+        remove_channel_version = public.welcome_guild_settings.remove_channel_version + 1,
+        updated_at = timezone('utc', now())
+    returning *;
 $$;
 
 -- 2. Atomic DB-side version allocation when saving a new Pending setting from the Web Portal
@@ -217,6 +237,10 @@ begin
                 when btrim(v_row.member_remove_channel) = '' and v_rem <> '' then v_rem
                 else v_row.member_remove_channel
             end,
+            remove_channel_version = case
+                when btrim(v_row.member_remove_channel) = '' and v_rem <> '' then greatest(v_row.remove_channel_version, 1)
+                else v_row.remove_channel_version
+            end,
             latest_version = v_ver,
             latest_enabled = v_enabled,
             latest_channel_id = v_ch,
@@ -231,6 +255,7 @@ begin
     elsif btrim(v_row.member_remove_channel) = '' and v_rem <> '' then
         update public.welcome_guild_settings
         set member_remove_channel = v_rem,
+            remove_channel_version = greatest(v_row.remove_channel_version, 1),
             updated_at = v_now
         where guild_id = p_guild_id
         returning * into v_row;
