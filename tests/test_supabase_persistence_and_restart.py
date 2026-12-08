@@ -32,6 +32,7 @@ class _MockSupabaseState:
         self.failure_rows: list[dict] = []
         self.raw_welcome_table_post_count = 0
         self.rpc_pre_hook = None
+        self.get_welcome_post_snapshot_hook = None
 
 
 def _now_iso() -> str:
@@ -102,9 +103,13 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                         m = re.match(r"^eq\.(.+)$", expr)
                         gid = unquote(m.group(1)) if m else ""
                         row = state.welcome_rows.get(gid)
-                        self._send_json(200, [dict(row)] if row is not None else [])
+                        snapshot = [dict(row)] if row is not None else []
                     else:
-                        self._send_json(200, [dict(r) for r in state.welcome_rows.values()])
+                        snapshot = [dict(r) for r in state.welcome_rows.values()]
+                get_hook = state.get_welcome_post_snapshot_hook
+                if get_hook is not None:
+                    get_hook(parsed.query, snapshot)
+                self._send_json(200, snapshot)
                 return
 
             if parsed.path == "/rest/v1/welcome_apply_failures":
@@ -983,6 +988,220 @@ class SupabasePersistenceAndRestartE2ETests(unittest.IsolatedAsyncioTestCase):
         finally:
             release_rpc.set()
             self.db_state.rpc_pre_hook = None
+
+    async def test_delayed_hydrate_from_supabase_does_not_overwrite_newer_set_remove_ch(self):
+        """
+        Regression test with controllable read-return timing for `hydrate_from_supabase()` vs `/set_remove_ch`:
+          1) `hydrate_from_supabase()` snapshots an older `member_remove_channel` ("1108") from Supabase
+             (alongside a newer `applied_version = 2` welcome update so `hydrate_from_supabase()` MUST
+             merge and write `merged` to the on-disk JSON file when it returns), then pauses before returning.
+          2) While that read is still in flight, `/set_remove_ch` succeeds and updates Guild 1001's leave
+             channel to "1199".
+          3) The delayed `hydrate_from_supabase()` read returns last and writes its merged JSON to disk.
+          4) Verifies BOTH the in-memory cache (`WelcomeStore`) and the on-disk JSON file retain the new
+             leave channel "1199" (while still adopting `applied_version = 2`), and also verifies the
+             cold-start race variant.
+        """
+        sb_client = SupabaseWelcomeClient(self.supabase_url, self.supabase_key)
+        sb_client.seed_guild_welcome_if_absent_atomic(
+            guild_id="1001",
+            enabled=True,
+            channel_id="1101",
+            remove_channel_id="1108",
+            welcome_message="Initial v1 {user}!",
+            version=1,
+            updated_by="init",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # --- Case 1: Warm store where delayed `hydrate_from_supabase()` writes merged v2 JSON to disk ---
+            welcome_path = os.path.join(tmp_dir, "member_welcome.json")
+            store = WelcomeStore(welcome_path, supabase_client=sb_client)
+            self.assertTrue(store.hydrate_from_supabase())
+            self.assertEqual(store.get_guild_config("1001").remove_channel_id, "1108")
+            self.assertEqual(store.get_guild_config("1001").applied_version, 1)
+
+            # Advance Supabase welcome config to Applied v2 while keeping old remove_channel "1108" in DB
+            # so the upcoming `hydrate_from_supabase()` will detect `changed == True` and write JSON to disk!
+            status_save, _ = sb_client._request(
+                "POST",
+                "/rest/v1/rpc/save_pending_welcome_setting",
+                body=json.dumps(
+                    {
+                        "p_guild_id": "1001",
+                        "p_enabled": True,
+                        "p_channel_id": "1102",
+                        "p_welcome_message": "Hydrated v2 {user}!",
+                        "p_updated_by": "web-admin",
+                    },
+                    ensure_ascii=False,
+                ),
+                extra_headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status_save, 200)
+            status_ack, _ = sb_client._request(
+                "POST",
+                "/rest/v1/rpc/ack_welcome_setting_version",
+                body=json.dumps({"p_guild_id": "1001", "p_version": 2, "p_success": True}),
+                extra_headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status_ack, 200)
+
+            stale_read_captured = threading.Event()
+            release_stale_read = threading.Event()
+            hook_armed = True
+            captured_snapshots: list[list[dict]] = []
+
+            def controllable_get_hook(_query: str, snapshot: list[dict]) -> None:
+                nonlocal hook_armed
+                if not hook_armed:
+                    return
+                hook_armed = False
+                captured_snapshots.append(snapshot)
+                stale_read_captured.set()
+                if not release_stale_read.wait(timeout=10.0):
+                    raise RuntimeError("Timed out waiting to release delayed hydrate_from_supabase GET")
+
+            self.db_state.get_welcome_post_snapshot_hook = controllable_get_hook
+            try:
+                # t1: Start `hydrate_from_supabase()` and pause AFTER it captures old remove_channel "1108"
+                hydrate_task = asyncio.create_task(asyncio.to_thread(store.hydrate_from_supabase))
+                self.assertTrue(await asyncio.to_thread(stale_read_captured.wait, 5.0))
+                self.assertEqual(len(captured_snapshots), 1)
+                self.assertEqual(captured_snapshots[0][0]["member_remove_channel"], "1108")
+                self.assertEqual(captured_snapshots[0][0]["applied_version"], 2)
+
+                # t2: `/set_remove_ch` executes and succeeds with new channel 1199 while old GET is still in flight
+                ch_1101 = FakeTextChannel(1101, "join-v1", can_send=True)
+                ch_1102 = FakeTextChannel(1102, "join-v2", can_send=True)
+                ch_1108 = FakeTextChannel(1108, "leave-old", can_send=True)
+                ch_1199 = FakeTextChannel(1199, "leave-new", can_send=True)
+                guild = FakeGuild(1001, "Alpha", [ch_1101, ch_1102, ch_1108, ch_1199])
+                bot = FakeBot([guild])
+                member_cog = Member(bot, store=store)
+
+                prompt_holder = {}
+                done_flag = False
+                author = SimpleNamespace(id=88)
+
+                async def fake_send_prompt(text, view=None):
+                    nonlocal done_flag
+                    done_flag = True
+                    prompt_holder["view"] = view
+
+                async def fake_wait_for(_event, check=None):
+                    view = prompt_holder["view"]
+                    view.value = True
+                    if check is not None:
+                        check(SimpleNamespace(message=SimpleNamespace(id=501), author=author))
+
+                bot.wait_for = fake_wait_for
+                followup_mock = AsyncMock()
+                inter = SimpleNamespace(
+                    guild=guild,
+                    author=author,
+                    response=SimpleNamespace(
+                        is_done=lambda: done_flag,
+                        defer=AsyncMock(),
+                        send_message=AsyncMock(side_effect=fake_send_prompt),
+                    ),
+                    original_response=AsyncMock(return_value=SimpleNamespace(id=501)),
+                    followup=SimpleNamespace(send=followup_mock),
+                )
+
+                await member_cog.set_remove_ch.callback(member_cog, inter, channel_id=1199)
+                followup_mock.assert_awaited_once_with("設置成功")
+                self.assertEqual(sb_client.fetch_guild_row("1001")["member_remove_channel"], "1199")
+
+                # t3: Allow the delayed `hydrate_from_supabase()` (carrying stale "1108" + new v2) to return & merge
+                release_stale_read.set()
+                self.assertTrue(await hydrate_task)
+
+                # Assert BOTH cache and on-disk JSON kept new leave channel "1199" AND merged v2 welcome!
+                cfg_after = store.get_guild_config("1001")
+                self.assertIsNotNone(cfg_after)
+                self.assertEqual(cfg_after.remove_channel_id, "1199")
+                self.assertEqual(cfg_after.channel_id, "1102")
+                self.assertEqual(cfg_after.applied_version, 2)
+                self.assertEqual(cfg_after.welcome_message, "Hydrated v2 {user}!")
+
+                with open(welcome_path, "r", encoding="utf-8") as f:
+                    disk_after = json.load(f)
+                self.assertEqual(disk_after["1001"]["member_remove_channel"], "1199")
+                self.assertEqual(disk_after["1001"]["member_join_channel"], "1102")
+                self.assertEqual(disk_after["1001"]["applied_version"], 2)
+
+                await member_cog.on_member_remove(SimpleNamespace(id=3101, guild=guild))
+                await member_cog.on_member_join(SimpleNamespace(id=3101, guild=guild))
+                self.assertEqual(ch_1108.sent_messages, [])
+                self.assertEqual(ch_1199.sent_messages, ["Bye <@3101>!"])
+                self.assertEqual(ch_1102.sent_messages, ["Hydrated v2 <@3101>!"])
+
+                # --- Case 2: Cold unhydrated store startup race (`hydrate_from_supabase()` vs `/set_remove_ch`) ---
+                cold_welcome_path = os.path.join(tmp_dir, "cold_member_welcome.json")
+                cold_store = WelcomeStore(cold_welcome_path, supabase_client=sb_client)
+
+                stale_read_captured.clear()
+                release_stale_read.clear()
+                captured_snapshots.clear()
+                hook_armed = True
+
+                cold_hydrate_task = asyncio.create_task(asyncio.to_thread(cold_store.hydrate_from_supabase))
+                self.assertTrue(await asyncio.to_thread(stale_read_captured.wait, 5.0))
+                self.assertEqual(captured_snapshots[0][0]["member_remove_channel"], "1199")
+
+                # Update via `/set_remove_ch` on cold store to a brand-new leave channel 1205 while cold hydrate is paused
+                ch_1205 = FakeTextChannel(1205, "leave-cold-new", can_send=True)
+                guild_cold = FakeGuild(1001, "Alpha", [ch_1102, ch_1199, ch_1205])
+                bot_cold = FakeBot([guild_cold])
+                member_cog_cold = Member(bot_cold, store=cold_store)
+
+                cold_prompt_holder = {}
+                cold_done = False
+
+                async def cold_defer():
+                    nonlocal cold_done
+                    cold_done = True
+
+                async def cold_followup_send(text, view=None, wait=False):
+                    if view is not None:
+                        cold_prompt_holder["view"] = view
+                        return SimpleNamespace(id=601)
+                    cold_prompt_holder["final_reply"] = text
+                    return None
+
+                async def cold_wait_for(_event, check=None):
+                    view = cold_prompt_holder["view"]
+                    view.value = True
+                    if check is not None:
+                        check(SimpleNamespace(message=SimpleNamespace(id=601), author=author))
+
+                bot_cold.wait_for = cold_wait_for
+                inter_cold = SimpleNamespace(
+                    guild=guild_cold,
+                    author=author,
+                    response=SimpleNamespace(
+                        is_done=lambda: cold_done,
+                        defer=AsyncMock(side_effect=cold_defer),
+                        send_message=AsyncMock(),
+                    ),
+                    original_response=AsyncMock(return_value=SimpleNamespace(id=601)),
+                    followup=SimpleNamespace(send=AsyncMock(side_effect=cold_followup_send)),
+                )
+
+                await member_cog_cold.set_remove_ch.callback(member_cog_cold, inter_cold, channel_id=1205)
+                self.assertEqual(cold_prompt_holder.get("final_reply"), "設置成功")
+
+                release_stale_read.set()
+                self.assertTrue(await cold_hydrate_task)
+
+                self.assertEqual(cold_store.get_guild_config("1001").remove_channel_id, "1205")
+                with open(cold_welcome_path, "r", encoding="utf-8") as f:
+                    cold_disk = json.load(f)
+                self.assertEqual(cold_disk["1001"]["member_remove_channel"], "1205")
+            finally:
+                release_stale_read.set()
+                self.db_state.get_welcome_post_snapshot_hook = None
 
     async def test_dual_service_restart_with_supabase_and_render_port_e2e(self):
         """

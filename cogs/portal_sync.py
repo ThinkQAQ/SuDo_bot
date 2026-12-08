@@ -89,6 +89,7 @@ class PortalSync(CogExtension):
         if not self.is_configured:
             return []
 
+        sync_started_seq = self.store.get_mutation_seq()
         payload = self.build_sync_payload(override_connected=override_connected)
         session = await self._get_session()
         headers = {
@@ -104,7 +105,7 @@ class PortalSync(CogExtension):
 
         authoritative = body.get("authoritativeApplied") or []
         if authoritative:
-            self.store.reconcile_authoritative_applied(authoritative)
+            self.store.reconcile_authoritative_applied(authoritative, read_started_seq=sync_started_seq)
 
         directives = body.get("pendingDirectives") or []
         results: List[Dict[str, Any]] = []

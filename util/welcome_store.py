@@ -54,10 +54,10 @@ class WelcomeStore:
     """
     Thread-safe, per-guild isolated storage for welcome/leave settings shared across
     `/set_join_ch`, `/set_remove_ch`, and `PortalSync`.
-    - Never holds a whole-dictionary snapshot across remote Supabase network calls.
-    - Re-acquires `self._lock` after network I/O and mutates ONLY the target guild's relevant fields,
-      preventing concurrent updates across guilds (or join vs leave channel on the same guild)
-      from overwriting each other.
+    - Tracks monotonic per-guild mutation epochs (`_remove_channel_epoch`, `_welcome_epoch`)
+      so delayed reads (such as an in-flight `hydrate_from_supabase()` returning after a newer
+      `/set_remove_ch` or welcome update has already succeeded) never overwrite newer values
+      in memory or in the on-disk JSON file.
     """
 
     def __init__(
@@ -70,6 +70,9 @@ class WelcomeStore:
         self._lock = threading.RLock()
         self._cache: Optional[Dict[str, Dict[str, Any]]] = None
         self._supabase_hydrated = False
+        self._mutation_seq = 0
+        self._remove_channel_epoch: Dict[str, int] = {}
+        self._welcome_epoch: Dict[str, int] = {}
 
     @property
     def file_path(self) -> str:
@@ -80,6 +83,20 @@ class WelcomeStore:
         if self._supabase is not None:
             return self._supabase
         return SupabaseWelcomeClient()
+
+    def get_mutation_seq(self) -> int:
+        with self._lock:
+            return self._mutation_seq
+
+    def _bump_remove_epoch_unlocked(self, guild_key: str) -> int:
+        self._mutation_seq += 1
+        self._remove_channel_epoch[guild_key] = self._mutation_seq
+        return self._mutation_seq
+
+    def _bump_welcome_epoch_unlocked(self, guild_key: str) -> int:
+        self._mutation_seq += 1
+        self._welcome_epoch[guild_key] = self._mutation_seq
+        return self._mutation_seq
 
     def _load_local_file_unlocked(self) -> Dict[str, Dict[str, Any]]:
         local_data: Dict[str, Dict[str, Any]] = {}
@@ -109,12 +126,16 @@ class WelcomeStore:
     def hydrate_from_supabase(self) -> bool:
         """
         Loads authoritative applied welcome settings from Supabase `welcome_guild_settings` when configured.
-        Network fetch runs outside `self._lock`; merge runs atomically under `self._lock` with version
-        monotonicity so concurrent newer updates are never clobbered.
+        Captures `read_started_seq` BEFORE performing the network GET; if `/set_remove_ch` or a welcome
+        mutation commits while the GET is in flight or before merge acquires `self._lock`, its per-guild
+        epoch exceeds `read_started_seq` and the stale read value is skipped for both cache and JSON disk write.
         """
         client = self.supabase_client
         if not client.is_configured:
             return False
+
+        with self._lock:
+            read_started_seq = self._mutation_seq
 
         try:
             rows = client.fetch_all_guild_rows()
@@ -122,7 +143,6 @@ class WelcomeStore:
             return False
 
         with self._lock:
-            was_hydrated = self._supabase_hydrated
             current = self._ensure_local_loaded_unlocked()
             merged = copy.deepcopy(current)
             changed = False
@@ -134,26 +154,37 @@ class WelcomeStore:
 
                 existing = dict(merged.get(gid) or {"member_join_channel": "", "member_remove_channel": ""})
 
-                if "member_remove_channel" in row and row["member_remove_channel"] is not None:
-                    remote_rem = str(row.get("member_remove_channel", "") or "").strip()
-                    local_rem = str(existing.get("member_remove_channel", "") or "").strip()
-                    # On initial hydration adopt DB leave channel; if already hydrated do not erase a non-empty concurrent update
-                    if not was_hydrated or not local_rem or remote_rem:
-                        if not (was_hydrated and local_rem and not remote_rem):
-                            existing["member_remove_channel"] = remote_rem
+                # Only apply `member_remove_channel` from this GET if no `/set_remove_ch` mutated `gid`
+                # after `read_started_seq` was captured before the network read began!
+                if (
+                    "member_remove_channel" in row
+                    and row["member_remove_channel"] is not None
+                    and self._remove_channel_epoch.get(gid, 0) <= read_started_seq
+                ):
+                    existing["member_remove_channel"] = str(row.get("member_remove_channel", "") or "").strip()
 
                 applied_ver = row.get("applied_version")
                 local_ver = existing.get("applied_version")
-                if isinstance(applied_ver, int) and (not isinstance(local_ver, int) or applied_ver >= local_ver):
-                    enabled = bool(row.get("applied_enabled"))
-                    ch_id = str(row.get("applied_channel_id", "") or "").strip() if enabled else ""
-                    raw_msg = row.get("applied_welcome_message")
-                    msg = raw_msg if (isinstance(raw_msg, str) and raw_msg.strip()) else DEFAULT_WELCOME_MESSAGE
+                if isinstance(applied_ver, int):
+                    welcome_mutated_since_read = self._welcome_epoch.get(gid, 0) > read_started_seq
+                    should_apply_welcome = (
+                        not welcome_mutated_since_read
+                        and (not isinstance(local_ver, int) or applied_ver >= local_ver)
+                    ) or (
+                        welcome_mutated_since_read
+                        and isinstance(local_ver, int)
+                        and applied_ver > local_ver
+                    )
+                    if should_apply_welcome:
+                        enabled = bool(row.get("applied_enabled"))
+                        ch_id = str(row.get("applied_channel_id", "") or "").strip() if enabled else ""
+                        raw_msg = row.get("applied_welcome_message")
+                        msg = raw_msg if (isinstance(raw_msg, str) and raw_msg.strip()) else DEFAULT_WELCOME_MESSAGE
 
-                    existing["welcome_enabled"] = enabled
-                    existing["member_join_channel"] = ch_id
-                    existing["welcome_message"] = msg
-                    existing["applied_version"] = applied_ver
+                        existing["welcome_enabled"] = enabled
+                        existing["member_join_channel"] = ch_id
+                        existing["welcome_message"] = msg
+                        existing["applied_version"] = applied_ver
 
                 if merged.get(gid) != existing:
                     merged[gid] = existing
@@ -253,9 +284,8 @@ class WelcomeStore:
     def try_set_join_channel(self, guild_id: int | str, channel_id: int | str) -> JoinChannelUpdateResult:
         """
         Attempts to update the join welcome channel via `/set_join_ch`.
-        - Reads `base_version` under `_lock`, performs Supabase RPC outside `_lock`, then re-acquires `_lock`
-          and updates ONLY `guild_id` on the latest cache so concurrent updates to other guilds or
-          `member_remove_channel` are never overwritten.
+        - Reads `base_version` under `_lock`, performs Supabase RPC outside `_lock`, then re-acquires `_lock`,
+          bumps `_welcome_epoch[key]`, and updates ONLY `guild_id` on the latest cache.
         - If rejected (e.g. a Pending version exists on the Web Portal), preserves the confirmed `applied_*`
           channel and returns `applied=False` with a user-facing reason.
         """
@@ -269,6 +299,7 @@ class WelcomeStore:
             initial_cache = self._ensure_local_loaded_unlocked()
             prev_ver = (initial_cache.get(key) or {}).get("applied_version")
             base_version = int(prev_ver) if isinstance(prev_ver, int) else 0
+            rpc_started_seq = self._mutation_seq
 
         client = self.supabase_client
         if client.is_configured:
@@ -313,7 +344,6 @@ class WelcomeStore:
                 current_local_ver = entry.get("applied_version")
 
                 if accepted:
-                    # Only apply if PortalSync didn't already apply an even higher version while RPC was in flight
                     if not isinstance(current_local_ver, int) or int(db_applied_ver) >= current_local_ver:
                         entry["member_join_channel"] = db_applied_ch if db_applied_enabled else ""
                         entry["welcome_enabled"] = db_applied_enabled
@@ -322,7 +352,11 @@ class WelcomeStore:
                             raw_msg if (isinstance(raw_msg, str) and raw_msg.strip()) else DEFAULT_WELCOME_MESSAGE
                         )
                         entry["applied_version"] = int(db_applied_ver)
-                    if not str(entry.get("member_remove_channel", "") or "").strip():
+                        self._bump_welcome_epoch_unlocked(key)
+                    if (
+                        not str(entry.get("member_remove_channel", "") or "").strip()
+                        and self._remove_channel_epoch.get(key, 0) <= rpc_started_seq
+                    ):
                         rem_from_db = str(db_row.get("member_remove_channel", "") or "").strip()
                         if rem_from_db:
                             entry["member_remove_channel"] = rem_from_db
@@ -346,7 +380,10 @@ class WelcomeStore:
                             raw_msg if (isinstance(raw_msg, str) and raw_msg.strip()) else DEFAULT_WELCOME_MESSAGE
                         )
                         entry["applied_version"] = db_applied_ver
-                    if not str(entry.get("member_remove_channel", "") or "").strip():
+                    if (
+                        not str(entry.get("member_remove_channel", "") or "").strip()
+                        and self._remove_channel_epoch.get(key, 0) <= rpc_started_seq
+                    ):
                         rem_from_db = str(db_row.get("member_remove_channel", "") or "").strip()
                         if rem_from_db:
                             entry["member_remove_channel"] = rem_from_db
@@ -355,7 +392,10 @@ class WelcomeStore:
                     entry["welcome_enabled"] = False
                     entry["member_join_channel"] = ""
                     entry.pop("applied_version", None)
-                    if not str(entry.get("member_remove_channel", "") or "").strip():
+                    if (
+                        not str(entry.get("member_remove_channel", "") or "").strip()
+                        and self._remove_channel_epoch.get(key, 0) <= rpc_started_seq
+                    ):
                         rem_from_db = str(db_row.get("member_remove_channel", "") or "").strip()
                         if rem_from_db:
                             entry["member_remove_channel"] = rem_from_db
@@ -391,6 +431,7 @@ class WelcomeStore:
             entry["applied_version"] = local_base + 1
 
             data[key] = entry
+            self._bump_welcome_epoch_unlocked(key)
             self._write_atomic_unlocked(data)
             self._cache = data
             return JoinChannelUpdateResult(
@@ -405,10 +446,11 @@ class WelcomeStore:
     def try_set_remove_channel(self, guild_id: int | str, channel_id: int | str) -> RemoveChannelUpdateResult:
         """
         Updates ONLY `member_remove_channel` via atomic column-scoped RPC in Supabase (outside `_lock`),
-        then merges ONLY `member_remove_channel` into the latest cache under `_lock` so concurrent updates
-        to other guilds or welcome fields on the same guild are never overwritten.
+        then bumps `_remove_channel_epoch[key]` and merges ONLY `member_remove_channel` into the latest
+        cache under `_lock`. Does NOT force a redundant pre-read `hydrate_from_supabase()`, and any
+        already-in-flight `hydrate_from_supabase()` whose `read_started_seq` predates this commit will
+        preserve `remove_ch` in both `_cache` and the JSON file on disk.
         """
-        self._ensure_loaded()
         key = str(guild_id)
         remove_ch = str(channel_id).strip()
 
@@ -429,6 +471,7 @@ class WelcomeStore:
             entry = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
             entry["member_remove_channel"] = remove_ch
             data[key] = entry
+            self._bump_remove_epoch_unlocked(key)
             self._write_atomic_unlocked(data)
             self._cache = data
             return RemoveChannelUpdateResult(
@@ -470,14 +513,20 @@ class WelcomeStore:
                 existing["member_remove_channel"] = ""
 
             data[key] = existing
+            self._bump_welcome_epoch_unlocked(key)
             self._write_atomic_unlocked(data)
             self._cache = data
             return self._parse_guild_entry(key, self._cache.get(key))  # type: ignore[return-value]
 
-    def reconcile_authoritative_applied(self, applied_items: List[Dict[str, Any]]) -> None:
+    def reconcile_authoritative_applied(
+        self,
+        applied_items: List[Dict[str, Any]],
+        read_started_seq: Optional[int] = None,
+    ) -> None:
         """
         Ensures a restarted Bot container adopts any newer `AppliedConfig` returned by the Web Portal's
-        Supabase store under `self._lock` without clobbering newer local versions or other guilds.
+        Supabase store under `self._lock` without clobbering newer local versions, concurrent
+        `/set_remove_ch` updates, or other guilds.
         """
         if not applied_items:
             return
@@ -501,7 +550,14 @@ class WelcomeStore:
                 local_ver = existing.get("applied_version")
                 rem_ch = str(item.get("removeChannelId", "") or "").strip()
 
-                if rem_ch and not str(existing.get("member_remove_channel", "") or "").strip():
+                remove_mutated_since_read = (
+                    read_started_seq is not None and self._remove_channel_epoch.get(gid, 0) > read_started_seq
+                )
+                if (
+                    not remove_mutated_since_read
+                    and rem_ch
+                    and not str(existing.get("member_remove_channel", "") or "").strip()
+                ):
                     existing["member_remove_channel"] = rem_ch
                     data[gid] = existing
                     changed = True
@@ -518,6 +574,7 @@ class WelcomeStore:
                 existing["member_join_channel"] = ch_id
                 existing["welcome_message"] = msg
                 existing["applied_version"] = remote_ver
+                self._bump_welcome_epoch_unlocked(gid)
 
                 data[gid] = existing
                 changed = True
