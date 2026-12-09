@@ -331,7 +331,14 @@ begin
 end;
 $$;
 
--- Restrict RPC execution strictly to backend service_role
+-- Restrict table, sequence, and RPC access strictly to backend service_role (including modern sb_secret_ keys)
+revoke all on table public.welcome_guild_settings from public, anon, authenticated;
+revoke all on table public.welcome_apply_failures from public, anon, authenticated;
+
+grant select, insert, update, delete on table public.welcome_guild_settings to service_role;
+grant select, insert, update, delete on table public.welcome_apply_failures to service_role;
+grant usage, select on all sequences in schema public to service_role;
+
 revoke all on function public.set_guild_remove_channel(text, text) from public, anon, authenticated;
 revoke all on function public.save_pending_welcome_setting(text, boolean, text, text, text) from public, anon, authenticated;
 revoke all on function public.ack_welcome_setting_version(text, bigint, boolean, text) from public, anon, authenticated;

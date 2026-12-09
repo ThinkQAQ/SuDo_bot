@@ -8,6 +8,30 @@ from urllib.parse import quote, urlparse
 DEFAULT_WELCOME_MESSAGE = "Welcome {user}!"
 
 
+def _strip_wrapping_quotes(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        return val[1:-1].strip()
+    return val
+
+
+def normalize_supabase_url(raw_url: str) -> str:
+    cleaned = _strip_wrapping_quotes(raw_url).rstrip("/")
+    if cleaned.lower().endswith("/rest/v1"):
+        cleaned = cleaned[: -len("/rest/v1")].rstrip("/")
+    return cleaned
+
+
+def is_opaque_supabase_api_key(api_key: str) -> bool:
+    """
+    Modern Supabase API keys (`sb_secret_...` / `sb_publishable_...`) are opaque non-JWT tokens.
+    Supabase Data API / PostgREST requires them exclusively in the `apikey` header and rejects
+    `Authorization: Bearer sb_secret_...` with HTTP 401 (`JWSError JWSInvalidCompact`).
+    """
+    trimmed = _strip_wrapping_quotes(api_key)
+    return trimmed.lower().startswith("sb_")
+
+
 class SupabaseWelcomeClient:
     """
     Lightweight PostgREST & PostgreSQL RPC client for `public.welcome_guild_settings` using
@@ -16,10 +40,14 @@ class SupabaseWelcomeClient:
     """
 
     def __init__(self, supabase_url: Optional[str] = None, service_role_key: Optional[str] = None, timeout: float = 8.0):
-        self._url = (supabase_url if supabase_url is not None else os.getenv("SUPABASE_URL", "")).strip().rstrip("/")
-        self._key = (
-            service_role_key if service_role_key is not None else os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
-        ).strip()
+        raw_url = supabase_url if supabase_url is not None else os.getenv("SUPABASE_URL", "")
+        raw_key = (
+            service_role_key
+            if service_role_key is not None
+            else (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_SECRET_KEY") or "")
+        )
+        self._url = normalize_supabase_url(raw_url)
+        self._key = _strip_wrapping_quotes(raw_key)
         self._timeout = timeout
 
     @property
@@ -188,10 +216,11 @@ class SupabaseWelcomeClient:
         try:
             headers = {
                 "apikey": self._key,
-                "Authorization": f"Bearer {self._key}",
                 "Accept": "application/json",
                 "User-Agent": "SuDoBotPython/1.0",
             }
+            if not is_opaque_supabase_api_key(self._key):
+                headers["Authorization"] = f"Bearer {self._key}"
             if extra_headers:
                 headers.update(extra_headers)
 

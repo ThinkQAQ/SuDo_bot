@@ -407,6 +407,10 @@ namespace SuDoBot.Web
                 HttpContext httpContext,
                 IDiscordPermissionService permissionService,
                 PortalStateStore stateStore,
+                IOptions<DiscordOptions> discordOptions,
+                IOptions<SupabaseOptions> supabaseOptions,
+                IOptions<PortalRuntimeOptions> portalOptions,
+                ILoggerFactory loggerFactory,
                 CancellationToken ct) =>
             {
                 var userCtx = await ExtractUserContextAsync(httpContext);
@@ -423,9 +427,36 @@ namespace SuDoBot.Web
                         statusCode: StatusCodes.Status403Forbidden);
                 }
 
-                var liveChannels = await permissionService.TryGetLiveGuildChannelsAsync(guildId, ct);
-                var view = await stateStore.GetGuildWelcomeViewAsync(guildId, access.GuildName, liveChannels, ct);
-                return Results.Ok(view);
+                try
+                {
+                    var liveChannels = await permissionService.TryGetLiveGuildChannelsAsync(guildId, ct);
+                    var view = await stateStore.GetGuildWelcomeViewAsync(guildId, access.GuildName, liveChannels, ct);
+                    return Results.Ok(view);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    LogRedactedPersistenceFailure(
+                        loggerFactory.CreateLogger("SuDoBot.Web.WelcomeApi"),
+                        ex,
+                        operation: "GET /api/guilds/{guildId}/welcome",
+                        guildId: guildId,
+                        traceId: httpContext.TraceIdentifier,
+                        discordOptions.Value,
+                        supabaseOptions.Value,
+                        portalOptions.Value);
+
+                    return Results.Json(
+                        new
+                        {
+                            error = "暫時無法讀取設定",
+                            traceId = httpContext.TraceIdentifier
+                        },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
             });
 
             app.MapPut("/api/guilds/{guildId}/welcome", async (
@@ -435,6 +466,10 @@ namespace SuDoBot.Web
                 IAntiforgery antiforgery,
                 IDiscordPermissionService permissionService,
                 PortalStateStore stateStore,
+                IOptions<DiscordOptions> discordOptions,
+                IOptions<SupabaseOptions> supabaseOptions,
+                IOptions<PortalRuntimeOptions> portalOptions,
+                ILoggerFactory loggerFactory,
                 CancellationToken ct) =>
             {
                 var userCtx = await ExtractUserContextAsync(httpContext);
@@ -492,11 +527,26 @@ namespace SuDoBot.Web
                     if (!channelCheck.Valid)
                     {
                         var reason = channelCheck.ErrorMessage ?? "指定的歡迎頻道無效或 Bot 無權發送訊息。";
-                        await stateStore.RecordValidationFailureAsync(
-                            guildId,
-                            access.GuildName,
-                            $"儲存驗證失敗（頻道 {trimmedChannel}）：{reason}",
-                            ct);
+                        try
+                        {
+                            await stateStore.RecordValidationFailureAsync(
+                                guildId,
+                                access.GuildName,
+                                $"儲存驗證失敗（頻道 {trimmedChannel}）：{reason}",
+                                ct);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            LogRedactedPersistenceFailure(
+                                loggerFactory.CreateLogger("SuDoBot.Web.WelcomeApi"),
+                                ex,
+                                operation: "RecordValidationFailure",
+                                guildId: guildId,
+                                traceId: httpContext.TraceIdentifier,
+                                discordOptions.Value,
+                                supabaseOptions.Value,
+                                portalOptions.Value);
+                        }
                         return Results.Json(new { error = reason }, statusCode: StatusCodes.Status400BadRequest);
                     }
                 }
@@ -507,21 +557,51 @@ namespace SuDoBot.Web
                         statusCode: StatusCodes.Status400BadRequest);
                 }
 
-                var updated = await stateStore.SavePendingWelcomeAsync(
-                    guildId,
-                    access.GuildName,
-                    request,
-                    userCtx.UserId,
-                    ct);
-                return Results.Ok(updated);
+                try
+                {
+                    var updated = await stateStore.SavePendingWelcomeAsync(
+                        guildId,
+                        access.GuildName,
+                        request,
+                        userCtx.UserId,
+                        ct);
+                    return Results.Ok(updated);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    LogRedactedPersistenceFailure(
+                        loggerFactory.CreateLogger("SuDoBot.Web.WelcomeApi"),
+                        ex,
+                        operation: "PUT /api/guilds/{guildId}/welcome",
+                        guildId: guildId,
+                        traceId: httpContext.TraceIdentifier,
+                        discordOptions.Value,
+                        supabaseOptions.Value,
+                        portalOptions.Value);
+
+                    return Results.Json(
+                        new
+                        {
+                            error = "暫時無法儲存設定，請稍後再試。",
+                            traceId = httpContext.TraceIdentifier
+                        },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
             });
 
             // --- Internal Bot Sync APIs (Shared Secret Protected) ---
             app.MapPost("/internal/bot/sync", async (
                 BotSyncRequest request,
                 HttpContext httpContext,
+                IOptions<DiscordOptions> discordOptions,
+                IOptions<SupabaseOptions> supabaseOptions,
                 IOptions<PortalRuntimeOptions> portalOptions,
                 PortalStateStore stateStore,
+                ILoggerFactory loggerFactory,
                 CancellationToken ct) =>
             {
                 if (!VerifyBotSharedSecret(httpContext, portalOptions.Value.SharedSecret))
@@ -529,15 +609,41 @@ namespace SuDoBot.Web
                     return Results.Json(new { error = "Unauthorized bot request" }, statusCode: StatusCodes.Status401Unauthorized);
                 }
 
-                var response = await stateStore.ProcessBotSyncAsync(request, ct);
-                return Results.Ok(response);
+                try
+                {
+                    var response = await stateStore.ProcessBotSyncAsync(request, ct);
+                    return Results.Ok(response);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    LogRedactedPersistenceFailure(
+                        loggerFactory.CreateLogger("SuDoBot.Web.BotSyncApi"),
+                        ex,
+                        operation: "POST /internal/bot/sync",
+                        guildId: "-",
+                        traceId: httpContext.TraceIdentifier,
+                        discordOptions.Value,
+                        supabaseOptions.Value,
+                        portalOptions.Value);
+
+                    return Results.Json(
+                        new { error = "Persistence backend unavailable", traceId = httpContext.TraceIdentifier },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
             });
 
             app.MapPost("/internal/bot/ack", async (
                 BotAckRequest request,
                 HttpContext httpContext,
+                IOptions<DiscordOptions> discordOptions,
+                IOptions<SupabaseOptions> supabaseOptions,
                 IOptions<PortalRuntimeOptions> portalOptions,
                 PortalStateStore stateStore,
+                ILoggerFactory loggerFactory,
                 CancellationToken ct) =>
             {
                 if (!VerifyBotSharedSecret(httpContext, portalOptions.Value.SharedSecret))
@@ -550,8 +656,31 @@ namespace SuDoBot.Web
                     return Results.BadRequest(new { error = "Invalid guildId or version" });
                 }
 
-                var updated = await stateStore.ProcessBotAckAsync(request, ct);
-                return Results.Ok(new { updated });
+                try
+                {
+                    var updated = await stateStore.ProcessBotAckAsync(request, ct);
+                    return Results.Ok(new { updated });
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    LogRedactedPersistenceFailure(
+                        loggerFactory.CreateLogger("SuDoBot.Web.BotSyncApi"),
+                        ex,
+                        operation: "POST /internal/bot/ack",
+                        guildId: request.GuildId,
+                        traceId: httpContext.TraceIdentifier,
+                        discordOptions.Value,
+                        supabaseOptions.Value,
+                        portalOptions.Value);
+
+                    return Results.Json(
+                        new { error = "Persistence backend unavailable", traceId = httpContext.TraceIdentifier },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
             });
         }
 
@@ -606,6 +735,48 @@ namespace SuDoBot.Web
             var expectedBytes = Encoding.UTF8.GetBytes(configuredSecret.Trim());
             var providedBytes = Encoding.UTF8.GetBytes(provided.Trim());
             return CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes);
+        }
+
+        private static void LogRedactedPersistenceFailure(
+            ILogger logger,
+            Exception ex,
+            string operation,
+            string guildId,
+            string traceId,
+            DiscordOptions discordOptions,
+            SupabaseOptions supabaseOptions,
+            PortalRuntimeOptions portalOptions)
+        {
+            string?[] secrets =
+            [
+                supabaseOptions.ServiceRoleKey,
+                discordOptions.BotToken,
+                discordOptions.ClientSecret,
+                portalOptions.SharedSecret
+            ];
+
+            if (ex is SupabaseUpstreamException upstream)
+            {
+                logger.LogError(
+                    "Persistence dependency failure in {Operation} (GuildId={GuildId}, TraceId={TraceId}, UpstreamMethod={UpstreamMethod}, UpstreamPath={UpstreamPath}, UpstreamStatus={UpstreamStatus}, UpstreamCode={UpstreamCode}): {Summary}",
+                    operation,
+                    guildId,
+                    traceId,
+                    upstream.HttpMethodName,
+                    upstream.EndpointPath,
+                    upstream.UpstreamStatusCode,
+                    upstream.UpstreamErrorCode ?? "-",
+                    DiagnosticRedactor.Sanitize(upstream.RedactedSummary, secrets));
+                return;
+            }
+
+            logger.LogError(
+                "Persistence error in {Operation} (GuildId={GuildId}, TraceId={TraceId}, ExceptionType={ExceptionType}): {RedactedMessage}",
+                operation,
+                guildId,
+                traceId,
+                ex.GetType().Name,
+                DiagnosticRedactor.Sanitize(ex.Message, secrets));
         }
     }
 }
