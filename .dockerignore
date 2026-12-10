@@ -1,0 +1,30 @@
+# Exclude local secrets and environment files
+.env
+.env.*
+
+# Exclude Python virtual environments and bytecode caches
+venv/
+.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Exclude VCS, IDE, C# Web Portal (built separately via web/Dockerfile), docs, and test artifacts
+.git/
+.github/
+.idea/
+.vscode/
+web/
+tests/
+docs/
+supabase/
+*.md
+
+# Exclude local runtime / user state in json/ while retaining startup templates
+json/*.json
+json/*.tmp
+json/.*
+!json/item.json
+!json/templates/
+!json/templates/*.json

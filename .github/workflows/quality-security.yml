@@ -3,7 +3,7 @@ name: Quality and Security
 on:
   pull_request:
   push:
-    branches: [master, main, 'feature/**', 'fix/**']
+    branches: [master, main, 'feature/**', 'fix/**', 'chore/**']
   workflow_call:
 
 permissions:
@@ -163,3 +163,34 @@ jobs:
       - name: Run portal regression suite
         if: ${{ hashFiles('web/SuDoBot.Web.Tests/SuDoBot.Web.Tests.csproj') != '' }}
         run: dotnet run --project web/SuDoBot.Web.Tests/SuDoBot.Web.Tests.csproj --configuration Release
+
+  docker:
+    name: Docker image build verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify Python Bot Docker image
+        run: |
+          printf 'LOCAL_ONLY_FLAG=1\n' > .env
+          printf '{"999999":{"wallet":123,"bank":456}}\n' > json/bank.json
+          docker build -f Dockerfile -t sudobot-bot:ci .
+          rm -f .env
+          git checkout -- json/bank.json
+          docker run --rm sudobot-bot:ci python - <<'PY'
+          import json, os
+          assert not os.path.exists("/app/.env"), ".env must be excluded from image"
+          with open("/app/json/bank.json", "r", encoding="utf-8") as f:
+              assert json.load(f) == {}, "Dirty local user state must not enter Docker image"
+          with open("/app/json/item.json", "r", encoding="utf-8") as f:
+              item = json.load(f)
+              assert os.path.exists(item["A"]), "Static image asset must exist in container"
+          from keep_alive import app
+          resp = app.test_client().get("/")
+          assert resp.status_code == 200 and resp.data == b"Bot is alive!"
+          PY
+      - name: Build C# Web Portal Docker image
+        if: ${{ hashFiles('web/Dockerfile') != '' }}
+        run: docker build -f web/Dockerfile -t sudobot-portal:ci web

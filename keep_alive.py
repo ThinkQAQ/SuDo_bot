@@ -17,7 +17,7 @@ def run():
 
 def keep_alive():
     global server
-    server = Process(target=run)
+    server = Process(target=run, daemon=True)
     server.start()
 
 

@@ -1,6 +1,6 @@
 # SuDo_bot 網頁管理端：資料交換、啟動步驟與測試指南
 
-本文件對應需求規格 [`docs/requirements/web-management-portal.md`](requirements/web-management-portal.md)，記錄 C# 網頁管理端（`web/SuDoBot.Web`）與既有 Python／Disnake Bot 的資料交換方式、設定套用時機、既有資料相容性及測試環境啟動與人工驗證步驟。
+本文件對應需求規格 [`docs/requirements/web-management-portal.md`](requirements/web-management-portal.md) 與 [`docs/requirements/northflank-deployment.md`](requirements/northflank-deployment.md)，記錄 C# 網頁管理端（`web/SuDoBot.Web`）與既有 Python／Disnake Bot 的資料交換方式、設定套用時機、既有 JSON 盤點與備份還原規格，以及 Render／Northflank 測試環境啟動與人工驗證步驟。
 
 ---
 
@@ -121,15 +121,14 @@ PORTAL_SYNC_INTERVAL_SECONDS=5
    .\venv\Scripts\python.exe scripts/import_welcome_to_supabase.py --file json/member_welcome.json
    ```
 
-### 4.2.2 Render 部署設定與環境變數對照
+### 4.2.2 Render／Northflank 部署設定與環境變數對照
 
-- **C# 管理頁（Render Docker Web Service）**：
-  - `Runtime`：`Docker`
-  - `Root Directory`：`web`
-  - `Dockerfile Path`：`Dockerfile`（本機建置測試：`docker build -f web/Dockerfile web`）
-  - `Health Check Path`：`/`（自動支援 Render `PORT` 環境變數）
-- **Python Bot（Render Native Python Web Service）**：
-  - 維持既有 `pip install -r requirements.txt` 與 `python main.py` 部署流程。
+- **Northflank 雙服務設定**：
+  - **Python Bot（`sudo-bot`）**：Build Context 設為 `/`、Dockerfile 路徑設為 `/Dockerfile`、維持單一實例（`1 instance`）、無須公開 HTTP 連接埠（使用內部健康檢查）。
+  - **C# 管理頁（`sudo-portal`）**：Build Context 設為 `/web`、Dockerfile 路徑設為 `/web/Dockerfile`、對外開放容器 `8080` 埠並設定 Northflank HTTPS 網域（OAuth2 Redirect URI 為 `https://<Northflank網域>/signin-discord`）。
+- **Render 雙服務設定**：
+  - **C# 管理頁（Render Docker Web Service）**：`Runtime: Docker`、`Root Directory: web`、`Dockerfile Path: Dockerfile`、`Health Check Path: /`。
+  - **Python Bot（Render Native Python Web Service）**：維持既有 `pip install -r requirements.txt` 與 `python main.py` 部署流程。
 - **環境變數清單**（所有正式與測試憑證僅存放於 Render 環境變數面板，切勿提交至 Git）：
 
 | 環境變數 | C# 管理頁 | Python Bot | 用途說明 |
@@ -142,6 +141,47 @@ PORTAL_SYNC_INTERVAL_SECONDS=5
 | `PORTAL_API_URL` | - | 必填 | C# 管理頁公開網址（例如 `https://<portal>.onrender.com`） |
 | `SUPABASE_URL` | 必填 | 必填 | Supabase 專案網址（`https://<project-ref>.supabase.co`） |
 | `SUPABASE_SERVICE_ROLE_KEY` | 必填 | 必填 | Supabase Service Role Key（僅放伺服器端環境變數） |
+
+### 4.2.3 本機 `json/` 檔案盤點、備份還原與 Northflank Sandbox 持久化限制
+
+除 `member_welcome.json` 已遷移至 Supabase PostgreSQL 外，其餘 Cog 目前仍讀寫容器本機 `json/` 目錄。容器重新部署時未掛載持久化卷的本機目錄會恢復為 `json/templates/` 初始範本，因此已提供 [`scripts/json_state_backup.py`](../scripts/json_state_backup.py) 進行結構驗證與帶 SHA-256 校驗和的備份還原：
+
+| 檔案路徑 | 所屬 Cog／模組 | 持久化現況 | 性質／處理原則 |
+| :--- | :--- | :--- | :--- |
+| `json/member_welcome.json` | `cogs/member.py`、`cogs/portal_sync.py`、`util/welcome_store.py` | **Supabase PostgreSQL** + 本機快取 | 歡迎設定與版本由雲端復原，僅保留範本入鏡。 |
+| `json/item.json` | `cogs/image.py` | 靜態素材範本（`./img/gura_a.jpg`） | `.dockerignore` 保留此檔入鏡，無使用者寫入狀態。 |
+| `json/bank.json` | `cogs/property.py`、`util/bank_sys.py` | **僅本機 JSON** | 銀行／錢包／背包；重部署需備份還原或持久化卷。 |
+| `json/reminder.json` | `cogs/reminder.py` | **僅本機 JSON** | 待觸發提醒佇列；重部署需備份還原或持久化卷。 |
+| `json/role_msg.json` | `cogs/role.py` | **僅本機 JSON** | 反應身分組綁定；重部署需備份還原或持久化卷。 |
+| `json/msg_manage_setting.json` | `cogs/msg_manage.py` | **僅本機 JSON** | 訊息紀錄／忽略頻道；重部署需備份還原或持久化卷。 |
+| `json/setting.json` | `cogs/error_handle.py` | **僅本機 JSON** | 擁有者 Debug 通知頻道；重部署需備份還原或持久化卷。 |
+
+1. **盤點、備份與還原指令**：
+   ```powershell
+   # 檢視所有 json/ 檔案盤點結果
+   .\venv\Scripts\python.exe scripts/json_state_backup.py inventory
+
+   # 重新部署前匯出所有可變使用者 JSON 狀態（含 SHA-256 校驗和）
+   .\venv\Scripts\python.exe scripts/json_state_backup.py backup --output backups/json-state.json
+
+   # 預覽驗證還原檔（不寫入磁碟），再實際寫回目標目錄
+   .\venv\Scripts\python.exe scripts/json_state_backup.py restore --input backups/json-state.json --dry-run
+   .\venv\Scripts\python.exe scripts/json_state_backup.py restore --input backups/json-state.json
+   ```
+2. **Northflank Sandbox 正式切換阻擋項與替代方案**：
+   - 若 Northflank 免費 Sandbox 方案無法為 Python Bot 服務掛載持久儲存卷（Persistent Volume）或單一容器在休眠／重部署後清除 `/app/json`，將導致 `bank.json`、`reminder.json`、`role_msg.json`、`msg_manage_setting.json` 與 `setting.json` 資料遺失——**此項目列為正式環境切換至 Northflank 前的阻擋項**。
+   - **替代方案**：(a) 正式切換前升級為支援持久化磁碟並掛載 `/app/json` 之 Northflank 付費服務（掛載後執行一次 `python scripts/json_state_backup.py init` 或 `restore` 初始化）；或 (b) 比照歡迎設定將上述 5 個 JSON 狀態遷移至 Supabase PostgreSQL 後再行切換。
+
+### 4.2.4 本機 Docker 建置與雙容器驗證指令
+
+```powershell
+# Python Bot 映像建置與容器離線檢查（根目錄為 context）
+docker build -f Dockerfile -t sudobot-bot:local .
+docker run --rm --env-file .env sudobot-bot:local python scripts/json_state_backup.py verify
+
+# C# 管理頁映像建置（web 目錄為 context，對外 8080 埠）
+docker build -f web/Dockerfile -t sudobot-portal:local web
+```
 
 ### 4.3 啟動網頁端與 Bot
 
@@ -200,3 +240,8 @@ dotnet run --project web/SuDoBot.Web.Tests/SuDoBot.Web.Tests.csproj --configurat
      3. **同時重啟 C# 管理頁與 Python Bot 兩個服務**（於 Render 執行 Manual Restart／Redeploy，或本機停止兩個程序並重啟）。
      4. 重啟完成後，重新開啟管理頁確認伺服器 A 的已套用版本與設定、伺服器 B 的原設定及擁有者後台的失敗紀錄均完整保留。
      5. 以測試小號加入伺服器 A，確認收到修改後的新歡迎訊息；加入伺服器 B，確認伺服器 B 仍維持原本的歡迎訊息與頻道。
+8. **Northflank 雙服務與測試 Bot 線上驗證（對應 Northflank 部署需求）**
+   - 關閉 Northflank 自動部署後，核對 `sudo-bot` 與 `sudo-portal` 皆部署與 GitHub Actions 全綠相同的 Commit SHA。
+   - 以測試 Discord OAuth 應用程式透過 HTTPS 完成登入，確認管理頁呈現「已連線」與測試伺服器清單。
+   - 於 Discord 測試伺服器對測試 Bot 執行 Slash 指令（例如 `/avatar` 或 `/set_join_ch`），並從管理頁修改歡迎設定驗證 Bot 套用與「已套用」顯示。
+   - 手動 Restart／Redeploy 兩個服務，確認歡迎設定由 Supabase 復原；若測試銀行或反應身分組，使用 `scripts/json_state_backup.py backup`／`restore` 或測試 Volume 驗證資料保留，並記錄兩個服務的記憶體與 CPU 用量觀察。
