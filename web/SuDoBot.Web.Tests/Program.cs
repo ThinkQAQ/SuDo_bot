@@ -1640,6 +1640,10 @@ internal sealed class PortalTestSuite
             var m = Regex.Match(serverHtml, """<meta\s+name="csrf-token"\s+content="([^"]+)"\s*/>""");
             Assert(m.Success, "CSRF meta token present in server HTML");
             serverCsrf = WebUtility.HtmlDecode(m.Groups[1].Value);
+            Assert(serverHtml.Contains("grid-template-columns: minmax(0, 1fr);", StringComparison.Ordinal), "Mobile 390px single-column grid prevents intrinsic min-content overflow");
+            Assert(serverHtml.Contains("flex: 1 1 100%;", StringComparison.Ordinal) && serverHtml.Contains("text-overflow: ellipsis;", StringComparison.Ordinal), "Mobile 390px server selector stacks full-width without overflowing");
+            Assert(serverHtml.Contains("overflow-wrap: anywhere;", StringComparison.Ordinal), "Card summaries wrap long guild/channel strings within 390px viewport");
+            Assert(serverHtml.Contains("visibility: hidden;", StringComparison.Ordinal) && serverHtml.Contains("transform: translateX(-100%);", StringComparison.Ordinal), "Closed mobile sidebar is hidden from focus and viewport");
         }
 
         //    (c) Dual-qualification user (owner + admin of Guild A): CAN switch modes, still blocked from Guild B

@@ -1465,8 +1465,7 @@ public static class PortalPageRenderer
                 .erp-shell {
                   display: flex;
                   width: 100%;
-                  max-width: 100vw;
-                  overflow-x: hidden;
+                  max-width: 100%;
                   min-height: calc(100vh - 57px);
                 }
                 .erp-sidebar {
@@ -1544,6 +1543,8 @@ public static class PortalPageRenderer
                   border-radius: 0.6rem;
                   padding: 1.25rem 1.35rem;
                   margin-bottom: 1.15rem;
+                  min-width: 0;
+                  max-width: 100%;
                   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
                 }
                 .login-card {
@@ -1593,17 +1594,17 @@ public static class PortalPageRenderer
                 }
                 .kpi-grid {
                   display: grid;
-                  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+                  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
                   gap: 1rem;
                   margin-bottom: 1.15rem;
                 }
-                .kpi-card { margin-bottom: 0; padding: 1rem 1.15rem; }
+                .kpi-card { margin-bottom: 0; padding: 1rem 1.15rem; min-width: 0; }
                 .kpi-label { color: var(--muted); font-size: 0.82rem; font-weight: 600; margin-bottom: 0.35rem; }
                 .kpi-value { font-size: 1.15rem; font-weight: 700; margin-bottom: 0.25rem; word-break: break-word; }
                 .kpi-text { font-size: 0.9rem; color: var(--text-secondary); }
                 .grid-two {
                   display: grid;
-                  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+                  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
                   gap: 1rem;
                 }
                 .badge {
@@ -1658,12 +1659,18 @@ public static class PortalPageRenderer
                   padding: 0.75rem 0.95rem;
                   font-size: 0.92rem;
                   color: var(--text);
+                  min-width: 0;
+                  max-width: 100%;
+                  overflow-wrap: anywhere;
+                  word-break: break-word;
                 }
-                .form-group { margin-bottom: 1rem; }
+                .form-group { margin-bottom: 1rem; min-width: 0; max-width: 100%; }
                 .field-label { display: block; font-weight: 600; margin-bottom: 0.38rem; font-size: 0.9rem; }
-                .field-help-row { display: flex; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; margin-top: 0.35rem; }
+                .field-help-row { display: flex; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; margin-top: 0.35rem; min-width: 0; }
                 .input {
                   width: 100%;
+                  max-width: 100%;
+                  min-width: 0;
                   background: var(--surface);
                   color: var(--text);
                   border: 1px solid var(--border-strong);
@@ -1671,6 +1678,7 @@ public static class PortalPageRenderer
                   padding: 0.55rem 0.72rem;
                   font-size: 0.94rem;
                   font-family: inherit;
+                  text-overflow: ellipsis;
                 }
                 .input:disabled { background: var(--surface-muted); color: var(--muted); }
                 .radio-row { display: flex; gap: 1.4rem; flex-wrap: wrap; }
@@ -1720,30 +1728,104 @@ public static class PortalPageRenderer
                   padding: 0.1rem 0.35rem;
                   border-radius: 0.25rem;
                   border: 1px solid var(--border);
+                  overflow-wrap: anywhere;
+                  word-break: break-word;
                 }
                 @media (max-width: 1120px) {
                   .topbar { flex-wrap: wrap; }
                   .topbar-guild-picker { order: 3; width: 100%; justify-content: flex-start; flex-wrap: wrap; }
                 }
                 @media (max-width: 860px) {
-                  body { overflow-x: hidden; }
                   .mobile-nav-toggle { display: inline-flex; }
-                  .topbar { padding: 0.55rem 0.85rem; }
-                  .topbar-left, .topbar-right { flex-shrink: 1; flex-wrap: wrap; }
-                  .kpi-grid, .grid-two { grid-template-columns: 1fr; }
+                  .topbar {
+                    position: static;
+                    flex-direction: column;
+                    align-items: stretch;
+                    padding: 0.6rem 0.75rem;
+                    gap: 0.5rem;
+                    width: 100%;
+                    max-width: 100%;
+                  }
+                  .topbar-left {
+                    width: 100%;
+                    flex-shrink: 1;
+                    flex-wrap: wrap;
+                    gap: 0.45rem;
+                  }
+                  .mode-tabs {
+                    display: flex;
+                    width: 100%;
+                    max-width: 100%;
+                  }
+                  .mode-tab {
+                    flex: 1 1 0;
+                    min-width: 0;
+                    text-align: center;
+                    padding: 0.34rem 0.45rem;
+                    font-size: 0.82rem;
+                    white-space: normal;
+                  }
+                  .topbar-right {
+                    width: 100%;
+                    flex-shrink: 1;
+                    flex-wrap: wrap;
+                    justify-content: space-between;
+                    gap: 0.45rem;
+                  }
+                  #current-account-label {
+                    min-width: 0;
+                    overflow-wrap: anywhere;
+                    word-break: break-all;
+                  }
+                  .topbar-guild-picker {
+                    order: 0;
+                    width: 100%;
+                    max-width: 100%;
+                    flex-wrap: wrap;
+                    align-items: center;
+                    justify-content: space-between;
+                    gap: 0.35rem;
+                  }
+                  .topbar-select {
+                    order: 2;
+                    flex: 1 1 100%;
+                    width: 100%;
+                    min-width: 0;
+                    max-width: 100%;
+                    text-overflow: ellipsis;
+                  }
+                  .erp-shell {
+                    display: block;
+                    width: 100%;
+                    max-width: 100%;
+                  }
+                  .kpi-grid, .grid-two {
+                    grid-template-columns: minmax(0, 1fr);
+                    gap: 0.75rem;
+                  }
                   .erp-sidebar {
                     position: fixed;
                     top: 0;
                     left: 0;
                     bottom: 0;
+                    width: min(260px, 84vw);
                     z-index: 40;
+                    visibility: hidden;
                     transform: translateX(-100%);
-                    transition: transform 0.2s ease;
+                    transition: transform 0.2s ease, visibility 0.2s ease;
                     box-shadow: 0 10px 25px rgba(15, 23, 42, 0.15);
                   }
-                  .erp-sidebar.open { transform: translateX(0); }
-                  .erp-main { padding: 1.1rem 0.9rem 2rem 0.9rem; width: 100%; }
-                  .topbar-select { min-width: 0; max-width: 100%; flex: 1 1 200px; }
+                  .erp-sidebar.open {
+                    visibility: visible;
+                    transform: translateX(0);
+                  }
+                  .erp-main {
+                    padding: 0.95rem 0.75rem 2rem 0.75rem;
+                    width: 100%;
+                    max-width: 100%;
+                  }
+                  .erp-card { padding: 1rem 0.95rem; }
+                  .actions .btn { flex: 1 1 auto; min-height: 2.4rem; }
                 }
               </style>
             </head>
