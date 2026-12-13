@@ -160,6 +160,8 @@ public sealed class OwnerDashboardDto
     public DateTimeOffset? LastHeartbeatUtc { get; set; }
     public string? BotTag { get; set; }
     public bool ReadOnly { get; set; } = true;
+    public bool DataSourceAvailable { get; set; } = true;
+    public string GuildCountDisplay { get; set; } = "未知";
     public List<OwnerGuildItemDto> JoinedGuilds { get; set; } = [];
     public List<OwnerFailureItemDto> RecentFailures { get; set; } = [];
 }

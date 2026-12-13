@@ -335,7 +335,9 @@ public sealed class PortalStateStore
                 {
                     ConnectionStatus = "未知",
                     LastHeartbeatDisplay = "尚未回報",
-                    ReadOnly = true
+                    ReadOnly = true,
+                    DataSourceAvailable = false,
+                    GuildCountDisplay = "無法讀取"
                 };
             }
 
@@ -391,6 +393,10 @@ public sealed class PortalStateStore
                 })
                 .ToList();
 
+            var guildCountDisplay = metadata.LastHeartbeatUtc is null
+                ? "未知"
+                : guilds.Count.ToString();
+
             return new OwnerDashboardDto
             {
                 ConnectionStatus = connectionStatus,
@@ -398,6 +404,8 @@ public sealed class PortalStateStore
                 LastHeartbeatUtc = metadata.LastHeartbeatUtc,
                 BotTag = metadata.BotTag,
                 ReadOnly = true,
+                DataSourceAvailable = true,
+                GuildCountDisplay = guildCountDisplay,
                 JoinedGuilds = guilds,
                 RecentFailures = failures
             };

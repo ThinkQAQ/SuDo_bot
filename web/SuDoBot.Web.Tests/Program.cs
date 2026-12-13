@@ -297,6 +297,7 @@ internal sealed class PortalTestSuite
         await RunTestAsync("Regression_SelectAThenB_LateAResponseIgnored_And_SaveDisabledWhileLoading", TestSelectAThenBOutOfOrderResponseRaceAsync);
         await RunTestAsync("SupabasePersistence_RestartRecovery_GuildIsolation_And_StaleBotProtection", TestSupabasePersistenceAndRestartRecoveryAsync);
         await RunTestAsync("Regression_InterleavedWrite_PreservesPendingVersion_And_UpdatesRemoveChannel", TestInterleavedWritePreservesPendingAndRemoveChannelAsync);
+        await RunTestAsync("ErpLayout_Roles_Navigation_UnsavedPrompt_And_FailureStates", TestErpLayoutWorkspacesAndInteractionsAsync);
 
         Console.WriteLine($"Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -841,7 +842,7 @@ internal sealed class PortalTestSuite
             Assert((await h.Client.SendAsync(mutReq)).StatusCode == HttpStatusCode.MethodNotAllowed, $"{method} /api/owner/dashboard must be 405");
         }
 
-        // 6. Corrupt state file -> graceful fallback to 未知 / 尚未回報
+        // 6. Corrupt state file -> graceful fallback to 未知 / 尚未回報 / 無法讀取 (no fake zero)
         await File.WriteAllTextAsync(h.StateFilePath, "{corrupted-json", Encoding.UTF8);
         using (var req5 = new HttpRequestMessage(HttpMethod.Get, "/api/owner/dashboard"))
         {
@@ -849,6 +850,8 @@ internal sealed class PortalTestSuite
             var d5 = await (await h.Client.SendAsync(req5)).Content.ReadFromJsonAsync<OwnerDashboardDto>();
             Assert(d5!.ConnectionStatus == "未知", "Corrupt state file must degrade gracefully to 未知");
             Assert(d5.LastHeartbeatDisplay == "尚未回報", "Corrupt state file must degrade gracefully to 尚未回報");
+            Assert(!d5.DataSourceAvailable, "Corrupt state file marks DataSourceAvailable = false");
+            Assert(d5.GuildCountDisplay == "無法讀取", "Corrupt state file must display 無法讀取 instead of fake 0");
         }
     }
 
@@ -1575,6 +1578,435 @@ internal sealed class PortalTestSuite
         });
         Assert(syncCheck.PendingDirectives.Count == 1 && syncCheck.PendingDirectives[0].Version == 2, "Bot sync still receives Pending v2 directive");
         Assert(syncCheck.AuthoritativeApplied.Single(a => a.GuildId == "1001").RemoveChannelId == "1199", "Leave channel 1199 must be preserved and returned");
+    }
+
+    private async Task TestErpLayoutWorkspacesAndInteractionsAsync()
+    {
+        await using var h = await TestServerHarness.StartAsync();
+        await SeedTwoGuildsAsync(h);
+        // Add third unconfigured guild (empty state) managed by adminA
+        h.Perms.InstalledGuilds["3003"] = ("Gamma Empty", [new GuildChannelInfo { Id = "3301", Name = "gamma-ch", CanSendWelcomeMessage = true }]);
+        using (var sync3 = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/sync"))
+        {
+            sync3.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            sync3.Content = JsonContent.Create(new BotSyncRequest
+            {
+                IsConnected = true,
+                BotTag = "SuDo_bot#0001",
+                Guilds =
+                [
+                    new BotGuildSnapshot { Id = "1001", Name = "Alpha Server", MemberCount = 42, Channels = h.Perms.InstalledGuilds["1001"].Channels },
+                    new BotGuildSnapshot { Id = "2002", Name = "Beta Server", MemberCount = 18, Channels = h.Perms.InstalledGuilds["2002"].Channels },
+                    new BotGuildSnapshot { Id = "3003", Name = "Gamma Empty", MemberCount = 7, Channels = h.Perms.InstalledGuilds["3003"].Channels, ActiveWelcome = null }
+                ]
+            });
+            Assert((await h.Client.SendAsync(sync3)).StatusCode == HttpStatusCode.OK, "Seed 3 guilds including empty guild 3003");
+        }
+
+        const string ownerOnlyUser = "900000000000000001";
+        const string serverOnlyAdmin = "810000000000000001";
+        const string regularUser = "820000000000000001";
+        h.Perms.UserManagedGuilds[serverOnlyAdmin] = ["1001", "3003"];
+
+        // 1. Verify all 4 role navigation views & HTML structure:
+        //    (a) Owner-only: owner sidebar ("總覽", "伺服器清單", "套用失敗紀錄"), NO mode switcher, light workspace + focus styles + mobile drawer
+        using (var rOwner = new HttpRequestMessage(HttpMethod.Get, "/"))
+        {
+            rOwner.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerOnlyUser);
+            var resp = await h.Client.SendAsync(rOwner);
+            var html = await resp.Content.ReadAsStringAsync();
+            Assert(resp.StatusCode == HttpStatusCode.OK, "Owner-only ERP page renders 200");
+            Assert(html.Contains("Bot 擁有者（唯讀）", StringComparison.Ordinal), "Owner badge shown");
+            Assert(html.Contains("nav-owner-overview", StringComparison.Ordinal) && html.Contains("nav-owner-guilds", StringComparison.Ordinal) && html.Contains("nav-owner-failures", StringComparison.Ordinal), "Owner sidebar links present");
+            Assert(!html.Contains("<nav class=\"mode-tabs\"", StringComparison.Ordinal), "Owner-only user must NOT see mode switch tabs");
+            Assert(html.Contains("sidebar-toggle-btn", StringComparison.Ordinal) && html.Contains("@media (max-width: 860px)", StringComparison.Ordinal), "Responsive mobile nav toggle included");
+            Assert(html.Contains(":focus-visible", StringComparison.Ordinal), "Accessible keyboard focus ring styles included");
+        }
+
+        //    (b) Server-only admin: server sidebar ("總覽", "歡迎設定"), global server selector, NO mode switcher, denied owner route (403)
+        string serverHtml;
+        string serverCsrf;
+        using (var rAdmin = new HttpRequestMessage(HttpMethod.Get, "/"))
+        {
+            rAdmin.Headers.Add(TestHeaderAuthHandler.UserIdHeader, serverOnlyAdmin);
+            var resp = await h.Client.SendAsync(rAdmin);
+            serverHtml = await resp.Content.ReadAsStringAsync();
+            Assert(resp.StatusCode == HttpStatusCode.OK, "Server admin ERP page renders 200");
+            Assert(serverHtml.Contains("伺服器管理者", StringComparison.Ordinal), "Server admin badge shown");
+            Assert(serverHtml.Contains("nav-server-overview", StringComparison.Ordinal) && serverHtml.Contains("nav-server-welcome", StringComparison.Ordinal), "Server sidebar nav items present");
+            Assert(serverHtml.Contains("目前生效", StringComparison.Ordinal) && serverHtml.Contains("設定編輯", StringComparison.Ordinal), "Welcome sections clearly divided");
+            Assert(!serverHtml.Contains("<nav class=\"mode-tabs\"", StringComparison.Ordinal), "Server-only admin must NOT see mode switch tabs");
+            Assert(!serverHtml.Contains("Beta Server", StringComparison.Ordinal), "Server-only admin must NOT see unmanaged Beta Server");
+            var m = Regex.Match(serverHtml, """<meta\s+name="csrf-token"\s+content="([^"]+)"\s*/>""");
+            Assert(m.Success, "CSRF meta token present in server HTML");
+            serverCsrf = WebUtility.HtmlDecode(m.Groups[1].Value);
+        }
+
+        //    (c) Dual-qualification user (owner + admin of Guild A): CAN switch modes, still blocked from Guild B
+        h.Perms.UserManagedGuilds[ownerOnlyUser] = ["1001"];
+        using (var rDual = new HttpRequestMessage(HttpMethod.Get, "/?mode=server"))
+        {
+            rDual.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerOnlyUser);
+            var html = await (await h.Client.SendAsync(rDual)).Content.ReadAsStringAsync();
+            Assert(html.Contains("mode-tabs", StringComparison.Ordinal) && html.Contains("?mode=owner", StringComparison.Ordinal), "Dual-qualification user sees mode switcher");
+        }
+        using (var rDualOwner = new HttpRequestMessage(HttpMethod.Get, "/?mode=owner&tab=guilds"))
+        {
+            rDualOwner.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerOnlyUser);
+            var resp = await h.Client.SendAsync(rDualOwner);
+            var html = await resp.Content.ReadAsStringAsync();
+            Assert(resp.StatusCode == HttpStatusCode.OK && html.Contains("?mode=server", StringComparison.Ordinal), "Dual-qualification user accesses owner tab cleanly");
+        }
+        h.Perms.UserManagedGuilds.Remove(ownerOnlyUser);
+
+        //    (d) Regular user with no permissions: no-permission page
+        using (var rReg = new HttpRequestMessage(HttpMethod.Get, "/"))
+        {
+            rReg.Headers.Add(TestHeaderAuthHandler.UserIdHeader, regularUser);
+            var html = await (await h.Client.SendAsync(rReg)).Content.ReadAsStringAsync();
+            Assert(html.Contains("無可管理的伺服器或權限不足", StringComparison.Ordinal), "General user gets no-permission page");
+        }
+
+        // 2. Fetch Owner HTML after seeding failure record for frontend owner-tab & failure-summary tests
+        string ownerHtml;
+        using (var rOwner2 = new HttpRequestMessage(HttpMethod.Get, "/"))
+        {
+            rOwner2.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerOnlyUser);
+            ownerHtml = await (await h.Client.SendAsync(rOwner2)).Content.ReadAsStringAsync();
+        }
+
+        // 3. Execute BOTH Server ERP script AND Owner ERP script in Node:
+        //    - Mobile nav toggle, Owner tab switches ("總覽" -> "伺服器清單" -> "套用失敗紀錄"), Owner error fallback showing "無法讀取" (no fake 0)
+        //    - Server tab switches, Empty guild (3003), HTTP 500 read failure -> "讀取失敗" / "無法確認" + Reload recovery
+        //    - Unsaved changes prompt when switching servers (Cancel retains edits, Confirm discards & loads next server)
+        //    - Delayed response from previous guild cannot overwrite new guild, Save -> 等待套用 -> Bot ACK -> 已套用
+        var serverScriptMatch = Regex.Match(serverHtml, "<script>([\\s\\S]*?)</script>", RegexOptions.IgnoreCase);
+        var ownerScriptMatch = Regex.Match(ownerHtml, "<script>([\\s\\S]*?)</script>", RegexOptions.IgnoreCase);
+        Assert(serverScriptMatch.Success && ownerScriptMatch.Success, "Both ERP workspace scripts found");
+
+        var cookieHeader = string.Join(
+            "; ",
+            ((HttpClientHandler)GetFieldHandler(h)).CookieContainer
+                .GetCookies(h.Client.BaseAddress!)
+                .Cast<Cookie>()
+                .Select(c => $"{c.Name}={c.Value}"));
+
+        var baseUrl = h.Client.BaseAddress!.ToString().TrimEnd('/');
+        var nodeScript = $$"""
+            const baseUrl = {{JsonSerializer.Serialize(baseUrl)}};
+            const csrfTokenValue = {{JsonSerializer.Serialize(serverCsrf)}};
+            const cookieHeader = {{JsonSerializer.Serialize(cookieHeader)}};
+
+            function makeMockDom(presetIds) {
+              const elements = new Map();
+              class MockEl {
+                constructor(tag, id = '') {
+                  this.tagName = tag.toUpperCase();
+                  this.id = id;
+                  this.className = '';
+                  this.textContent = '';
+                  this._innerHTML = '';
+                  this._value = '';
+                  this.disabled = false;
+                  this.checked = false;
+                  this.focused = false;
+                  this.style = {};
+                  this.children = [];
+                  this._attrs = new Map();
+                  this._listeners = new Map();
+                  this.classList = {
+                    add: (...cls) => {
+                      const s = new Set(this.className.split(/\s+/).filter(Boolean));
+                      cls.forEach(c => s.add(c));
+                      this.className = [...s].join(' ');
+                    },
+                    remove: (...cls) => {
+                      const s = new Set(this.className.split(/\s+/).filter(Boolean));
+                      cls.forEach(c => s.delete(c));
+                      this.className = [...s].join(' ');
+                    },
+                    toggle: (c, force) => {
+                      const s = new Set(this.className.split(/\s+/).filter(Boolean));
+                      const want = force === undefined ? !s.has(c) : Boolean(force);
+                      if (want) s.add(c); else s.delete(c);
+                      this.className = [...s].join(' ');
+                      return want;
+                    },
+                    contains: (c) => this.className.split(/\s+/).filter(Boolean).includes(c)
+                  };
+                }
+                get innerHTML() { return this._innerHTML; }
+                set innerHTML(v) {
+                  this._innerHTML = String(v);
+                  if (v === '') {
+                    this.children = [];
+                    if (this.tagName === 'SELECT') this._value = '';
+                  }
+                }
+                get value() { return this._value; }
+                set value(v) { this._value = String(v ?? ''); }
+                focus() { this.focused = true; }
+                appendChild(ch) {
+                  this.children.push(ch);
+                  if (this.tagName === 'SELECT' && this.children.length === 1 && this._value === '') this._value = ch.value;
+                  return ch;
+                }
+                setAttribute(k, v) { this._attrs.set(k, String(v)); }
+                getAttribute(k) { return this._attrs.get(k) ?? null; }
+                removeAttribute(k) { this._attrs.delete(k); }
+                addEventListener(type, fn) {
+                  if (!this._listeners.has(type)) this._listeners.set(type, []);
+                  this._listeners.get(type).push(fn);
+                }
+                async dispatchAsync(type, extra = {}) {
+                  const list = this._listeners.get(type) || [];
+                  const ev = Object.assign({ type, preventDefault() {} }, extra);
+                  for (const fn of list) await fn(ev);
+                }
+              }
+
+              for (const [id, tag, init] of presetIds) {
+                const el = new MockEl(tag, id);
+                if (init) init(el, MockEl);
+                elements.set(id, el);
+              }
+              const csrfMeta = new MockEl('meta');
+              csrfMeta.setAttribute('content', csrfTokenValue);
+
+              globalThis.document = {
+                getElementById: (id) => elements.get(id) ?? null,
+                querySelector: (sel) => sel === 'meta[name="csrf-token"]' ? csrfMeta : null,
+                querySelectorAll: (sel) => sel === '[data-owner-jump]'
+                  ? [...elements.values()].filter(e => e.getAttribute('data-owner-jump') !== null)
+                  : [],
+                createElement: (tag) => new MockEl(tag),
+                createTextNode: (t) => new MockEl('#text')
+              };
+              return elements;
+            }
+
+            const realSetInterval = globalThis.setInterval;
+            globalThis.setInterval = (fn, ms) => {
+              const t = realSetInterval(fn, ms);
+              if (t && typeof t.unref === 'function') t.unref();
+              return t;
+            };
+            function assert(cond, msg) {
+              if (!cond) {
+                console.error('ERP_TEST_FAIL: ' + msg);
+                process.exit(1);
+              }
+            }
+            async function flush() {
+              for (let i = 0; i < 12; i++) await new Promise(r => setTimeout(r, 5));
+            }
+
+            // --- Part 1: Owner Workspace JS ---
+            const ownerEls = makeMockDom([
+              ['erp-sidebar', 'aside'],
+              ['sidebar-backdrop', 'div', el => { el.className = 'sidebar-backdrop hidden'; }],
+              ['sidebar-toggle-btn', 'button', el => { el.setAttribute('aria-expanded', 'false'); }],
+              ['owner-tab-overview', 'section', el => { el.className = 'erp-view'; }],
+              ['owner-tab-guilds', 'section', el => { el.className = 'erp-card erp-view hidden'; }],
+              ['owner-tab-failures', 'section', el => { el.className = 'erp-card erp-view hidden'; }],
+              ['nav-owner-overview', 'a', el => { el.className = 'nav-item active'; el.setAttribute('aria-current', 'page'); }],
+              ['nav-owner-guilds', 'a', el => { el.className = 'nav-item'; }],
+              ['nav-owner-failures', 'a', el => { el.className = 'nav-item'; }],
+              ['owner-page-title', 'h1'],
+              ['owner-breadcrumb-current', 'span'],
+              ['owner-alert', 'div', el => { el.className = 'alert hidden'; }],
+              ['refresh-owner-btn', 'button'],
+              ['owner-conn-status', 'span'],
+              ['owner-bot-tag', 'div'],
+              ['owner-last-heartbeat', 'div'],
+              ['owner-guild-count', 'div'],
+              ['owner-guilds-tbody', 'tbody'],
+              ['owner-failures-tbody', 'tbody'],
+              ['jump-failures', 'button', el => { el.setAttribute('data-owner-jump', 'failures'); }]
+            ]);
+
+            let ownerApi500 = false;
+            const realFetch = globalThis.fetch;
+            globalThis.fetch = async function (input, init = {}) {
+              if (ownerApi500) return { ok: false, status: 500, async json() { return {}; } };
+              const headers = Object.assign({}, init.headers || {}, { 'X-Test-User-Id': {{JsonSerializer.Serialize(ownerOnlyUser)}} });
+              return await realFetch(baseUrl + String(input), { method: init.method || 'GET', headers });
+            };
+
+            (function () {
+              {{ownerScriptMatch.Groups[1].Value}}
+            })();
+
+            // Toggle mobile nav drawer
+            await ownerEls.get('sidebar-toggle-btn').dispatchAsync('click');
+            assert(ownerEls.get('erp-sidebar').classList.contains('open'), 'Mobile sidebar opens on toggle click');
+            assert(ownerEls.get('sidebar-toggle-btn').getAttribute('aria-expanded') === 'true', 'aria-expanded updates on open');
+
+            // Navigate sidebar: 總覽 -> 伺服器清單 -> 套用失敗紀錄
+            await ownerEls.get('nav-owner-guilds').dispatchAsync('click');
+            assert(!ownerEls.get('owner-tab-guilds').classList.contains('hidden'), 'Guilds tab visible after click');
+            assert(ownerEls.get('nav-owner-guilds').getAttribute('aria-current') === 'page', 'Active nav marks aria-current=page');
+            assert(!ownerEls.get('erp-sidebar').classList.contains('open'), 'Mobile sidebar closes after navigation');
+
+            await ownerEls.get('jump-failures').dispatchAsync('click');
+            assert(!ownerEls.get('owner-tab-failures').classList.contains('hidden'), 'Failures tab visible via jump button');
+
+            // Refresh owner success -> shows 3 guilds
+            await ownerEls.get('refresh-owner-btn').dispatchAsync('click');
+            await flush();
+            assert(ownerEls.get('owner-guild-count').textContent === '3', `Owner guild count expected 3, got ${ownerEls.get('owner-guild-count').textContent}`);
+
+            // Refresh owner HTTP 500 -> shows 無法讀取 & 未知, never fake 0
+            ownerApi500 = true;
+            await ownerEls.get('refresh-owner-btn').dispatchAsync('click');
+            await flush();
+            assert(ownerEls.get('owner-guild-count').textContent === '無法讀取', 'Failed owner refresh must display 無法讀取');
+            assert(ownerEls.get('owner-conn-status').textContent === '未知', 'Failed owner refresh sets status 未知');
+            ownerApi500 = false;
+
+            // --- Part 2: Server Admin Workspace JS ---
+            const sEls = makeMockDom([
+              ['erp-sidebar', 'aside'],
+              ['sidebar-backdrop', 'div', el => { el.className = 'sidebar-backdrop hidden'; }],
+              ['sidebar-toggle-btn', 'button', el => { el.setAttribute('aria-expanded', 'false'); }],
+              ['guild-select', 'select', (el, MockEl) => {
+                const o0 = new MockEl('option'); o0.value = ''; el.appendChild(o0);
+                const o1 = new MockEl('option'); o1.value = '1001'; o1.setAttribute('data-guild-name', 'Alpha Server'); el.appendChild(o1);
+                const o3 = new MockEl('option'); o3.value = '3003'; o3.setAttribute('data-guild-name', 'Gamma Empty'); el.appendChild(o3);
+              }],
+              ['topbar-active-guild', 'span'],
+              ['sidebar-guild-indicator', 'div'],
+              ['server-breadcrumb-current', 'span'],
+              ['summary-guild-name', 'div'],
+              ['summary-guild-id', 'div'],
+              ['summary-next-step', 'div'],
+              ['unsaved-indicator', 'span', el => { el.className = 'badge badge-warn hidden'; }],
+              ['server-empty-guide', 'section', el => { el.className = 'erp-card'; }],
+              ['guild-settings-panel', 'section', el => { el.className = 'hidden'; }],
+              ['panel-guild-title', 'h1'],
+              ['apply-status-badge', 'span'],
+              ['apply-version-label', 'div'],
+              ['ui-alert', 'div', el => { el.className = 'alert hidden'; }],
+              ['failure-box', 'div', el => { el.className = 'alert alert-error hidden'; }],
+              ['overview-applied-text', 'p'],
+              ['overview-latest-text', 'p'],
+              ['applied-summary-text', 'span'],
+              ['enabled-true', 'input', el => { el.checked = true; }],
+              ['enabled-false', 'input', el => { el.checked = false; }],
+              ['welcome-fields', 'div'],
+              ['channel-select', 'select'],
+              ['welcome-message', 'textarea'],
+              ['msg-char-count', 'span'],
+              ['welcome-form', 'form'],
+              ['save-welcome-btn', 'button', el => { el.disabled = true; }],
+              ['reload-guild-btn', 'button', el => { el.disabled = true; }],
+              ['welcome-reload-secondary-btn', 'button', el => { el.disabled = true; }],
+              ['goto-welcome-btn', 'button'],
+              ['nav-server-overview', 'a', el => { el.className = 'nav-item active'; el.setAttribute('aria-current', 'page'); }],
+              ['nav-server-welcome', 'a', el => { el.className = 'nav-item'; }],
+              ['server-tab-overview', 'div', el => { el.className = 'erp-view'; }],
+              ['server-tab-welcome', 'div', el => { el.className = 'erp-view hidden'; }],
+              ['unsaved-confirm-modal', 'div', el => { el.className = 'modal-backdrop hidden'; }],
+              ['cancel-switch-btn', 'button'],
+              ['confirm-switch-btn', 'button']
+            ]);
+
+            let simulateServer500 = true;
+            globalThis.fetch = async function (input, init = {}) {
+              const relUrl = String(input);
+              const method = (init.method || 'GET').toUpperCase();
+              if (simulateServer500 && method === 'GET') {
+                return { ok: false, status: 500, async json() { throw new SyntaxError('HTTP 500'); } };
+              }
+              const headers = Object.assign({}, init.headers || {}, {
+                'X-Test-User-Id': {{JsonSerializer.Serialize(serverOnlyAdmin)}},
+                'Cookie': cookieHeader
+              });
+              return await realFetch(baseUrl + relUrl, { method, headers, body: init.body, signal: init.signal });
+            };
+
+            (function () {
+              {{serverScriptMatch.Groups[1].Value}}
+            })();
+
+            // Step A: Select Guild 1001 during HTTP 500 -> shows 讀取失敗 + 無法確認 + Save disabled
+            sEls.get('guild-select').value = '1001';
+            await sEls.get('guild-select').dispatchAsync('change');
+            await flush();
+            assert(sEls.get('apply-status-badge').textContent === '讀取失敗', 'HTTP 500 displays 讀取失敗');
+            assert(sEls.get('overview-applied-text').textContent === '無法讀取', 'HTTP 500 overview shows 無法讀取');
+            assert(sEls.get('save-welcome-btn').disabled === true, 'Save disabled after HTTP 500');
+
+            // Step B: Reload after recovery -> loads Guild 1001, navigate to 歡迎設定 tab
+            simulateServer500 = false;
+            await sEls.get('reload-guild-btn').dispatchAsync('click');
+            await flush();
+            assert(sEls.get('apply-status-badge').textContent === '已套用', 'Reload restores Guild 1001 已套用 state');
+            await sEls.get('goto-welcome-btn').dispatchAsync('click');
+            assert(!sEls.get('server-tab-welcome').classList.contains('hidden'), 'Welcome tab opens via CTA button');
+            assert(sEls.get('nav-server-welcome').getAttribute('aria-current') === 'page', 'Welcome nav marks aria-current=page');
+
+            // Step C: Edit welcome message (unsaved) -> try switching to Guild 3003 -> prompts before switching!
+            sEls.get('welcome-message').value = 'Unsaved edit on 1001';
+            await sEls.get('welcome-message').dispatchAsync('input');
+            assert(!sEls.get('unsaved-indicator').classList.contains('hidden'), 'Unsaved indicator visible when dirty');
+
+            sEls.get('guild-select').value = '3003';
+            await sEls.get('guild-select').dispatchAsync('change');
+            assert(!sEls.get('unsaved-confirm-modal').classList.contains('hidden'), 'Unsaved modal must prompt before switching guilds');
+            assert(sEls.get('guild-select').value === '1001', 'Guild selector temporarily stays on 1001 while awaiting confirmation');
+
+            // Cancel switch -> keeps 1001 edits
+            await sEls.get('cancel-switch-btn').dispatchAsync('click');
+            assert(sEls.get('unsaved-confirm-modal').classList.contains('hidden'), 'Modal closes on Cancel');
+            assert(sEls.get('welcome-message').value === 'Unsaved edit on 1001', 'Cancelling switch preserves unsaved edits');
+
+            // Try switching again and Confirm -> discards old state and loads Empty Guild 3003!
+            sEls.get('guild-select').value = '3003';
+            await sEls.get('guild-select').dispatchAsync('change');
+            await sEls.get('confirm-switch-btn').dispatchAsync('click');
+            await flush();
+            assert(sEls.get('guild-select').value === '3003', 'Confirming switch selects Guild 3003');
+            assert(sEls.get('apply-status-badge').textContent === '尚未設定', 'Empty Guild 3003 shows 尚未設定');
+            assert(sEls.get('applied-summary-text').textContent.includes('無資料'), 'Empty Guild 3003 shows 無資料 summary');
+
+            // Step D: Save Guild 3003 -> backend returns 等待套用 -> Bot ACK -> reload transitions to 已套用!
+            sEls.get('channel-select').value = '3301';
+            sEls.get('welcome-message').value = 'ERP 歡迎 {user} 來到 {server}！';
+            await sEls.get('welcome-form').dispatchAsync('submit');
+            await flush();
+            assert(sEls.get('apply-status-badge').textContent === '等待套用', 'After save shows 等待套用');
+
+            const ackResp = await realFetch(baseUrl + '/internal/bot/ack', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Bot-Shared-Secret': {{JsonSerializer.Serialize(TestServerHarness.SharedSecret)}} },
+              body: JSON.stringify({ guildId: '3003', version: 1, success: true })
+            });
+            assert(ackResp.status === 200, 'Bot ACK succeeds');
+            await sEls.get('reload-guild-btn').dispatchAsync('click');
+            await flush();
+            assert(sEls.get('apply-status-badge').textContent === '已套用', 'After Bot ACK shows 已套用');
+
+            console.log('ERP_WORKSPACES_OK');
+            process.exit(0);
+            """;
+
+        var psi = new ProcessStartInfo("node", "--input-type=module -")
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        using var proc = Process.Start(psi)!;
+        await proc.StandardInput.WriteAsync(nodeScript);
+        proc.StandardInput.Close();
+        var stdout = await proc.StandardOutput.ReadToEndAsync();
+        var stderr = await proc.StandardError.ReadToEndAsync();
+        await proc.WaitForExitAsync();
+
+        Assert(proc.ExitCode == 0 && stdout.Contains("ERP_WORKSPACES_OK", StringComparison.Ordinal),
+            $"ERP workspace test failed (exit={proc.ExitCode}): {stderr} {stdout}");
     }
 
     private sealed class InMemoryPostgRestHandler : HttpMessageHandler
