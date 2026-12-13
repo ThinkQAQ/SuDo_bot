@@ -35,30 +35,57 @@ public sealed class PortalRuntimeOptions
 
 public static class DotEnvConfigurationLoader
 {
-    private static readonly Dictionary<string, string> EnvKeyMap = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly (string EnvName, string ConfigKey)[] EnvKeyMappings =
+    [
+        ("DISCORD_CLIENT_ID", "Discord:ClientId"),
+        ("DISCORD_CLIENT_SECRET", "Discord:ClientSecret"),
+        ("BOT_TOKEN", "Discord:BotToken"),
+        ("DISCORD_BOT_TOKEN", "Discord:BotToken"),
+        ("OWNER_ID", "Discord:OwnerId"),
+        ("DISCORD_OWNER_ID", "Discord:OwnerId"),
+        ("SUPABASE_URL", "Supabase:Url"),
+        ("SUPABASE_SERVICE_ROLE_KEY", "Supabase:ServiceRoleKey"),
+        ("SUPABASE_SECRET_KEY", "Supabase:ServiceRoleKey"),
+        ("PORTAL_SHARED_SECRET", "Portal:SharedSecret"),
+        ("PORTAL_STATE_FILE", "Portal:StateFilePath"),
+        ("PORTAL_HEARTBEAT_TIMEOUT_SECONDS", "Portal:HeartbeatTimeoutSeconds"),
+    ];
+
+    private static readonly Dictionary<string, string> EnvKeyMap = EnvKeyMappings
+        .ToDictionary(x => x.EnvName, x => x.ConfigKey, StringComparer.OrdinalIgnoreCase);
+
+    public static string StripWrappingQuotes(string raw)
     {
-        ["DISCORD_CLIENT_ID"] = "Discord:ClientId",
-        ["DISCORD_CLIENT_SECRET"] = "Discord:ClientSecret",
-        ["BOT_TOKEN"] = "Discord:BotToken",
-        ["OWNER_ID"] = "Discord:OwnerId",
-        ["SUPABASE_URL"] = "Supabase:Url",
-        ["SUPABASE_SERVICE_ROLE_KEY"] = "Supabase:ServiceRoleKey",
-        ["PORTAL_SHARED_SECRET"] = "Portal:SharedSecret",
-        ["PORTAL_STATE_FILE"] = "Portal:StateFilePath",
-        ["PORTAL_HEARTBEAT_TIMEOUT_SECONDS"] = "Portal:HeartbeatTimeoutSeconds",
-    };
+        var val = raw.Trim();
+        if (val.Length >= 2 &&
+            ((val.StartsWith('"') && val.EndsWith('"')) || (val.StartsWith('\'') && val.EndsWith('\''))))
+        {
+            return val[1..^1].Trim();
+        }
+
+        return val;
+    }
 
     public static IDictionary<string, string?> LoadFallbackValues(string contentRootPath)
     {
         var result = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
 
-        // First read from process environment variables if present
-        foreach (var (envName, configKey) in EnvKeyMap)
+        // First read from process environment variables in priority order if present
+        foreach (var (envName, configKey) in EnvKeyMappings)
         {
+            if (result.ContainsKey(configKey))
+            {
+                continue;
+            }
+
             var envVal = Environment.GetEnvironmentVariable(envName);
             if (!string.IsNullOrWhiteSpace(envVal))
             {
-                result[configKey] = envVal.Trim();
+                var cleaned = StripWrappingQuotes(envVal);
+                if (!string.IsNullOrWhiteSpace(cleaned))
+                {
+                    result[configKey] = cleaned;
+                }
             }
         }
 
@@ -87,12 +114,7 @@ public static class DotEnvConfigurationLoader
                 }
 
                 var key = line[..eqIndex].Trim();
-                var val = line[(eqIndex + 1)..].Trim();
-                if (val.Length >= 2 &&
-                    ((val.StartsWith('"') && val.EndsWith('"')) || (val.StartsWith('\'') && val.EndsWith('\''))))
-                {
-                    val = val[1..^1];
-                }
+                var val = StripWrappingQuotes(line[(eqIndex + 1)..]);
 
                 if (EnvKeyMap.TryGetValue(key, out var mappedKey) &&
                     !result.ContainsKey(mappedKey) &&

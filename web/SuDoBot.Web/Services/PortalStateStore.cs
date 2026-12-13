@@ -46,9 +46,7 @@ public sealed class PortalStateStore
                 metadata.BotTag = request.BotTag.Trim();
             }
 
-            var welcomeStates = await _backend.GetAllGuildStatesAsync(ct);
             var updatedGuilds = new Dictionary<string, BotGuildSnapshot>(StringComparer.Ordinal);
-
             foreach (var guild in request.Guilds)
             {
                 if (string.IsNullOrWhiteSpace(guild.Id))
@@ -57,6 +55,15 @@ public sealed class PortalStateStore
                 }
 
                 updatedGuilds[guild.Id] = guild;
+            }
+
+            metadata.Guilds = updatedGuilds;
+            await _backend.WriteRuntimeMetadataAsync(metadata, ct);
+
+            var welcomeStates = await _backend.GetAllGuildStatesAsync(ct);
+
+            foreach (var guild in updatedGuilds.Values)
+            {
                 if (guild.ActiveWelcome is { } seed)
                 {
                     var hasSeedData =
@@ -99,9 +106,6 @@ public sealed class PortalStateStore
                     }
                 }
             }
-
-            metadata.Guilds = updatedGuilds;
-            await _backend.WriteRuntimeMetadataAsync(metadata, ct);
 
             // Re-read authoritative guild states so any concurrent DB-side update is reflected accurately
             welcomeStates = await _backend.GetAllGuildStatesAsync(ct);
