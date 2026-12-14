@@ -1609,7 +1609,7 @@ internal sealed class PortalTestSuite
         h.Perms.UserManagedGuilds[serverOnlyAdmin] = ["1001", "3003"];
 
         // 1. Verify all 4 role navigation views & HTML structure:
-        //    (a) Owner-only: owner sidebar ("總覽", "伺服器清單", "套用失敗紀錄"), NO mode switcher, light workspace + focus styles + mobile drawer
+        //    (a) Owner-only: owner sidebar ("總覽", "伺服器清單", "套用失敗紀錄"), NO mode switcher, light/dark workspace + focus styles + mobile drawer
         using (var rOwner = new HttpRequestMessage(HttpMethod.Get, "/"))
         {
             rOwner.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerOnlyUser);
@@ -1620,8 +1620,9 @@ internal sealed class PortalTestSuite
             Assert(html.Contains("nav-owner-overview", StringComparison.Ordinal) && html.Contains("nav-owner-guilds", StringComparison.Ordinal) && html.Contains("nav-owner-failures", StringComparison.Ordinal), "Owner sidebar links present");
             Assert(!html.Contains("<nav class=\"mode-tabs\"", StringComparison.Ordinal), "Owner-only user must NOT see mode switch tabs");
             Assert(html.Contains("sidebar-toggle-btn", StringComparison.Ordinal) && html.Contains("@media (max-width: 860px)", StringComparison.Ordinal), "Responsive mobile nav toggle included");
-            Assert(html.Contains(":focus-visible", StringComparison.Ordinal) && html.Contains(".erp-sidebar *:focus-visible", StringComparison.Ordinal), "Accessible light and dark surface keyboard focus ring styles included");
-            Assert(html.Contains("--sidebar-bg: #112D2A;", StringComparison.Ordinal) && html.Contains("--gold: #D9AB56;", StringComparison.Ordinal) && html.Contains("--bg: #F7F4ED;", StringComparison.Ordinal) && html.Contains("--primary: #08756C;", StringComparison.Ordinal), "Owner workspace uses SuDo_bot brand color palette");
+            Assert(html.Contains(":focus-visible", StringComparison.Ordinal) && html.Contains("theme-toggle-btn", StringComparison.Ordinal), "Accessible keyboard focus ring and topbar theme toggle included");
+            Assert(html.Contains("--bg: #FFF6E8;", StringComparison.Ordinal) && html.Contains("--text: #3D2B32;", StringComparison.Ordinal) && html.Contains("--peach: #F58B68;", StringComparison.Ordinal) && html.Contains("--primary: #A9432C;", StringComparison.Ordinal), "Owner workspace uses guinea pig light brand color palette");
+            Assert(html.Contains("html[data-theme=\"dark\"]", StringComparison.Ordinal) && html.Contains("--bg: #20191D;", StringComparison.Ordinal) && html.Contains("--surface: #30252C;", StringComparison.Ordinal) && html.Contains("--text: #FFF1E5;", StringComparison.Ordinal), "Owner workspace includes dark theme palette");
             Assert(html.Contains("owner-overview-grid", StringComparison.Ordinal) && html.Contains("owner-primary-card", StringComparison.Ordinal) && html.Contains("owner-secondary-card", StringComparison.Ordinal), "Owner overview highlights connection status & heartbeat as primary summary and guild count as secondary");
             Assert(html.Contains("erp-card-table", StringComparison.Ordinal) && html.Contains("num-col", StringComparison.Ordinal), "Owner tables use compact scannable alignment");
         }
@@ -1647,7 +1648,7 @@ internal sealed class PortalTestSuite
             Assert(serverHtml.Contains("flex: 1 1 100%;", StringComparison.Ordinal) && serverHtml.Contains("text-overflow: ellipsis;", StringComparison.Ordinal), "Mobile 390px server selector stacks full-width without overflowing");
             Assert(serverHtml.Contains("overflow-wrap: anywhere;", StringComparison.Ordinal), "Card summaries wrap long guild/channel strings within 390px viewport");
             Assert(serverHtml.Contains("visibility: hidden;", StringComparison.Ordinal) && serverHtml.Contains("transform: translateX(-100%);", StringComparison.Ordinal), "Closed mobile sidebar is hidden from focus and viewport");
-            Assert(serverHtml.Contains("--sidebar-bg: #112D2A;", StringComparison.Ordinal) && serverHtml.Contains("--gold: #D9AB56;", StringComparison.Ordinal) && serverHtml.Contains("--bg: #F7F4ED;", StringComparison.Ordinal) && serverHtml.Contains("--primary: #08756C;", StringComparison.Ordinal), "Server admin workspace shares identical SuDo_bot brand color palette");
+            Assert(serverHtml.Contains("theme-toggle-btn", StringComparison.Ordinal) && serverHtml.Contains("--bg: #FFF6E8;", StringComparison.Ordinal) && serverHtml.Contains("--text: #3D2B32;", StringComparison.Ordinal) && serverHtml.Contains("--peach: #F58B68;", StringComparison.Ordinal) && serverHtml.Contains("--primary: #A9432C;", StringComparison.Ordinal) && serverHtml.Contains("--bg: #20191D;", StringComparison.Ordinal), "Server admin workspace shares identical guinea pig light/dark brand palette and theme switcher");
             Assert(serverHtml.Contains("welcome-split-grid", StringComparison.Ordinal) && serverHtml.Contains("welcome-main-card", StringComparison.Ordinal) && serverHtml.Contains("welcome-side-card", StringComparison.Ordinal), "Desktop welcome settings uses primary edit column and secondary active-status column");
             Assert(serverHtml.Contains("form-actions-bar", StringComparison.Ordinal) && !serverHtml.Contains("welcome-reload-secondary-btn", StringComparison.Ordinal), "Save and Reload buttons are concentrated in the form action bar without duplicate header reload button");
         }
@@ -1782,8 +1783,11 @@ internal sealed class PortalTestSuite
               }
               const csrfMeta = new MockEl('meta');
               csrfMeta.setAttribute('content', csrfTokenValue);
+              const htmlRoot = new MockEl('html');
+              htmlRoot.setAttribute('data-theme', 'light');
 
               globalThis.document = {
+                documentElement: htmlRoot,
                 getElementById: (id) => elements.get(id) ?? null,
                 querySelector: (sel) => sel === 'meta[name="csrf-token"]' ? csrfMeta : null,
                 querySelectorAll: (sel) => sel === '[data-owner-jump]'
@@ -1794,6 +1798,19 @@ internal sealed class PortalTestSuite
               };
               return elements;
             }
+
+            // Shared in-memory localStorage + controllable OS prefers-color-scheme mock
+            const storageMap = new Map();
+            globalThis.localStorage = {
+              getItem: (k) => storageMap.has(k) ? storageMap.get(k) : null,
+              setItem: (k, v) => storageMap.set(k, String(v)),
+              removeItem: (k) => storageMap.delete(k)
+            };
+            let osPrefersDark = true;
+            globalThis.matchMedia = (q) => ({
+              matches: q === '(prefers-color-scheme: dark)' ? osPrefersDark : false,
+              addEventListener() {}
+            });
 
             const realSetInterval = globalThis.setInterval;
             globalThis.setInterval = (fn, ms) => {
@@ -1816,6 +1833,11 @@ internal sealed class PortalTestSuite
               ['erp-sidebar', 'aside'],
               ['sidebar-backdrop', 'div', el => { el.className = 'sidebar-backdrop hidden'; }],
               ['sidebar-toggle-btn', 'button', el => { el.setAttribute('aria-expanded', 'false'); }],
+              ['theme-toggle-btn', 'button', el => { el.setAttribute('aria-pressed', 'false'); }],
+              ['theme-toggle-icon', 'span'],
+              ['theme-toggle-label', 'span'],
+              ['owner-conn-banner', 'div'],
+              ['owner-banner-text', 'span'],
               ['owner-tab-overview', 'section', el => { el.className = 'erp-view'; }],
               ['owner-tab-guilds', 'section', el => { el.className = 'erp-card erp-view hidden'; }],
               ['owner-tab-failures', 'section', el => { el.className = 'erp-card erp-view hidden'; }],
@@ -1846,6 +1868,20 @@ internal sealed class PortalTestSuite
             (function () {
               {{ownerScriptMatch.Groups[1].Value}}
             })();
+
+            // First visit with no stored preference follows OS prefers-color-scheme: dark
+            assert(document.documentElement.getAttribute('data-theme') === 'dark', 'First visit with OS dark preference defaults to dark');
+            assert(ownerEls.get('theme-toggle-btn').getAttribute('aria-pressed') === 'true', 'Dark theme sets aria-pressed=true');
+            assert(ownerEls.get('theme-toggle-label').textContent === '深色', 'Dark theme shows 深色 label');
+
+            // Manual toggle to light -> updates DOM and persists to localStorage
+            await ownerEls.get('theme-toggle-btn').dispatchAsync('click');
+            assert(document.documentElement.getAttribute('data-theme') === 'light', 'Manual toggle switches to light');
+            assert(localStorage.getItem('sudobot-portal-theme') === 'light', 'Manual light preference saved in localStorage');
+            // Toggle back to dark -> persists 'dark', and flip OS preference to light to prove stored preference wins on reload / role switch!
+            await ownerEls.get('theme-toggle-btn').dispatchAsync('click');
+            assert(localStorage.getItem('sudobot-portal-theme') === 'dark', 'Manual dark preference saved in localStorage');
+            osPrefersDark = false;
 
             // Toggle mobile nav drawer
             await ownerEls.get('sidebar-toggle-btn').dispatchAsync('click');
@@ -1879,6 +1915,11 @@ internal sealed class PortalTestSuite
               ['erp-sidebar', 'aside'],
               ['sidebar-backdrop', 'div', el => { el.className = 'sidebar-backdrop hidden'; }],
               ['sidebar-toggle-btn', 'button', el => { el.setAttribute('aria-expanded', 'false'); }],
+              ['theme-toggle-btn', 'button', el => { el.setAttribute('aria-pressed', 'false'); }],
+              ['theme-toggle-icon', 'span'],
+              ['theme-toggle-label', 'span'],
+              ['server-conn-banner', 'div'],
+              ['server-conn-text', 'span'],
               ['guild-select', 'select', (el, MockEl) => {
                 const o0 = new MockEl('option'); o0.value = ''; el.appendChild(o0);
                 const o1 = new MockEl('option'); o1.value = '1001'; o1.setAttribute('data-guild-name', 'Alpha Server'); el.appendChild(o1);
@@ -1941,6 +1982,10 @@ internal sealed class PortalTestSuite
               {{serverScriptMatch.Groups[1].Value}}
             })();
 
+            // Stored 'dark' preference must persist across reload & role switch (Owner -> Server Admin), overriding OS light!
+            assert(document.documentElement.getAttribute('data-theme') === 'dark', 'Stored dark preference persists across reload and role switch');
+            assert(sEls.get('theme-toggle-label').textContent === '深色', 'Server workspace initializes with stored 深色 label');
+
             // Step A: Select Guild 1001 during HTTP 500 -> shows 讀取失敗 + 無法確認 + Save disabled
             sEls.get('guild-select').value = '1001';
             await sEls.get('guild-select').dispatchAsync('change');
@@ -1958,10 +2003,20 @@ internal sealed class PortalTestSuite
             assert(!sEls.get('server-tab-welcome').classList.contains('hidden'), 'Welcome tab opens via CTA button');
             assert(sEls.get('nav-server-welcome').getAttribute('aria-current') === 'page', 'Welcome nav marks aria-current=page');
 
-            // Step C: Edit welcome message (unsaved) -> try switching to Guild 3003 -> prompts before switching!
+            // Step C: Edit welcome message (unsaved) -> toggle theme mid-edit -> must preserve ALL inputs, tab, server, and dirty state!
+            sEls.get('channel-select').value = '1102';
+            await sEls.get('channel-select').dispatchAsync('change');
             sEls.get('welcome-message').value = 'Unsaved edit on 1001';
             await sEls.get('welcome-message').dispatchAsync('input');
             assert(!sEls.get('unsaved-indicator').classList.contains('hidden'), 'Unsaved indicator visible when dirty');
+
+            await sEls.get('theme-toggle-btn').dispatchAsync('click');
+            assert(document.documentElement.getAttribute('data-theme') === 'light', 'Mid-edit theme switch changes to light immediately');
+            assert(sEls.get('guild-select').value === '1001', 'Mid-edit theme switch preserves selected guild');
+            assert(!sEls.get('server-tab-welcome').classList.contains('hidden'), 'Mid-edit theme switch preserves active welcome tab');
+            assert(sEls.get('channel-select').value === '1102', 'Mid-edit theme switch preserves selected channel');
+            assert(sEls.get('welcome-message').value === 'Unsaved edit on 1001', 'Mid-edit theme switch preserves unsaved textarea input');
+            assert(!sEls.get('unsaved-indicator').classList.contains('hidden'), 'Mid-edit theme switch preserves unsaved dirty indicator');
 
             sEls.get('guild-select').value = '3003';
             await sEls.get('guild-select').dispatchAsync('change');
@@ -1998,7 +2053,7 @@ internal sealed class PortalTestSuite
             await sEls.get('reload-guild-btn').dispatchAsync('click');
             await flush();
             assert(sEls.get('apply-status-badge').textContent === '已套用', 'After Bot ACK shows 已套用');
-            assert(sEls.get('applied-version-val').textContent === 'v1', 'Secondary column displays active applied version v1');
+            assert(sEls.get('applied-version-val').textContent === '版本 v1', 'Secondary column displays active applied version v1');
             assert(sEls.get('applied-channel-val').textContent.includes('3301'), 'Secondary column displays active applied channel');
 
             console.log('ERP_WORKSPACES_OK');

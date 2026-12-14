@@ -6,15 +6,102 @@ namespace SuDoBot.Web.Services;
 
 public static class PortalPageRenderer
 {
+    private const string ThemeScriptBody = """
+              // --- Theme Preference (OS Fallback + LocalStorage Persistence + Zero-Reload Switch) ---
+              const THEME_STORAGE_KEY = 'sudobot-portal-theme';
+              const themeBtn = document.getElementById('theme-toggle-btn');
+              const themeIconEl = document.getElementById('theme-toggle-icon');
+              const themeLabelEl = document.getElementById('theme-toggle-label');
+
+              function readStoredTheme() {
+                try {
+                  const st = globalThis.localStorage;
+                  if (st && typeof st.getItem === 'function') {
+                    const v = st.getItem(THEME_STORAGE_KEY);
+                    if (v === 'light' || v === 'dark') return v;
+                  }
+                } catch (_) {}
+                return null;
+              }
+
+              function detectSystemTheme() {
+                try {
+                  if (typeof globalThis.matchMedia === 'function') {
+                    const mq = globalThis.matchMedia('(prefers-color-scheme: dark)');
+                    if (mq && mq.matches === true) return 'dark';
+                  }
+                } catch (_) {}
+                return 'light';
+              }
+
+              let activeTheme = readStoredTheme() || detectSystemTheme();
+
+              function applyTheme(nextTheme, persistPreference) {
+                activeTheme = nextTheme === 'dark' ? 'dark' : 'light';
+                const rootEl = document.documentElement;
+                if (rootEl && typeof rootEl.setAttribute === 'function') {
+                  rootEl.setAttribute('data-theme', activeTheme);
+                  if (rootEl.style) rootEl.style.colorScheme = activeTheme;
+                }
+                if (persistPreference) {
+                  try {
+                    const st = globalThis.localStorage;
+                    if (st && typeof st.setItem === 'function') {
+                      st.setItem(THEME_STORAGE_KEY, activeTheme);
+                    }
+                  } catch (_) {}
+                }
+                const isDark = activeTheme === 'dark';
+                if (themeBtn) {
+                  themeBtn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+                  themeBtn.setAttribute('aria-label', isDark ? '切換淺色或深色主題（目前：深色模式）' : '切換淺色或深色主題（目前：淺色模式）');
+                }
+                if (themeIconEl) themeIconEl.textContent = isDark ? '☾' : '☀';
+                if (themeLabelEl) themeLabelEl.textContent = isDark ? '深色' : '淺色';
+              }
+
+              applyTheme(activeTheme, false);
+
+              if (themeBtn) {
+                themeBtn.addEventListener('click', () => {
+                  applyTheme(activeTheme === 'dark' ? 'light' : 'dark', true);
+                });
+              }
+
+              try {
+                if (typeof globalThis.matchMedia === 'function') {
+                  const sysMq = globalThis.matchMedia('(prefers-color-scheme: dark)');
+                  if (sysMq && typeof sysMq.addEventListener === 'function') {
+                    sysMq.addEventListener('change', (ev) => {
+                      if (!readStoredTheme()) {
+                        applyTheme(ev && ev.matches ? 'dark' : 'light', false);
+                      }
+                    });
+                  }
+                }
+              } catch (_) {}
+        """;
+
     public static string RenderLoginPage(bool oauthConfigured, string? errorMessage = null)
     {
         var sb = new StringBuilder();
         AppendHtmlHeader(sb, "登入 - SuDo_bot 管理後台", csrfToken: null);
+        AppendTopBar(
+            sb,
+            userDisplay: null,
+            roleLabel: null,
+            isOwner: false,
+            hasManageableGuilds: false,
+            activeMode: string.Empty,
+            guilds: null,
+            csrfToken: null,
+            showSidebarToggle: false);
+
         sb.AppendLine("""
             <main class="login-shell">
               <section class="erp-card login-card">
                 <div class="login-brand-mark" aria-hidden="true">SD</div>
-                <div class="brand-pill">SuDo_bot 管理工作區</div>
+                <div class="brand-pill">SuDo · Su 幫你 Do</div>
                 <h1>SuDo_bot 管理後台</h1>
                 <p class="muted">請使用 Discord 帳號驗證身分，系統將依權限開啟伺服器管理工作區或 Bot 擁有者唯讀後台。</p>
             """);
@@ -47,6 +134,13 @@ public static class PortalPageRenderer
         sb.AppendLine("""
               </section>
             </main>
+            <script>
+            (function () {
+            """);
+        sb.AppendLine(ThemeScriptBody);
+        sb.AppendLine("""
+            })();
+            </script>
             </body>
             </html>
             """);
@@ -57,19 +151,16 @@ public static class PortalPageRenderer
     {
         var sb = new StringBuilder();
         AppendHtmlHeader(sb, $"{title} - SuDo_bot 管理後台", csrfToken);
-        if (isAuthenticated)
-        {
-            AppendTopBar(
-                sb,
-                username ?? string.Empty,
-                roleLabel: "權限受限",
-                isOwner: false,
-                hasManageableGuilds: false,
-                activeMode: string.Empty,
-                guilds: null,
-                csrfToken: csrfToken,
-                showSidebarToggle: false);
-        }
+        AppendTopBar(
+            sb,
+            isAuthenticated ? (username ?? string.Empty) : null,
+            roleLabel: isAuthenticated ? "權限受限" : null,
+            isOwner: false,
+            hasManageableGuilds: false,
+            activeMode: string.Empty,
+            guilds: null,
+            csrfToken: isAuthenticated ? csrfToken : null,
+            showSidebarToggle: false);
 
         sb.AppendLine($"""
             <main class="login-shell">
@@ -81,6 +172,15 @@ public static class PortalPageRenderer
                 </div>
               </section>
             </main>
+            """);
+        sb.AppendLine("""
+            <script>
+            (function () {
+            """);
+        sb.AppendLine(ThemeScriptBody);
+        sb.AppendLine("""
+            })();
+            </script>
             </body>
             </html>
             """);
@@ -111,6 +211,13 @@ public static class PortalPageRenderer
                 </p>
               </section>
             </main>
+            <script>
+            (function () {
+            """);
+        sb.AppendLine(ThemeScriptBody);
+        sb.AppendLine("""
+            })();
+            </script>
             </body>
             </html>
             """);
@@ -146,6 +253,13 @@ public static class PortalPageRenderer
             _ => "badge-neutral"
         };
 
+        var bannerClass = dashboard.ConnectionStatus switch
+        {
+            "已連線" => "conn-banner conn-banner-sky",
+            "離線" => "conn-banner conn-banner-err",
+            _ => "conn-banner conn-banner-neutral"
+        };
+
         var overviewHidden = normalizedTab == "overview" ? string.Empty : " hidden";
         var guildsHidden = normalizedTab == "guilds" ? string.Empty : " hidden";
         var failuresHidden = normalizedTab == "failures" ? string.Empty : " hidden";
@@ -163,14 +277,14 @@ public static class PortalPageRenderer
               <aside class="erp-sidebar" id="erp-sidebar" aria-label="Bot 擁有者功能導覽">
                 <div class="sidebar-brand">
                   <span class="sidebar-brand-mark" aria-hidden="true">SD</span>
-                  <div>
-                    <div class="sidebar-brand-title">SuDo_bot</div>
-                    <div class="sidebar-section-label">擁有者稽核視角</div>
+                  <div class="sidebar-brand-copy">
+                    <div class="sidebar-brand-title">SuDo</div>
+                    <div class="sidebar-brand-tagline">Su 幫你 Do</div>
                   </div>
                 </div>
                 <div class="sidebar-context">
-                  <span class="sidebar-pill">唯讀模式</span>
-                  <div class="sidebar-context-sub">檢視連線心跳、伺服器規模與失敗紀錄</div>
+                  <span class="sidebar-pill">擁有者唯讀</span>
+                  <div class="sidebar-context-sub">全局運行心跳與套用稽核紀錄</div>
                 </div>
                 <nav class="sidebar-nav" aria-label="擁有者後台頁面">
             """);
@@ -187,7 +301,10 @@ public static class PortalPageRenderer
                 <div class="page-header">
                   <div>
                     <div class="breadcrumb muted small">Bot 擁有者後台 / <span id="owner-breadcrumb-current">{Encode(pageTitle)}</span></div>
-                    <h1 id="owner-page-title">{Encode(pageTitle)} <span class="badge badge-readonly">唯讀</span></h1>
+                    <div class="heading-bar-row">
+                      <span class="heading-accent" aria-hidden="true"></span>
+                      <h1 id="owner-page-title">{Encode(pageTitle)} <span class="badge badge-readonly">唯讀</span></h1>
+                    </div>
                   </div>
                   <div class="page-actions">
                     <button type="button" class="btn btn-secondary" id="refresh-owner-btn">重新整理</button>
@@ -197,6 +314,13 @@ public static class PortalPageRenderer
                 <div id="owner-alert" class="alert hidden" role="status" aria-live="polite"></div>
 
                 <section id="owner-tab-overview" class="erp-view{overviewHidden}" aria-labelledby="nav-owner-overview">
+                  <div id="owner-conn-banner" class="{bannerClass}">
+                    <span class="conn-banner-dot" aria-hidden="true"></span>
+                    <span id="owner-banner-text">Bot 狀態：{Encode(dashboard.ConnectionStatus)}</span>
+                    <span class="conn-banner-sep" aria-hidden="true">·</span>
+                    <span class="mono small" id="owner-bot-tag">{(string.IsNullOrWhiteSpace(dashboard.BotTag) ? "尚未取得 Bot 帳號識別" : $"帳號：{Encode(dashboard.BotTag)}")}</span>
+                  </div>
+
                   <div class="owner-overview-grid">
                     <article class="erp-card owner-primary-card">
                       <div class="card-eyebrow">即時運行狀態（主摘要）</div>
@@ -206,7 +330,7 @@ public static class PortalPageRenderer
                           <div class="primary-status-row">
                             <span id="owner-conn-status" class="badge badge-lg {statusClass}">{Encode(dashboard.ConnectionStatus)}</span>
                           </div>
-                          <div class="muted small" id="owner-bot-tag">{(string.IsNullOrWhiteSpace(dashboard.BotTag) ? "尚未取得 Bot 帳號識別" : $"帳號：{Encode(dashboard.BotTag)}")}</div>
+                          <div class="muted small">Discord Gateway 與同步通道</div>
                         </div>
                         <div class="primary-metric-divider" aria-hidden="true"></div>
                         <div class="primary-metric-block">
@@ -288,6 +412,9 @@ public static class PortalPageRenderer
             </div>
             <script>
             (function () {
+            """);
+        sb.AppendLine(ThemeScriptBody);
+        sb.AppendLine("""
               const sidebar = document.getElementById('erp-sidebar');
               const backdrop = document.getElementById('sidebar-backdrop');
               const toggleBtn = document.getElementById('sidebar-toggle-btn');
@@ -402,6 +529,17 @@ public static class PortalPageRenderer
                 ownerAlert.textContent = msg;
               }
 
+              function updateOwnerBanner(statusText) {
+                const banner = document.getElementById('owner-conn-banner');
+                const bannerText = document.getElementById('owner-banner-text');
+                if (bannerText) bannerText.textContent = 'Bot 狀態：' + statusText;
+                if (banner) {
+                  banner.className = statusText === '已連線'
+                    ? 'conn-banner conn-banner-sky'
+                    : (statusText === '離線' ? 'conn-banner conn-banner-err' : 'conn-banner conn-banner-neutral');
+                }
+              }
+
               refreshBtn.addEventListener('click', async () => {
                 refreshBtn.disabled = true;
                 showOwnerAlert('', '');
@@ -411,15 +549,18 @@ public static class PortalPageRenderer
                     const statusEl = document.getElementById('owner-conn-status');
                     statusEl.textContent = '未知';
                     statusEl.className = 'badge badge-lg badge-neutral';
+                    updateOwnerBanner('未知');
                     document.getElementById('owner-last-heartbeat').textContent = '無法讀取';
                     document.getElementById('owner-guild-count').textContent = '無法讀取';
                     showOwnerAlert('error', '暫時無法讀取擁有者後台資料（HTTP ' + res.status + '），摘要已標示為無法讀取。');
                     return;
                   }
                   const data = await res.json();
+                  const st = data.connectionStatus || '未知';
                   const statusEl = document.getElementById('owner-conn-status');
-                  statusEl.textContent = data.connectionStatus || '未知';
-                  statusEl.className = 'badge badge-lg ' + (data.connectionStatus === '已連線' ? 'badge-ok' : (data.connectionStatus === '離線' ? 'badge-err' : 'badge-neutral'));
+                  statusEl.textContent = st;
+                  statusEl.className = 'badge badge-lg ' + (st === '已連線' ? 'badge-ok' : (st === '離線' ? 'badge-err' : 'badge-neutral'));
+                  updateOwnerBanner(st);
                   document.getElementById('owner-last-heartbeat').textContent = data.lastHeartbeatDisplay || '尚未回報';
                   document.getElementById('owner-bot-tag').textContent = data.botTag ? ('帳號：' + data.botTag) : '尚未取得 Bot 帳號識別';
 
@@ -453,6 +594,7 @@ public static class PortalPageRenderer
                   const statusEl = document.getElementById('owner-conn-status');
                   statusEl.textContent = '未知';
                   statusEl.className = 'badge badge-lg badge-neutral';
+                  updateOwnerBanner('未知');
                   document.getElementById('owner-last-heartbeat').textContent = '無法讀取';
                   document.getElementById('owner-guild-count').textContent = '無法讀取';
                   showOwnerAlert('error', '無法連線至後端讀取擁有者資料，請重試。');
@@ -500,6 +642,13 @@ public static class PortalPageRenderer
                     <p class="muted">您目前沒有具備管理資格（伺服器擁有者或 <code>Administrator</code>）且已安裝 SuDo_bot 的伺服器。</p>
                   </section>
                 </main>
+                <script>
+                (function () {
+                """);
+            sb.AppendLine(ThemeScriptBody);
+            sb.AppendLine("""
+                })();
+                </script>
                 </body>
                 </html>
                 """);
@@ -516,9 +665,9 @@ public static class PortalPageRenderer
               <aside class="erp-sidebar" id="erp-sidebar" aria-label="伺服器管理功能導覽">
                 <div class="sidebar-brand">
                   <span class="sidebar-brand-mark" aria-hidden="true">SD</span>
-                  <div>
-                    <div class="sidebar-brand-title">SuDo_bot</div>
-                    <div class="sidebar-section-label">伺服器管理工作區</div>
+                  <div class="sidebar-brand-copy">
+                    <div class="sidebar-brand-title">SuDo</div>
+                    <div class="sidebar-brand-tagline">Su 幫你 Do</div>
                   </div>
                 </div>
                 <div class="sidebar-context">
@@ -536,17 +685,22 @@ public static class PortalPageRenderer
               </aside>
 
               <main class="erp-main" id="main-content" data-initial-tab="{normalizedTab}" tabindex="-1">
-                <header class="server-context-bar">
-                  <div class="server-context-main">
-                    <div class="breadcrumb muted small">伺服器管理 / <span id="server-breadcrumb-current">{Encode(pageTitle)}</span></div>
-                    <div class="server-title-row">
-                      <h1 id="panel-guild-title">尚未選擇伺服器</h1>
-                      <span class="server-id-chip mono" id="summary-guild-id">請由上方選擇伺服器</span>
-                      <span id="unsaved-indicator" class="badge badge-warn hidden">未儲存變更</span>
-                    </div>
-                    <div class="sr-only" id="summary-guild-name">尚未選擇伺服器</div>
+                <header class="server-page-heading">
+                  <div class="breadcrumb muted small">伺服器管理 / <span id="server-breadcrumb-current">{Encode(pageTitle)}</span></div>
+                  <div class="server-title-row">
+                    <span class="heading-accent" aria-hidden="true"></span>
+                    <h1 id="panel-guild-title">尚未選擇伺服器</h1>
+                    <span id="unsaved-indicator" class="badge badge-warn hidden">未儲存變更</span>
                   </div>
+                  <div class="sr-only" id="summary-guild-name">尚未選擇伺服器</div>
                 </header>
+
+                <div id="server-conn-banner" class="conn-banner conn-banner-sky">
+                  <span class="conn-banner-dot" aria-hidden="true"></span>
+                  <span id="server-conn-text">請由上方「切換伺服器」選取要管理的伺服器</span>
+                  <span class="conn-banner-sep" aria-hidden="true">·</span>
+                  <span class="mono small" id="summary-guild-id">未選擇伺服器</span>
+                </div>
 
                 <div id="ui-alert" class="alert hidden" role="status" aria-live="polite"></div>
                 <div id="failure-box" class="alert alert-error hidden" role="alert"></div>
@@ -585,16 +739,14 @@ public static class PortalPageRenderer
                   <div id="server-tab-welcome" class="erp-view{welcomeHidden}" aria-labelledby="nav-server-welcome">
                     <div class="welcome-split-grid">
                       <section class="erp-card welcome-main-card">
-                        <div class="erp-section-header">
-                          <div>
-                            <h2>設定編輯</h2>
-                            <p class="muted small section-sub">送出後標記「等待套用」，經 Bot 驗證確認後轉為「已套用」。</p>
-                          </div>
+                        <div class="card-tint-header">
+                          <h2>設定編輯</h2>
+                          <p class="muted small section-sub">送出後標記「等待套用」，經 Bot 驗證確認後轉為「已套用」。</p>
                         </div>
             """);
 
         sb.AppendLine("""
-                        <form id="welcome-form">
+                        <form id="welcome-form" class="card-body-padded">
                           <div class="form-group">
                             <span class="field-label" id="welcome-switch-label">歡迎訊息開關</span>
                             <div class="radio-cards" role="radiogroup" aria-labelledby="welcome-switch-label">
@@ -617,7 +769,7 @@ public static class PortalPageRenderer
 
                           <div id="welcome-fields">
                             <div class="form-group">
-                              <label class="field-label" for="channel-select">發送頻道</label>
+                              <label class="field-label" for="channel-select">歡迎頻道</label>
                               <select id="channel-select" class="input"></select>
                               <div class="field-hint muted small">僅列出 SuDo_bot 具備檢視與發送訊息權限的文字頻道。</div>
                             </div>
@@ -662,7 +814,7 @@ public static class PortalPageRenderer
                           </div>
                         </dl>
 
-                        <div class="side-preview-label">生效訊息預覽</div>
+                        <div class="side-preview-label">生效設定內容</div>
                         <div class="summary-box">
                           <span id="applied-summary-text">尚未設定</span>
                         </div>
@@ -688,6 +840,9 @@ public static class PortalPageRenderer
 
             <script>
             (function () {
+            """);
+        sb.AppendLine(ThemeScriptBody);
+        sb.AppendLine("""
               const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
               const sidebar = document.getElementById('erp-sidebar');
               const backdrop = document.getElementById('sidebar-backdrop');
@@ -716,6 +871,8 @@ public static class PortalPageRenderer
               const serverBreadcrumbCurrent = document.getElementById('server-breadcrumb-current');
               const summaryGuildName = document.getElementById('summary-guild-name');
               const summaryGuildId = document.getElementById('summary-guild-id');
+              const serverConnBanner = document.getElementById('server-conn-banner');
+              const serverConnText = document.getElementById('server-conn-text');
               const summaryNextStep = document.getElementById('summary-next-step');
               const unsavedIndicator = document.getElementById('unsaved-indicator');
 
@@ -777,6 +934,15 @@ public static class PortalPageRenderer
                   }
                 }
                 return guildId;
+              }
+
+              function setServerBanner(kind, message) {
+                if (serverConnText) serverConnText.textContent = message;
+                if (serverConnBanner) {
+                  serverConnBanner.className = kind === 'err'
+                    ? 'conn-banner conn-banner-err'
+                    : (kind === 'neutral' ? 'conn-banner conn-banner-neutral' : 'conn-banner conn-banner-sky');
+                }
               }
 
               function computeDirty() {
@@ -895,20 +1061,21 @@ public static class PortalPageRenderer
                   if (topbarActiveGuild) topbarActiveGuild.textContent = '未選擇';
                   if (sidebarGuildIndicator) sidebarGuildIndicator.textContent = '尚未選擇伺服器';
                   if (summaryGuildName) summaryGuildName.textContent = '尚未選擇伺服器';
-                  if (summaryGuildId) summaryGuildId.textContent = '請由上方選擇伺服器';
+                  if (summaryGuildId) summaryGuildId.textContent = '未選擇伺服器';
                   return;
                 }
                 const displayName = guildName || getSelectedGuildName(guildId) || guildId;
                 if (topbarActiveGuild) topbarActiveGuild.textContent = displayName;
                 if (sidebarGuildIndicator) sidebarGuildIndicator.textContent = `${displayName} (${guildId})`;
                 if (summaryGuildName) summaryGuildName.textContent = displayName;
-                if (summaryGuildId) summaryGuildId.textContent = `ID: ${guildId}`;
+                if (summaryGuildId) summaryGuildId.textContent = `伺服器 ID：${guildId}`;
               }
 
               function renderLoadingState(guildId) {
                 const gName = getSelectedGuildName(guildId);
                 setGuildSummaryHeader(guildId, gName);
                 panelTitle.textContent = gName || `伺服器 ${guildId}`;
+                setServerBanner('neutral', '正在向後端讀取伺服器歡迎設定與頻道清單...');
                 statusBadge.textContent = '載入中';
                 statusBadge.className = 'badge badge-neutral';
                 versionLabel.textContent = '讀取中...';
@@ -935,6 +1102,7 @@ public static class PortalPageRenderer
                 const gName = getSelectedGuildName(guildId);
                 setGuildSummaryHeader(guildId, gName);
                 panelTitle.textContent = gName || `伺服器 ${guildId}`;
+                setServerBanner('err', '暫時無法讀取設定，請點擊「重新讀取」重試');
                 statusBadge.textContent = '讀取失敗';
                 statusBadge.className = 'badge badge-err';
                 versionLabel.textContent = '無法確認';
@@ -958,6 +1126,9 @@ public static class PortalPageRenderer
                 panelTitle.textContent = `${data.guildName} (${data.guildId})`;
 
                 const statusText = data.currentStatusText || '尚未設定';
+                const chCount = Array.isArray(data.sendableChannels) ? data.sendableChannels.length : 0;
+                setServerBanner('sky', `已連線同步頻道清單（共 ${chCount} 個可發送頻道）`);
+
                 statusBadge.textContent = statusText;
                 statusBadge.className = 'badge ' + (
                   statusText === '已套用' ? 'badge-ok' :
@@ -992,7 +1163,7 @@ public static class PortalPageRenderer
                 let appliedLine;
                 if (data.appliedConfig) {
                   const ac = data.appliedConfig;
-                  if (appliedVersionVal) appliedVersionVal.textContent = `v${ac.version}`;
+                  if (appliedVersionVal) appliedVersionVal.textContent = `版本 v${ac.version}`;
                   if (!ac.enabled) {
                     if (appliedChannelVal) appliedChannelVal.textContent = '已停用（不發送）';
                     appliedLine = `已停用歡迎訊息（v${ac.version}，生效於 ${ac.updatedAtDisplay}）`;
@@ -1167,6 +1338,7 @@ public static class PortalPageRenderer
                 if (!currentGuildId) {
                   setGuildSummaryHeader('', '');
                   panelTitle.textContent = '尚未選擇伺服器';
+                  setServerBanner('sky', '請由上方「切換伺服器」選取要管理的伺服器');
                   statusBadge.textContent = '尚未選擇';
                   statusBadge.className = 'badge badge-neutral';
                   versionLabel.textContent = '尚無版本資訊';
@@ -1392,7 +1564,7 @@ public static class PortalPageRenderer
     private static void AppendHtmlHeader(StringBuilder sb, string title, string? csrfToken)
     {
         sb.AppendLine("<!DOCTYPE html>");
-        sb.AppendLine("<html lang=\"zh-Hant\">");
+        sb.AppendLine("<html lang=\"zh-Hant\" data-theme=\"light\">");
         sb.AppendLine("<head>");
         sb.AppendLine("  <meta charset=\"utf-8\" />");
         sb.AppendLine("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />");
@@ -1403,55 +1575,111 @@ public static class PortalPageRenderer
         sb.AppendLine($"  <title>{Encode(title)}</title>");
         sb.AppendLine("""
               <style>
-                :root {
-                  --sidebar-bg: #112D2A;
-                  --sidebar-surface: #173A36;
-                  --sidebar-hover: #1A423D;
-                  --sidebar-active: #22544D;
-                  --sidebar-border: #285B54;
-                  --sidebar-text: #DCE8E5;
-                  --sidebar-muted: #ADC4BF;
-                  --gold: #D9AB56;
-                  --gold-focus: #F3CF8A;
-                  --gold-soft: #FAF1DF;
-                  --gold-border: #DEC082;
-                  --gold-ink: #563C0C;
-                  --bg: #F7F4ED;
+                :root, html[data-theme="light"] {
+                  color-scheme: light;
+                  --bg: #FFF6E8;
+                  --sidebar-bg: #FCEEE0;
+                  --sidebar-surface: #FFF8F0;
+                  --sidebar-hover: #F9E2CE;
+                  --sidebar-active: #FAD6C4;
+                  --sidebar-border: #E8D2BD;
+                  --sidebar-text: #3D2B32;
+                  --sidebar-muted: #694D57;
                   --surface: #FFFFFF;
-                  --surface-muted: #F1EDE3;
-                  --surface-tint: #FAF8F3;
-                  --border: #DDD7C8;
-                  --border-strong: #BEB6A2;
-                  --text: #1C2824;
-                  --text-secondary: #30423D;
-                  --muted: #4A5D57;
-                  --primary: #08756C;
-                  --primary-hover: #065D56;
-                  --primary-soft: #E3F3F0;
+                  --surface-muted: #F7E8D6;
+                  --surface-tint: #FDEEE2;
+                  --card-head-tint: #FFF5EC;
+                  --border: #E7D2BE;
+                  --border-strong: #C9AE98;
+                  --text: #3D2B32;
+                  --text-secondary: #553C45;
+                  --muted: #6B4E58;
+                  --peach: #F58B68;
+                  --peach-soft: #FCE1D5;
+                  --peach-border: #E8A68E;
+                  --peach-ink: #6B2A1A;
+                  --primary: #A9432C;
+                  --primary-hover: #8E3622;
+                  --primary-ink: #FFFFFF;
+                  --primary-soft: #FDEAE2;
+                  --secondary-border: #C48E7C;
+                  --focus-ring: #A9432C;
                   --discord: #5865F2;
                   --discord-hover: #4752C4;
-                  --ok-bg: #E2F3EE;
-                  --ok-text: #0B4F47;
-                  --ok-border: #94C8BC;
-                  --warn-bg: #FDF1DA;
-                  --warn-text: #754706;
-                  --warn-border: #E5BE73;
-                  --err-bg: #FCEAE8;
-                  --err-text: #8C2419;
-                  --err-border: #E3A69F;
-                  --neutral-bg: #E7EEF3;
-                  --neutral-text: #344655;
-                  --neutral-border: #B7C4D0;
-                  --danger: #B43225;
-                  --danger-hover: #93271C;
+                  --sky-bg: #DCEEFF;
+                  --sky-border: #9CC7F2;
+                  --sky-text: #184B7A;
+                  --ok-bg: #E3F5E8;
+                  --ok-text: #1B5C30;
+                  --ok-border: #8AC89B;
+                  --warn-bg: #FFF0D6;
+                  --warn-text: #754404;
+                  --warn-border: #E5B567;
+                  --err-bg: #FDE8E6;
+                  --err-text: #8C2219;
+                  --err-border: #E5A29B;
+                  --neutral-bg: #EAECEF;
+                  --neutral-text: #384452;
+                  --neutral-border: #BFC6D0;
+                  --danger: #B33124;
+                  --danger-hover: #92261B;
+                  --danger-ink: #FFFFFF;
+                  --shadow-card: 0 2px 6px rgba(61, 43, 50, 0.05);
+                }
+                html[data-theme="dark"] {
+                  color-scheme: dark;
+                  --bg: #20191D;
+                  --sidebar-bg: #1A1417;
+                  --sidebar-surface: #281F24;
+                  --sidebar-hover: #32262C;
+                  --sidebar-active: #3F2F35;
+                  --sidebar-border: #46363F;
+                  --sidebar-text: #FFF1E5;
+                  --sidebar-muted: #CEB7AA;
+                  --surface: #30252C;
+                  --surface-muted: #271E24;
+                  --surface-tint: #372A32;
+                  --card-head-tint: #362931;
+                  --border: #4D3C47;
+                  --border-strong: #6F5866;
+                  --text: #FFF1E5;
+                  --text-secondary: #EAD7CA;
+                  --muted: #CEB7AA;
+                  --peach: #F58B68;
+                  --peach-soft: #432F31;
+                  --peach-border: #8A5344;
+                  --peach-ink: #FFD8C9;
+                  --primary: #F58B68;
+                  --primary-hover: #FAA284;
+                  --primary-ink: #26191E;
+                  --primary-soft: #432F31;
+                  --secondary-border: #826470;
+                  --focus-ring: #F58B68;
+                  --discord: #5865F2;
+                  --discord-hover: #6A76F7;
+                  --sky-bg: #1D2D3D;
+                  --sky-border: #385B7D;
+                  --sky-text: #A3D4FF;
+                  --ok-bg: #1B3326;
+                  --ok-text: #93E8B2;
+                  --ok-border: #316647;
+                  --warn-bg: #392A17;
+                  --warn-text: #FFD28D;
+                  --warn-border: #785625;
+                  --err-bg: #3C1F22;
+                  --err-text: #FFADA8;
+                  --err-border: #7D3B40;
+                  --neutral-bg: #2B3038;
+                  --neutral-text: #CFD9E6;
+                  --neutral-border: #525C6B;
+                  --danger: #F2796D;
+                  --danger-hover: #F79187;
+                  --danger-ink: #241619;
+                  --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.25);
                 }
                 * { box-sizing: border-box; }
                 *:focus-visible {
-                  outline: 3px solid var(--primary);
-                  outline-offset: 2px;
-                }
-                .erp-sidebar *:focus-visible {
-                  outline: 2px solid var(--gold-focus);
+                  outline: 3px solid var(--focus-ring);
                   outline-offset: 2px;
                 }
                 body {
@@ -1478,15 +1706,13 @@ public static class PortalPageRenderer
                   top: 0;
                   z-index: 30;
                   background: var(--surface);
-                  border-top: 3px solid var(--sidebar-bg);
                   border-bottom: 1px solid var(--border);
-                  padding: 0.58rem 1.25rem;
+                  padding: 0.56rem 1.25rem;
                   display: flex;
                   flex-wrap: nowrap;
                   align-items: center;
                   justify-content: space-between;
                   gap: 0.85rem;
-                  box-shadow: 0 1px 2px rgba(28, 40, 36, 0.04);
                 }
                 .topbar-left, .topbar-right, .topbar-guild-picker {
                   display: flex;
@@ -1504,44 +1730,44 @@ public static class PortalPageRenderer
                 .brand {
                   display: inline-flex;
                   align-items: center;
-                  gap: 0.45rem;
-                  font-weight: 700;
-                  font-size: 0.98rem;
+                  gap: 0.5rem;
+                  font-weight: 800;
+                  font-size: 1rem;
                   color: var(--text);
                   text-decoration: none;
                   letter-spacing: -0.01em;
                   white-space: nowrap;
                 }
                 .brand-dot {
-                  width: 0.62rem;
-                  height: 0.62rem;
-                  border-radius: 0.18rem;
-                  background: var(--gold);
-                  box-shadow: inset 0 0 0 1px rgba(17, 45, 42, 0.28);
+                  width: 0.68rem;
+                  height: 0.68rem;
+                  border-radius: 50%;
+                  background: var(--peach);
+                  border: 1.5px solid var(--text);
                   flex-shrink: 0;
                 }
                 .role-badge {
                   display: inline-flex;
                   align-items: center;
-                  padding: 0.18rem 0.6rem;
+                  padding: 0.18rem 0.62rem;
                   border-radius: 999px;
                   font-size: 0.78rem;
                   font-weight: 700;
-                  background: var(--gold-soft);
-                  color: var(--gold-ink);
-                  border: 1px solid var(--gold-border);
+                  background: var(--peach-soft);
+                  color: var(--peach-ink);
+                  border: 1px solid var(--peach-border);
                   white-space: nowrap;
                 }
                 .mode-tabs {
                   display: inline-flex;
                   background: var(--surface-muted);
                   padding: 0.18rem;
-                  border-radius: 0.45rem;
+                  border-radius: 0.48rem;
                   border: 1px solid var(--border);
                 }
                 .mode-tab {
                   padding: 0.28rem 0.72rem;
-                  border-radius: 0.34rem;
+                  border-radius: 0.36rem;
                   color: var(--text-secondary);
                   text-decoration: none;
                   font-size: 0.84rem;
@@ -1550,7 +1776,8 @@ public static class PortalPageRenderer
                 .mode-tab:hover { color: var(--text); }
                 .mode-tab.active {
                   background: var(--primary);
-                  color: #FFFFFF;
+                  color: var(--primary-ink);
+                  font-weight: 700;
                 }
                 .guild-picker-label {
                   font-size: 0.82rem;
@@ -1560,30 +1787,38 @@ public static class PortalPageRenderer
                 }
                 .topbar-select {
                   width: 100%;
-                  min-width: 190px;
-                  max-width: 280px;
+                  min-width: 185px;
+                  max-width: 310px;
                   background: var(--surface);
                   color: var(--text);
-                  border: 1.5px solid var(--primary);
-                  border-radius: 0.42rem;
-                  padding: 0.34rem 0.6rem;
+                  border: 1.5px solid var(--border-strong);
+                  border-radius: 999px;
+                  padding: 0.34rem 0.8rem;
                   font-size: 0.86rem;
-                  font-weight: 600;
+                  font-weight: 700;
                   font-family: inherit;
+                }
+                .theme-toggle-btn {
+                  gap: 0.34rem;
+                  white-space: nowrap;
+                }
+                .theme-icon {
+                  font-size: 0.92rem;
+                  line-height: 1;
                 }
                 .erp-shell {
                   display: flex;
                   width: 100%;
                   max-width: 100%;
-                  min-height: calc(100vh - 56px);
+                  min-height: calc(100vh - 54px);
                 }
                 .erp-sidebar {
                   width: 236px;
                   flex-shrink: 0;
                   background: var(--sidebar-bg);
                   color: var(--sidebar-text);
-                  border-right: 1px solid #0C211F;
-                  padding: 1.1rem 0.85rem;
+                  border-right: 1px solid var(--sidebar-border);
+                  padding: 1.15rem 0.85rem;
                   display: flex;
                   flex-direction: column;
                   gap: 0.85rem;
@@ -1591,57 +1826,63 @@ public static class PortalPageRenderer
                 .sidebar-brand {
                   display: flex;
                   align-items: center;
-                  gap: 0.65rem;
-                  padding: 0.15rem 0.35rem 0.75rem 0.35rem;
+                  gap: 0.68rem;
+                  padding: 0.1rem 0.35rem 0.85rem 0.35rem;
                   border-bottom: 1px solid var(--sidebar-border);
                 }
                 .sidebar-brand-mark {
-                  width: 2rem;
-                  height: 2rem;
-                  border-radius: 0.45rem;
-                  background: var(--gold);
-                  color: #112D2A;
+                  width: 2.35rem;
+                  height: 2.35rem;
+                  border-radius: 50%;
+                  background: var(--peach-soft);
+                  color: var(--peach-ink);
+                  border: 2px solid var(--peach);
                   font-weight: 800;
-                  font-size: 0.84rem;
+                  font-size: 0.88rem;
                   display: inline-flex;
                   align-items: center;
                   justify-content: center;
                   letter-spacing: 0.02em;
                   flex-shrink: 0;
                 }
+                .sidebar-brand-copy { min-width: 0; }
                 .sidebar-brand-title {
-                  font-weight: 700;
-                  font-size: 0.96rem;
-                  color: #FFFFFF;
-                  line-height: 1.2;
+                  font-weight: 800;
+                  font-size: 1.22rem;
+                  color: var(--sidebar-text);
+                  line-height: 1.1;
+                  letter-spacing: -0.01em;
                 }
-                .sidebar-section-label {
-                  font-size: 0.74rem;
-                  font-weight: 600;
-                  letter-spacing: 0.03em;
+                .sidebar-brand-tagline {
+                  display: inline-block;
+                  font-size: 0.77rem;
+                  font-weight: 700;
                   color: var(--sidebar-muted);
-                  margin-top: 0.12rem;
+                  margin-top: 0.16rem;
+                  padding-bottom: 0.12rem;
+                  border-bottom: 2.5px solid var(--peach);
                 }
                 .sidebar-context {
                   background: var(--sidebar-surface);
                   border: 1px solid var(--sidebar-border);
-                  border-radius: 0.48rem;
+                  border-radius: 0.52rem;
                   padding: 0.62rem 0.72rem;
                 }
                 .sidebar-pill {
                   display: inline-block;
                   font-size: 0.73rem;
                   font-weight: 700;
-                  color: #112D2A;
-                  background: var(--gold);
-                  padding: 0.1rem 0.48rem;
+                  color: var(--peach-ink);
+                  background: var(--peach-soft);
+                  border: 1px solid var(--peach-border);
+                  padding: 0.08rem 0.5rem;
                   border-radius: 999px;
-                  margin-bottom: 0.25rem;
+                  margin-bottom: 0.24rem;
                 }
                 .sidebar-context-label {
                   font-size: 0.76rem;
                   color: var(--sidebar-muted);
-                  font-weight: 600;
+                  font-weight: 700;
                 }
                 .sidebar-context-sub {
                   font-size: 0.78rem;
@@ -1651,31 +1892,31 @@ public static class PortalPageRenderer
                 .sidebar-guild-name {
                   font-weight: 700;
                   font-size: 0.88rem;
-                  color: #FFFFFF;
+                  color: var(--sidebar-text);
                   margin-top: 0.18rem;
                   word-break: break-word;
                 }
                 .sidebar-nav {
                   display: flex;
                   flex-direction: column;
-                  gap: 0.25rem;
+                  gap: 0.3rem;
                 }
                 .nav-item {
                   position: relative;
                   display: flex;
                   align-items: center;
                   gap: 0.55rem;
-                  padding: 0.56rem 0.75rem 0.56rem 0.85rem;
-                  border-radius: 0.44rem;
+                  padding: 0.58rem 0.78rem 0.58rem 0.9rem;
+                  border-radius: 0.52rem;
                   color: var(--sidebar-text);
                   text-decoration: none;
-                  font-size: 0.9rem;
-                  font-weight: 500;
+                  font-size: 0.92rem;
+                  font-weight: 600;
                   border: 1px solid transparent;
                 }
                 .nav-dot {
-                  width: 0.38rem;
-                  height: 0.38rem;
+                  width: 0.4rem;
+                  height: 0.4rem;
                   border-radius: 999px;
                   background: var(--sidebar-muted);
                   opacity: 0.55;
@@ -1683,17 +1924,16 @@ public static class PortalPageRenderer
                 }
                 .nav-item:hover {
                   background: var(--sidebar-hover);
-                  color: #FFFFFF;
                 }
                 .nav-item.active {
                   background: var(--sidebar-active);
-                  color: #FFFFFF;
-                  border-color: #2F6B63;
-                  box-shadow: inset 3px 0 0 var(--gold);
-                  font-weight: 700;
+                  color: var(--sidebar-text);
+                  border-color: var(--peach-border);
+                  box-shadow: inset 4px 0 0 var(--peach);
+                  font-weight: 800;
                 }
                 .nav-item.active .nav-dot {
-                  background: var(--gold);
+                  background: var(--peach);
                   opacity: 1;
                 }
                 .erp-main {
@@ -1706,18 +1946,18 @@ public static class PortalPageRenderer
                 }
                 .login-shell {
                   max-width: 480px;
-                  margin: 3.75rem auto;
+                  margin: 3.4rem auto;
                   padding: 0 1.25rem;
                 }
                 .erp-card {
                   background: var(--surface);
                   border: 1px solid var(--border);
-                  border-radius: 0.55rem;
+                  border-radius: 0.72rem;
                   padding: 1.15rem 1.25rem;
                   margin-bottom: 1rem;
                   min-width: 0;
                   max-width: 100%;
-                  box-shadow: 0 1px 2px rgba(28, 40, 36, 0.04);
+                  box-shadow: var(--shadow-card);
                 }
                 .erp-card-table { padding: 0; overflow: hidden; }
                 .table-card-header {
@@ -1728,80 +1968,105 @@ public static class PortalPageRenderer
                   flex-wrap: wrap;
                   padding: 0.9rem 1.15rem;
                   border-bottom: 1px solid var(--border);
-                  background: var(--surface);
+                  background: var(--card-head-tint);
                 }
                 .table-card-header h2 { margin: 0; }
                 .login-card {
                   text-align: center;
                   padding: 2rem 1.65rem;
-                  border-top: 4px solid var(--sidebar-bg);
+                  border-top: 4px solid var(--peach);
                 }
                 .login-brand-mark {
-                  width: 2.6rem;
-                  height: 2.6rem;
-                  margin: 0 auto 0.65rem auto;
-                  border-radius: 0.55rem;
-                  background: var(--sidebar-bg);
-                  color: var(--gold);
+                  width: 3rem;
+                  height: 3rem;
+                  border-radius: 50%;
+                  background: var(--peach-soft);
+                  color: var(--peach-ink);
+                  border: 2px solid var(--peach);
                   font-weight: 800;
-                  font-size: 1rem;
+                  font-size: 1.05rem;
                   display: flex;
                   align-items: center;
                   justify-content: center;
-                  border: 1px solid var(--gold);
+                  margin: 0 auto 0.65rem auto;
                 }
                 .brand-pill {
                   display: inline-block;
-                  padding: 0.18rem 0.68rem;
+                  padding: 0.18rem 0.72rem;
                   border-radius: 999px;
-                  background: var(--gold-soft);
-                  color: var(--gold-ink);
-                  border: 1px solid var(--gold-border);
-                  font-size: 0.77rem;
+                  background: var(--peach-soft);
+                  color: var(--peach-ink);
+                  border: 1px solid var(--peach-border);
+                  font-size: 0.78rem;
                   font-weight: 700;
                   margin-bottom: 0.55rem;
                 }
-                h1 { margin: 0; font-size: 1.36rem; line-height: 1.3; letter-spacing: -0.01em; color: var(--text); }
-                h2 { margin: 0; font-size: 1.04rem; line-height: 1.35; color: var(--text); }
+                h1 { margin: 0; font-size: 1.42rem; font-weight: 800; line-height: 1.28; letter-spacing: -0.01em; color: var(--text); }
+                h2 { margin: 0; font-size: 1.06rem; font-weight: 800; line-height: 1.35; color: var(--text); }
                 .muted { color: var(--muted); }
                 .small { font-size: 0.82rem; }
                 .mono {
                   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
                   font-variant-numeric: tabular-nums;
                 }
-                .breadcrumb { margin-bottom: 0.22rem; font-weight: 600; }
+                .breadcrumb { margin-bottom: 0.3rem; font-weight: 600; }
+                .heading-bar-row, .server-title-row {
+                  display: flex;
+                  align-items: center;
+                  gap: 0.58rem;
+                  flex-wrap: wrap;
+                }
+                .heading-accent {
+                  width: 0.36rem;
+                  height: 1.55rem;
+                  border-radius: 999px;
+                  background: var(--peach);
+                  flex-shrink: 0;
+                }
+                .server-page-heading { margin-bottom: 0.75rem; }
+                /* Sky-blue Connection / Context Status Banner */
+                .conn-banner {
+                  display: flex;
+                  align-items: center;
+                  gap: 0.5rem;
+                  flex-wrap: wrap;
+                  padding: 0.62rem 0.95rem;
+                  border-radius: 0.6rem;
+                  font-size: 0.88rem;
+                  font-weight: 700;
+                  margin-bottom: 1rem;
+                  border: 1px solid transparent;
+                }
+                .conn-banner-sky {
+                  background: var(--sky-bg);
+                  border-color: var(--sky-border);
+                  color: var(--sky-text);
+                }
+                .conn-banner-err {
+                  background: var(--err-bg);
+                  border-color: var(--err-border);
+                  color: var(--err-text);
+                }
+                .conn-banner-neutral {
+                  background: var(--neutral-bg);
+                  border-color: var(--neutral-border);
+                  color: var(--neutral-text);
+                }
+                .conn-banner-dot {
+                  width: 0.52rem;
+                  height: 0.52rem;
+                  border-radius: 999px;
+                  background: currentColor;
+                  flex-shrink: 0;
+                }
+                .conn-banner-sep { opacity: 0.65; }
                 .page-header, .section-header, .erp-section-header {
                   display: flex;
                   align-items: center;
                   justify-content: space-between;
                   gap: 0.85rem;
                   flex-wrap: wrap;
-                  margin-bottom: 1rem;
-                }
-                .server-context-bar {
-                  background: var(--surface);
-                  border: 1px solid var(--border);
-                  border-left: 4px solid var(--primary);
-                  border-radius: 0.55rem;
-                  padding: 0.85rem 1.15rem;
-                  margin-bottom: 1rem;
-                  box-shadow: 0 1px 2px rgba(28, 40, 36, 0.04);
-                }
-                .server-title-row {
-                  display: flex;
-                  align-items: center;
-                  gap: 0.55rem;
-                  flex-wrap: wrap;
-                }
-                .server-id-chip {
-                  display: inline-flex;
-                  align-items: center;
-                  padding: 0.14rem 0.52rem;
-                  border-radius: 0.34rem;
-                  font-size: 0.78rem;
-                  background: var(--surface-muted);
-                  color: var(--text-secondary);
-                  border: 1px solid var(--border);
+                  margin-bottom: 0.95rem;
                 }
                 .empty-guide-card {
                   background: var(--surface-tint);
@@ -1813,7 +2078,7 @@ public static class PortalPageRenderer
                 .erp-section-header {
                   padding-bottom: 0.65rem;
                   border-bottom: 1px solid var(--border);
-                  margin-bottom: 0.9rem;
+                  margin-bottom: 0.85rem;
                 }
                 .section-sub { margin: 0.18rem 0 0 0; }
                 .erp-section-title {
@@ -1839,15 +2104,15 @@ public static class PortalPageRenderer
                 }
                 .owner-primary-card {
                   margin-bottom: 0;
-                  border-top: 3px solid var(--primary);
+                  border-top: 3px solid var(--peach);
                   display: flex;
                   flex-direction: column;
                   justify-content: space-between;
                 }
                 .card-eyebrow {
-                  font-size: 0.76rem;
-                  font-weight: 700;
-                  color: var(--primary);
+                  font-size: 0.77rem;
+                  font-weight: 800;
+                  color: var(--text-secondary);
                   letter-spacing: 0.03em;
                   margin-bottom: 0.65rem;
                 }
@@ -1865,7 +2130,7 @@ public static class PortalPageRenderer
                 .primary-status-row { margin: 0.2rem 0 0.38rem 0; }
                 .primary-heartbeat {
                   font-size: 1.16rem;
-                  font-weight: 700;
+                  font-weight: 800;
                   color: var(--text);
                   margin: 0.22rem 0 0.32rem 0;
                   word-break: break-word;
@@ -1873,14 +2138,14 @@ public static class PortalPageRenderer
                 .owner-secondary-card {
                   margin-bottom: 0;
                   background: var(--surface-tint);
-                  border-top: 3px solid var(--gold);
+                  border-top: 3px solid var(--primary);
                   display: flex;
                   flex-direction: column;
                   justify-content: space-between;
                   gap: 0.85rem;
                 }
                 .secondary-stat-number {
-                  font-size: 1.7rem;
+                  font-size: 1.72rem;
                   font-weight: 800;
                   line-height: 1.15;
                   color: var(--text);
@@ -1907,18 +2172,26 @@ public static class PortalPageRenderer
                 /* Desktop Primary / Secondary Two-Column Welcome Settings */
                 .welcome-split-grid {
                   display: grid;
-                  grid-template-columns: minmax(0, 1.62fr) minmax(260px, 1fr);
-                  gap: 1.1rem;
+                  grid-template-columns: minmax(0, 1.6fr) minmax(265px, 1fr);
+                  gap: 1.15rem;
                   align-items: start;
                 }
                 .welcome-main-card {
                   margin-bottom: 0;
-                  border-top: 3px solid var(--primary);
+                  padding: 0;
+                  overflow: hidden;
+                }
+                .card-tint-header {
+                  padding: 0.95rem 1.25rem;
+                  background: var(--card-head-tint);
+                  border-bottom: 1px solid var(--border);
+                }
+                .card-body-padded {
+                  padding: 1.15rem 1.25rem;
                 }
                 .welcome-side-card {
                   margin-bottom: 0;
                   background: var(--surface-tint);
-                  border-top: 3px solid var(--sidebar-bg);
                 }
                 .side-card-header { margin-bottom: 0.75rem; }
                 .meta-list {
@@ -1932,13 +2205,15 @@ public static class PortalPageRenderer
                   justify-content: space-between;
                   align-items: baseline;
                   gap: 0.65rem;
-                  padding-bottom: 0.42rem;
-                  border-bottom: 1px dashed var(--border);
+                  padding: 0.36rem 0.6rem;
+                  background: var(--surface);
+                  border: 1px solid var(--border);
+                  border-radius: 0.45rem;
                   font-size: 0.86rem;
                 }
                 .meta-row dt {
                   color: var(--muted);
-                  font-weight: 600;
+                  font-weight: 700;
                   flex-shrink: 0;
                 }
                 .meta-row dd {
@@ -1964,7 +2239,7 @@ public static class PortalPageRenderer
                   display: inline-flex;
                   align-items: center;
                   gap: 0.3rem;
-                  padding: 0.18rem 0.58rem;
+                  padding: 0.18rem 0.6rem;
                   border-radius: 999px;
                   font-size: 0.79rem;
                   font-weight: 700;
@@ -1973,7 +2248,7 @@ public static class PortalPageRenderer
                 }
                 .badge-lg {
                   font-size: 0.88rem;
-                  padding: 0.24rem 0.72rem;
+                  padding: 0.24rem 0.74rem;
                 }
                 .badge-ok { background: var(--ok-bg); color: var(--ok-text); border-color: var(--ok-border); }
                 .badge-ok::before { content: "✓"; font-weight: 800; }
@@ -1993,10 +2268,10 @@ public static class PortalPageRenderer
                   align-items: center;
                   justify-content: center;
                   gap: 0.45rem;
-                  padding: 0.48rem 0.98rem;
-                  border-radius: 0.44rem;
-                  border: 1px solid transparent;
-                  font-size: 0.88rem;
+                  padding: 0.5rem 1.05rem;
+                  border-radius: 0.52rem;
+                  border: 1.5px solid transparent;
+                  font-size: 0.89rem;
                   font-weight: 700;
                   cursor: pointer;
                   text-decoration: none;
@@ -2006,25 +2281,25 @@ public static class PortalPageRenderer
                 .btn-icon { width: 1.08rem; height: 1.08rem; flex-shrink: 0; }
                 .btn-sm { padding: 0.34rem 0.68rem; font-size: 0.82rem; }
                 .btn:disabled { opacity: 0.52; cursor: not-allowed; }
-                .btn-primary { background: var(--primary); color: #FFFFFF; }
+                .btn-primary { background: var(--primary); color: var(--primary-ink); }
                 .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
                 .btn-discord { background: var(--discord); color: #FFFFFF; padding: 0.58rem 1.2rem; }
                 .btn-discord:hover:not(:disabled) { background: var(--discord-hover); }
                 .btn-secondary {
                   background: var(--surface);
                   color: var(--text);
-                  border-color: var(--border-strong);
+                  border-color: var(--secondary-border);
                 }
                 .btn-secondary:hover:not(:disabled) { background: var(--surface-muted); }
-                .btn-danger { background: var(--danger); color: #FFFFFF; }
+                .btn-danger { background: var(--danger); color: var(--danger-ink); }
                 .btn-danger:hover:not(:disabled) { background: var(--danger-hover); }
                 .page-actions, .actions-inline { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
                 .alert {
                   padding: 0.68rem 0.95rem;
-                  border-radius: 0.46rem;
+                  border-radius: 0.52rem;
                   margin: 0 0 0.95rem 0;
                   font-size: 0.88rem;
-                  font-weight: 600;
+                  font-weight: 700;
                   border: 1px solid transparent;
                 }
                 .alert-error { background: var(--err-bg); color: var(--err-text); border-color: var(--err-border); }
@@ -2033,8 +2308,8 @@ public static class PortalPageRenderer
                 .summary-box {
                   background: var(--surface);
                   border: 1px solid var(--border);
-                  border-radius: 0.44rem;
-                  padding: 0.68rem 0.85rem;
+                  border-radius: 0.5rem;
+                  padding: 0.72rem 0.88rem;
                   font-size: 0.88rem;
                   color: var(--text);
                   min-width: 0;
@@ -2043,7 +2318,7 @@ public static class PortalPageRenderer
                   word-break: break-word;
                 }
                 .form-group { margin-bottom: 0.95rem; min-width: 0; max-width: 100%; }
-                .field-label { display: block; font-weight: 700; margin-bottom: 0.35rem; font-size: 0.88rem; color: var(--text); }
+                .field-label { display: block; font-weight: 700; margin-bottom: 0.35rem; font-size: 0.89rem; color: var(--text); }
                 .field-label-row {
                   display: flex;
                   justify-content: space-between;
@@ -2060,15 +2335,15 @@ public static class PortalPageRenderer
                   min-width: 0;
                   background: var(--surface);
                   color: var(--text);
-                  border: 1px solid var(--border-strong);
-                  border-radius: 0.44rem;
-                  padding: 0.52rem 0.7rem;
+                  border: 1.5px solid var(--border-strong);
+                  border-radius: 0.5rem;
+                  padding: 0.52rem 0.72rem;
                   font-size: 0.92rem;
                   font-family: inherit;
                   text-overflow: ellipsis;
                 }
                 .input:focus {
-                  border-color: var(--primary);
+                  border-color: var(--focus-ring);
                 }
                 .input:disabled { background: var(--surface-muted); color: var(--muted); }
                 .radio-cards {
@@ -2081,14 +2356,14 @@ public static class PortalPageRenderer
                   align-items: flex-start;
                   gap: 0.5rem;
                   padding: 0.58rem 0.72rem;
-                  border: 1px solid var(--border-strong);
-                  border-radius: 0.46rem;
+                  border: 1.5px solid var(--border-strong);
+                  border-radius: 0.52rem;
                   background: var(--surface);
                   cursor: pointer;
                   min-width: 0;
                 }
                 .radio-card:has(input:checked) {
-                  border-color: var(--primary);
+                  border-color: var(--peach);
                   background: var(--primary-soft);
                 }
                 .radio-card input {
@@ -2130,7 +2405,7 @@ public static class PortalPageRenderer
                   font-weight: 700;
                   font-size: 0.79rem;
                   letter-spacing: 0.02em;
-                  border-bottom: 2px solid #CFC8B6;
+                  border-bottom: 2px solid var(--border-strong);
                   white-space: nowrap;
                 }
                 .erp-table tbody tr:last-child td { border-bottom: none; }
@@ -2149,20 +2424,20 @@ public static class PortalPageRenderer
                 }
                 .failure-reason-cell {
                   color: var(--err-text);
-                  font-weight: 600;
+                  font-weight: 700;
                   min-width: 200px;
                 }
                 .mobile-nav-toggle { display: none; }
                 .sidebar-backdrop {
                   position: fixed;
                   inset: 0;
-                  background: rgba(17, 45, 42, 0.46);
+                  background: rgba(32, 25, 29, 0.52);
                   z-index: 35;
                 }
                 .modal-backdrop {
                   position: fixed;
                   inset: 0;
-                  background: rgba(17, 45, 42, 0.5);
+                  background: rgba(32, 25, 29, 0.56);
                   display: flex;
                   align-items: center;
                   justify-content: center;
@@ -2246,6 +2521,7 @@ public static class PortalPageRenderer
                     width: 100%;
                     min-width: 0;
                     max-width: 100%;
+                    border-radius: 0.5rem;
                     text-overflow: ellipsis;
                   }
                   .erp-shell {
@@ -2275,7 +2551,7 @@ public static class PortalPageRenderer
                     visibility: hidden;
                     transform: translateX(-100%);
                     transition: transform 0.2s ease, visibility 0.2s ease;
-                    box-shadow: 0 10px 28px rgba(17, 45, 42, 0.35);
+                    box-shadow: 0 10px 28px rgba(32, 25, 29, 0.38);
                   }
                   .erp-sidebar.open {
                     visibility: visible;
@@ -2287,8 +2563,8 @@ public static class PortalPageRenderer
                     max-width: 100%;
                   }
                   .erp-card { padding: 0.95rem 0.9rem; }
-                  .erp-card-table { padding: 0; }
-                  .server-context-bar { padding: 0.75rem 0.9rem; }
+                  .welcome-main-card, .erp-card-table { padding: 0; }
+                  .card-tint-header, .card-body-padded { padding: 0.9rem; }
                   .actions .btn { flex: 1 1 auto; min-height: 2.4rem; }
                 }
               </style>
@@ -2299,8 +2575,8 @@ public static class PortalPageRenderer
 
     private static void AppendTopBar(
         StringBuilder sb,
-        string userDisplay,
-        string roleLabel,
+        string? userDisplay,
+        string? roleLabel,
         bool isOwner,
         bool hasManageableGuilds,
         string activeMode,
@@ -2315,7 +2591,10 @@ public static class PortalPageRenderer
             sb.AppendLine("""    <button type="button" class="btn btn-secondary btn-sm mobile-nav-toggle" id="sidebar-toggle-btn" aria-expanded="false" aria-controls="erp-sidebar" aria-label="開啟或收合側邊導覽">選單</button>""");
         }
         sb.AppendLine("""    <a class="brand" href="/"><span class="brand-dot" aria-hidden="true"></span><span>SuDo_bot 管理後台</span></a>""");
-        sb.AppendLine($"""    <span class="role-badge" id="current-role-badge">{Encode(roleLabel)}</span>""");
+        if (!string.IsNullOrWhiteSpace(roleLabel))
+        {
+            sb.AppendLine($"""    <span class="role-badge" id="current-role-badge">{Encode(roleLabel)}</span>""");
+        }
 
         if (isOwner && hasManageableGuilds)
         {
@@ -2345,20 +2624,24 @@ public static class PortalPageRenderer
             }
             sb.AppendLine("""
                     </select>
-                    <span class="badge badge-neutral" id="topbar-active-guild">未選擇</span>
+                    <span class="sr-only" id="topbar-active-guild">未選擇</span>
                   </div>
                 """);
         }
 
         sb.AppendLine("""  <div class="topbar-right">""");
-        sb.AppendLine($"""    <span class="muted small" id="current-account-label">{Encode(userDisplay)}</span>""");
-        sb.AppendLine("""    <form method="post" action="/auth/logout" style="margin:0;">""");
-        if (!string.IsNullOrWhiteSpace(csrfToken))
+        sb.AppendLine("""    <button type="button" class="btn btn-secondary btn-sm theme-toggle-btn" id="theme-toggle-btn" aria-pressed="false" aria-label="切換淺色或深色主題（目前：淺色模式）"><span class="theme-icon" id="theme-toggle-icon" aria-hidden="true">☀</span><span id="theme-toggle-label">淺色</span></button>""");
+        if (!string.IsNullOrWhiteSpace(userDisplay))
         {
-            sb.AppendLine($"""      <input type="hidden" name="__RequestVerificationToken" value="{Encode(csrfToken)}" />""");
+            sb.AppendLine($"""    <span class="muted small" id="current-account-label">{Encode(userDisplay)}</span>""");
+            sb.AppendLine("""    <form method="post" action="/auth/logout" style="margin:0;">""");
+            if (!string.IsNullOrWhiteSpace(csrfToken))
+            {
+                sb.AppendLine($"""      <input type="hidden" name="__RequestVerificationToken" value="{Encode(csrfToken)}" />""");
+            }
+            sb.AppendLine("""      <button type="submit" class="btn btn-secondary btn-sm">登出</button>""");
+            sb.AppendLine("""    </form>""");
         }
-        sb.AppendLine("""      <button type="submit" class="btn btn-secondary btn-sm">登出</button>""");
-        sb.AppendLine("""    </form>""");
         sb.AppendLine("""  </div>""");
         sb.AppendLine("""</header>""");
     }
