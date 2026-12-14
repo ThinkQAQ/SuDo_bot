@@ -1620,7 +1620,10 @@ internal sealed class PortalTestSuite
             Assert(html.Contains("nav-owner-overview", StringComparison.Ordinal) && html.Contains("nav-owner-guilds", StringComparison.Ordinal) && html.Contains("nav-owner-failures", StringComparison.Ordinal), "Owner sidebar links present");
             Assert(!html.Contains("<nav class=\"mode-tabs\"", StringComparison.Ordinal), "Owner-only user must NOT see mode switch tabs");
             Assert(html.Contains("sidebar-toggle-btn", StringComparison.Ordinal) && html.Contains("@media (max-width: 860px)", StringComparison.Ordinal), "Responsive mobile nav toggle included");
-            Assert(html.Contains(":focus-visible", StringComparison.Ordinal), "Accessible keyboard focus ring styles included");
+            Assert(html.Contains(":focus-visible", StringComparison.Ordinal) && html.Contains(".erp-sidebar *:focus-visible", StringComparison.Ordinal), "Accessible light and dark surface keyboard focus ring styles included");
+            Assert(html.Contains("--sidebar-bg: #112D2A;", StringComparison.Ordinal) && html.Contains("--gold: #D9AB56;", StringComparison.Ordinal) && html.Contains("--bg: #F7F4ED;", StringComparison.Ordinal) && html.Contains("--primary: #08756C;", StringComparison.Ordinal), "Owner workspace uses SuDo_bot brand color palette");
+            Assert(html.Contains("owner-overview-grid", StringComparison.Ordinal) && html.Contains("owner-primary-card", StringComparison.Ordinal) && html.Contains("owner-secondary-card", StringComparison.Ordinal), "Owner overview highlights connection status & heartbeat as primary summary and guild count as secondary");
+            Assert(html.Contains("erp-card-table", StringComparison.Ordinal) && html.Contains("num-col", StringComparison.Ordinal), "Owner tables use compact scannable alignment");
         }
 
         //    (b) Server-only admin: server sidebar ("總覽", "歡迎設定"), global server selector, NO mode switcher, denied owner route (403)
@@ -1644,6 +1647,9 @@ internal sealed class PortalTestSuite
             Assert(serverHtml.Contains("flex: 1 1 100%;", StringComparison.Ordinal) && serverHtml.Contains("text-overflow: ellipsis;", StringComparison.Ordinal), "Mobile 390px server selector stacks full-width without overflowing");
             Assert(serverHtml.Contains("overflow-wrap: anywhere;", StringComparison.Ordinal), "Card summaries wrap long guild/channel strings within 390px viewport");
             Assert(serverHtml.Contains("visibility: hidden;", StringComparison.Ordinal) && serverHtml.Contains("transform: translateX(-100%);", StringComparison.Ordinal), "Closed mobile sidebar is hidden from focus and viewport");
+            Assert(serverHtml.Contains("--sidebar-bg: #112D2A;", StringComparison.Ordinal) && serverHtml.Contains("--gold: #D9AB56;", StringComparison.Ordinal) && serverHtml.Contains("--bg: #F7F4ED;", StringComparison.Ordinal) && serverHtml.Contains("--primary: #08756C;", StringComparison.Ordinal), "Server admin workspace shares identical SuDo_bot brand color palette");
+            Assert(serverHtml.Contains("welcome-split-grid", StringComparison.Ordinal) && serverHtml.Contains("welcome-main-card", StringComparison.Ordinal) && serverHtml.Contains("welcome-side-card", StringComparison.Ordinal), "Desktop welcome settings uses primary edit column and secondary active-status column");
+            Assert(serverHtml.Contains("form-actions-bar", StringComparison.Ordinal) && !serverHtml.Contains("welcome-reload-secondary-btn", StringComparison.Ordinal), "Save and Reload buttons are concentrated in the form action bar without duplicate header reload button");
         }
 
         //    (c) Dual-qualification user (owner + admin of Guild A): CAN switch modes, still blocked from Guild B
@@ -1889,7 +1895,9 @@ internal sealed class PortalTestSuite
               ['guild-settings-panel', 'section', el => { el.className = 'hidden'; }],
               ['panel-guild-title', 'h1'],
               ['apply-status-badge', 'span'],
-              ['apply-version-label', 'div'],
+              ['apply-version-label', 'dd'],
+              ['applied-version-val', 'dd'],
+              ['applied-channel-val', 'dd'],
               ['ui-alert', 'div', el => { el.className = 'alert hidden'; }],
               ['failure-box', 'div', el => { el.className = 'alert alert-error hidden'; }],
               ['overview-applied-text', 'p'],
@@ -1904,7 +1912,7 @@ internal sealed class PortalTestSuite
               ['welcome-form', 'form'],
               ['save-welcome-btn', 'button', el => { el.disabled = true; }],
               ['reload-guild-btn', 'button', el => { el.disabled = true; }],
-              ['welcome-reload-secondary-btn', 'button', el => { el.disabled = true; }],
+              ['overview-reload-btn', 'button', el => { el.disabled = true; }],
               ['goto-welcome-btn', 'button'],
               ['nav-server-overview', 'a', el => { el.className = 'nav-item active'; el.setAttribute('aria-current', 'page'); }],
               ['nav-server-welcome', 'a', el => { el.className = 'nav-item'; }],
@@ -1990,6 +1998,8 @@ internal sealed class PortalTestSuite
             await sEls.get('reload-guild-btn').dispatchAsync('click');
             await flush();
             assert(sEls.get('apply-status-badge').textContent === '已套用', 'After Bot ACK shows 已套用');
+            assert(sEls.get('applied-version-val').textContent === 'v1', 'Secondary column displays active applied version v1');
+            assert(sEls.get('applied-channel-val').textContent.includes('3301'), 'Secondary column displays active applied channel');
 
             console.log('ERP_WORKSPACES_OK');
             process.exit(0);
