@@ -100,7 +100,7 @@ public static class PortalPageRenderer
         sb.AppendLine("""
             <main class="login-shell">
               <section class="erp-card login-card">
-                <div class="login-brand-mark" aria-hidden="true">SD</div>
+                <div class="login-brand-mark" aria-hidden="true">SU</div>
                 <div class="brand-pill">SuDo · Su 幫你 Do</div>
                 <h1>SuDo_bot 管理後台</h1>
                 <p class="muted">請使用 Discord 帳號驗證身分，系統將依權限開啟伺服器管理工作區或 Bot 擁有者唯讀後台。</p>
@@ -276,7 +276,7 @@ public static class PortalPageRenderer
               <div class="sidebar-backdrop hidden" id="sidebar-backdrop"></div>
               <aside class="erp-sidebar" id="erp-sidebar" aria-label="Bot 擁有者功能導覽">
                 <div class="sidebar-brand">
-                  <span class="sidebar-brand-mark" aria-hidden="true">SD</span>
+                  <span class="sidebar-brand-mark" aria-hidden="true">SU</span>
                   <div class="sidebar-brand-copy">
                     <div class="sidebar-brand-title">SuDo</div>
                     <div class="sidebar-brand-tagline">Su 幫你 Do</div>
@@ -664,7 +664,7 @@ public static class PortalPageRenderer
               <div class="sidebar-backdrop hidden" id="sidebar-backdrop"></div>
               <aside class="erp-sidebar" id="erp-sidebar" aria-label="伺服器管理功能導覽">
                 <div class="sidebar-brand">
-                  <span class="sidebar-brand-mark" aria-hidden="true">SD</span>
+                  <span class="sidebar-brand-mark" aria-hidden="true">SU</span>
                   <div class="sidebar-brand-copy">
                     <div class="sidebar-brand-title">SuDo</div>
                     <div class="sidebar-brand-tagline">Su 幫你 Do</div>
