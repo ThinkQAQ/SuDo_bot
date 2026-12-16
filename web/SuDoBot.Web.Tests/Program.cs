@@ -1625,7 +1625,8 @@ internal sealed class PortalTestSuite
             Assert(html.Contains("html[data-theme=\"dark\"]", StringComparison.Ordinal) && html.Contains("--bg: #20191D;", StringComparison.Ordinal) && html.Contains("--surface: #30252C;", StringComparison.Ordinal) && html.Contains("--text: #FFF1E5;", StringComparison.Ordinal), "Owner workspace includes dark theme palette");
             Assert(html.Contains("owner-overview-grid", StringComparison.Ordinal) && html.Contains("owner-primary-card", StringComparison.Ordinal) && html.Contains("owner-secondary-card", StringComparison.Ordinal), "Owner overview highlights connection status & heartbeat as primary summary and guild count as secondary");
             Assert(html.Contains("erp-card-table", StringComparison.Ordinal) && html.Contains("num-col", StringComparison.Ordinal), "Owner tables use compact scannable alignment");
-            Assert(html.Contains(">SU<", StringComparison.Ordinal) && !html.Contains(">SD<", StringComparison.Ordinal) && html.Contains("Su 幫你 Do", StringComparison.Ordinal), "Owner sidebar brand mark uses SU abbreviation for Su 幫你 Do");
+            Assert(html.Contains(">SU<", StringComparison.Ordinal) && !html.Contains(">SD<", StringComparison.Ordinal) && !html.Contains("Su 幫你 Do", StringComparison.Ordinal), "Owner sidebar brand mark keeps SU abbreviation and removes Su 幫你 Do tagline");
+            Assert(!html.Contains("測試公會", StringComparison.Ordinal) && !html.Contains("預覽帳號", StringComparison.Ordinal), "Owner UI contains no hardcoded test guild or preview account copy");
         }
 
         //    (b) Server-only admin: server sidebar ("總覽", "歡迎設定"), global server selector, NO mode switcher, denied owner route (403)
@@ -1652,7 +1653,8 @@ internal sealed class PortalTestSuite
             Assert(serverHtml.Contains("theme-toggle-btn", StringComparison.Ordinal) && serverHtml.Contains("--bg: #FFF6E8;", StringComparison.Ordinal) && serverHtml.Contains("--text: #3D2B32;", StringComparison.Ordinal) && serverHtml.Contains("--peach: #F58B68;", StringComparison.Ordinal) && serverHtml.Contains("--primary: #A9432C;", StringComparison.Ordinal) && serverHtml.Contains("--bg: #20191D;", StringComparison.Ordinal), "Server admin workspace shares identical guinea pig light/dark brand palette and theme switcher");
             Assert(serverHtml.Contains("welcome-split-grid", StringComparison.Ordinal) && serverHtml.Contains("welcome-main-card", StringComparison.Ordinal) && serverHtml.Contains("welcome-side-card", StringComparison.Ordinal), "Desktop welcome settings uses primary edit column and secondary active-status column");
             Assert(serverHtml.Contains("form-actions-bar", StringComparison.Ordinal) && !serverHtml.Contains("welcome-reload-secondary-btn", StringComparison.Ordinal), "Save and Reload buttons are concentrated in the form action bar without duplicate header reload button");
-            Assert(serverHtml.Contains(">SU<", StringComparison.Ordinal) && !serverHtml.Contains(">SD<", StringComparison.Ordinal) && serverHtml.Contains("Su 幫你 Do", StringComparison.Ordinal), "Server sidebar brand mark uses SU abbreviation for Su 幫你 Do");
+            Assert(serverHtml.Contains(">SU<", StringComparison.Ordinal) && !serverHtml.Contains(">SD<", StringComparison.Ordinal) && !serverHtml.Contains("Su 幫你 Do", StringComparison.Ordinal), "Server sidebar brand mark keeps SU abbreviation and removes Su 幫你 Do tagline");
+            Assert(!serverHtml.Contains("測試公會", StringComparison.Ordinal) && !serverHtml.Contains("預覽帳號", StringComparison.Ordinal), "Server UI contains no hardcoded test guild or preview account copy");
         }
 
         //    (c) Dual-qualification user (owner + admin of Guild A): CAN switch modes, still blocked from Guild B
@@ -1682,7 +1684,8 @@ internal sealed class PortalTestSuite
         using (var rUnauth = new HttpRequestMessage(HttpMethod.Get, "/"))
         {
             var loginHtml = await (await h.Client.SendAsync(rUnauth)).Content.ReadAsStringAsync();
-            Assert(loginHtml.Contains(">SU<", StringComparison.Ordinal) && !loginHtml.Contains(">SD<", StringComparison.Ordinal), "Login page brand mark uses SU abbreviation");
+            Assert(loginHtml.Contains(">SU<", StringComparison.Ordinal) && !loginHtml.Contains(">SD<", StringComparison.Ordinal) && !loginHtml.Contains("Su 幫你 Do", StringComparison.Ordinal), "Login page brand mark keeps SU abbreviation and removes Su 幫你 Do tagline");
+            Assert(!loginHtml.Contains("測試公會", StringComparison.Ordinal) && !loginHtml.Contains("預覽帳號", StringComparison.Ordinal), "Login UI contains no hardcoded test guild or preview account copy");
         }
 
         // 2. Fetch Owner HTML after seeding failure record for frontend owner-tab & failure-summary tests

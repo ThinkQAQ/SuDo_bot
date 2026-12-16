@@ -101,7 +101,6 @@ public static class PortalPageRenderer
             <main class="login-shell">
               <section class="erp-card login-card">
                 <div class="login-brand-mark" aria-hidden="true">SU</div>
-                <div class="brand-pill">SuDo · Su 幫你 Do</div>
                 <h1>SuDo_bot 管理後台</h1>
                 <p class="muted">請使用 Discord 帳號驗證身分，系統將依權限開啟伺服器管理工作區或 Bot 擁有者唯讀後台。</p>
             """);
@@ -279,7 +278,6 @@ public static class PortalPageRenderer
                   <span class="sidebar-brand-mark" aria-hidden="true">SU</span>
                   <div class="sidebar-brand-copy">
                     <div class="sidebar-brand-title">SuDo</div>
-                    <div class="sidebar-brand-tagline">Su 幫你 Do</div>
                   </div>
                 </div>
                 <div class="sidebar-context">
@@ -323,7 +321,7 @@ public static class PortalPageRenderer
 
                   <div class="owner-overview-grid">
                     <article class="erp-card owner-primary-card">
-                      <div class="card-eyebrow">即時運行狀態（主摘要）</div>
+                      <div class="card-eyebrow">即時運行狀態</div>
                       <div class="owner-primary-metrics">
                         <div class="primary-metric-block">
                           <div class="kpi-label">Bot 連線狀態</div>
@@ -667,7 +665,6 @@ public static class PortalPageRenderer
                   <span class="sidebar-brand-mark" aria-hidden="true">SU</span>
                   <div class="sidebar-brand-copy">
                     <div class="sidebar-brand-title">SuDo</div>
-                    <div class="sidebar-brand-tagline">Su 幫你 Do</div>
                   </div>
                 </div>
                 <div class="sidebar-context">
@@ -1853,15 +1850,6 @@ public static class PortalPageRenderer
                   line-height: 1.1;
                   letter-spacing: -0.01em;
                 }
-                .sidebar-brand-tagline {
-                  display: inline-block;
-                  font-size: 0.77rem;
-                  font-weight: 700;
-                  color: var(--sidebar-muted);
-                  margin-top: 0.16rem;
-                  padding-bottom: 0.12rem;
-                  border-bottom: 2.5px solid var(--peach);
-                }
                 .sidebar-context {
                   background: var(--sidebar-surface);
                   border: 1px solid var(--sidebar-border);
@@ -1989,17 +1977,6 @@ public static class PortalPageRenderer
                   align-items: center;
                   justify-content: center;
                   margin: 0 auto 0.65rem auto;
-                }
-                .brand-pill {
-                  display: inline-block;
-                  padding: 0.18rem 0.72rem;
-                  border-radius: 999px;
-                  background: var(--peach-soft);
-                  color: var(--peach-ink);
-                  border: 1px solid var(--peach-border);
-                  font-size: 0.78rem;
-                  font-weight: 700;
-                  margin-bottom: 0.55rem;
                 }
                 h1 { margin: 0; font-size: 1.42rem; font-weight: 800; line-height: 1.28; letter-spacing: -0.01em; color: var(--text); }
                 h2 { margin: 0; font-size: 1.06rem; font-weight: 800; line-height: 1.35; color: var(--text); }
