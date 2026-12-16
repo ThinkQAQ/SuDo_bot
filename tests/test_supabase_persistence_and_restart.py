@@ -78,10 +78,18 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
 
         def _check_auth(self) -> bool:
             api_key = self.headers.get("apikey", "")
-            auth = self.headers.get("Authorization", "")
-            if api_key != state.expected_key or auth != f"Bearer {state.expected_key}":
-                self.send_response(401)
-                self.end_headers()
+            auth = self.headers.get("Authorization")
+            if api_key != state.expected_key:
+                self._send_json(401, {"code": "PGRST301", "message": "Invalid API key"})
+                return False
+            if state.expected_key.lower().startswith("sb_"):
+                # Real Supabase Data API rule: opaque `sb_secret_` keys must NOT be sent as `Authorization: Bearer ...`
+                if auth is not None:
+                    self._send_json(401, {"code": "PGRST301", "message": "JWSError JWSInvalidCompact"})
+                    return False
+                return True
+            if auth != f"Bearer {state.expected_key}":
+                self._send_json(401, {"code": "PGRST301", "message": "Invalid Bearer token"})
                 return False
             return True
 
@@ -1343,6 +1351,157 @@ class SupabasePersistenceAndRestartE2ETests(unittest.IsolatedAsyncioTestCase):
                     release_first_response.set()
                     self.db_state.rpc_post_hook = None
                     self.db_state.legacy_remove_rpc_204 = False
+
+    async def test_sb_secret_opaque_key_full_portal_and_bot_read_write_sync(self):
+        """
+        Verifies end-to-end compatibility with Supabase's modern opaque `sb_secret_...` API keys
+        (which reject `Authorization: Bearer sb_secret_...` with HTTP 401 `JWSError JWSInvalidCompact`)
+        across BOTH the C# Web Portal process and the Python Discord Bot (`WelcomeStore` + `PortalSync` + `Member`).
+        """
+        opaque_key = "sb_" + "secret_" + ("a" * 12)
+        sb_server, sb_state, sb_url = _start_mock_supabase_server(opaque_key)
+        try:
+            # Verify raw request WITH `Authorization: Bearer sb_secret_...` is rejected with 401 by the mock gateway
+            parsed = urlparse(sb_url)
+            bad_conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=3.0)
+            try:
+                bad_conn.request(
+                    "GET",
+                    "/rest/v1/welcome_guild_settings?select=*",
+                    headers={
+                        "apikey": opaque_key,
+                        "Authorization": f"Bearer {opaque_key}",
+                    },
+                )
+                bad_resp = bad_conn.getresponse()
+                bad_resp.read()
+                self.assertEqual(bad_resp.status, 401)
+            finally:
+                bad_conn.close()
+
+            # Also pass quoted URL with `/rest/v1/` suffix to test URL normalization in both Python & C#
+            noisy_url = f'"{sb_url}/rest/v1/"'
+            sb_client = SupabaseWelcomeClient(noisy_url, f'"{opaque_key}"')
+            sb_client.seed_guild_welcome_if_absent_atomic(
+                guild_id="1001",
+                enabled=True,
+                channel_id="1101",
+                remove_channel_id="1108",
+                welcome_message="Opaque key Alpha {user}!",
+                version=1,
+                updated_by="init",
+            )
+
+            repo_root = os.path.abspath(os.getcwd())
+            dll_path = _find_portal_dll(repo_root)
+            self.assertTrue(dll_path and os.path.exists(dll_path), "SuDoBot.Web.dll not found")
+            dotnet_bin = shutil.which("dotnet") or "dotnet"
+            port = _find_free_port()
+            shared_key = "aaaaaaaaaaaa"
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                env = os.environ.copy()
+                env.pop("ASPNETCORE_URLS", None)
+                env["PORT"] = str(port)
+                env["SUPABASE_URL"] = noisy_url
+                env.pop("SUPABASE_SERVICE_ROLE_KEY", None)
+                env["SUPABASE_SECRET_KEY"] = f'"{opaque_key}"'
+                env["PORTAL_SHARED_SECRET"] = shared_key
+                env["PORTAL_STATE_FILE"] = os.path.join(tmp_dir, "ephemeral.json")
+                env["Discord__OwnerId"] = "900000000000000001"
+                env["Discord__ClientId"] = "000000000000"
+                env["Discord__ClientSecret"] = "bbbbbbbbbbbb"
+                env["Discord__BotToken"] = ""
+                env["Logging__LogLevel__Default"] = "Warning"
+
+                proc = subprocess.Popen(
+                    [dotnet_bin, dll_path],
+                    cwd=os.path.join(repo_root, "web", "SuDoBot.Web"),
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                try:
+                    deadline = time.time() + 12.0
+                    ready = False
+                    while time.time() < deadline:
+                        conn = None
+                        try:
+                            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+                            conn.request("GET", "/")
+                            resp = conn.getresponse()
+                            resp.read()
+                            if resp.status == 200:
+                                ready = True
+                                break
+                        except Exception:
+                            time.sleep(0.2)
+                        finally:
+                            if conn is not None:
+                                conn.close()
+                    self.assertTrue(ready)
+
+                    welcome_path = os.path.join(tmp_dir, "member_welcome.json")
+                    store = WelcomeStore(welcome_path, supabase_client=sb_client)
+
+                    ch_1101 = FakeTextChannel(1101, "alpha-welcome", can_send=True)
+                    ch_3301 = FakeTextChannel(3301, "first-time-welcome", can_send=True)
+                    guild_a = FakeGuild(1001, "Alpha", [ch_1101])
+                    guild_new = FakeGuild(3003, "FirstTime", [ch_3301])
+                    bot = FakeBot([guild_a, guild_new])
+                    member_cog = Member(bot, store=store)
+                    sync_cog = PortalSync(
+                        bot,
+                        store=store,
+                        portal_api_url=f"http://127.0.0.1:{port}",
+                        shared_secret=shared_key,
+                    )
+                    try:
+                        await sync_cog.on_ready()
+                        if sync_cog.sync_loop.is_running():
+                            sync_cog.sync_loop.cancel()
+
+                        await sync_cog.sync_once()
+
+                        # Save Pending v1 on brand-new FirstTime guild 3003 via Supabase RPC
+                        status, _ = sb_client._request(
+                            "POST",
+                            "/rest/v1/rpc/save_pending_welcome_setting",
+                            body=json.dumps(
+                                {
+                                    "p_guild_id": "3003",
+                                    "p_enabled": True,
+                                    "p_channel_id": "3301",
+                                    "p_welcome_message": "First-time welcome {user} to {server}!",
+                                    "p_updated_by": "web-admin",
+                                },
+                                ensure_ascii=False,
+                            ),
+                            extra_headers={"Content-Type": "application/json"},
+                        )
+                        self.assertEqual(status, 200)
+
+                        acks = await sync_cog.sync_once()
+                        self.assertEqual(len(acks), 1)
+                        self.assertTrue(acks[0]["success"])
+                        self.assertEqual(acks[0]["guildId"], "3003")
+
+                        self.assertEqual(sb_state.welcome_rows["3003"]["latest_status"], "Applied")
+                        await member_cog.on_member_join(SimpleNamespace(id=5151, guild=guild_new))
+                        self.assertEqual(ch_3301.sent_messages, ["First-time welcome <@5151> to FirstTime!"])
+                    finally:
+                        if sync_cog._session and not sync_cog._session.closed:
+                            await sync_cog._session.close()
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+        finally:
+            sb_server.shutdown()
+            sb_server.server_close()
 
     async def test_dual_service_restart_with_supabase_and_render_port_e2e(self):
         """

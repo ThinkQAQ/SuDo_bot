@@ -311,7 +311,7 @@ public static class PortalPageRenderer
 
         foreach (var g in guilds)
         {
-            sb.AppendLine($"""  <option value="{Encode(g.Id)}">{Encode(g.Name)} ({Encode(g.Id)}) — {Encode(g.RoleLabel)}</option>""");
+            sb.AppendLine($"""  <option value="{Encode(g.Id)}" data-guild-name="{Encode(g.Name)}">{Encode(g.Name)} ({Encode(g.Id)}) — {Encode(g.RoleLabel)}</option>""");
         }
 
         sb.AppendLine("""
@@ -417,6 +417,55 @@ public static class PortalPageRenderer
                 uiAlert.textContent = msg;
               }
 
+              function getSelectedGuildName(guildId) {
+                const opts = guildSelect.options || guildSelect.children || [];
+                for (let i = 0; i < opts.length; i++) {
+                  const opt = opts[i];
+                  if (opt && opt.value === guildId) {
+                    const attrName = typeof opt.getAttribute === 'function' ? opt.getAttribute('data-guild-name') : null;
+                    if (attrName) return attrName;
+                  }
+                }
+                return '';
+              }
+
+              function renderLoadingState(guildId) {
+                const gName = getSelectedGuildName(guildId);
+                panelTitle.textContent = gName
+                  ? `載入 ${gName} (${guildId}) 設定中...`
+                  : `載入伺服器 (${guildId}) 設定中...`;
+                statusBadge.textContent = '載入中';
+                statusBadge.className = 'badge badge-neutral';
+                versionLabel.textContent = '';
+                failureBox.className = 'alert alert-error hidden';
+                failureBox.textContent = '';
+                appliedSummaryText.textContent = '載入中...';
+                channelSelect.innerHTML = '';
+                messageInput.value = '';
+                panel.classList.remove('hidden');
+              }
+
+              function renderReadFailureState(guildId, alertMessage) {
+                stopPolling();
+                isLoadingForm = false;
+                loadedGuildId = '';
+                const gName = getSelectedGuildName(guildId);
+                panelTitle.textContent = gName
+                  ? `${gName} (${guildId}) — 歡迎設定`
+                  : `伺服器 (${guildId}) — 歡迎設定`;
+                statusBadge.textContent = '暫時無法讀取設定';
+                statusBadge.className = 'badge badge-err';
+                versionLabel.textContent = '';
+                failureBox.className = 'alert alert-error hidden';
+                failureBox.textContent = '';
+                appliedSummaryText.textContent = '無法確認';
+                channelSelect.innerHTML = '';
+                messageInput.value = '';
+                panel.classList.remove('hidden');
+                updateControlsState();
+                showAlert('error', alertMessage);
+              }
+
               function updateControlsState() {
                 const readyForEdit = Boolean(currentGuildId) && loadedGuildId === currentGuildId && !isLoadingForm && !isSaving;
                 saveBtn.disabled = !readyForEdit;
@@ -470,7 +519,7 @@ public static class PortalPageRenderer
                     appliedSummaryText.textContent = `啟用中｜頻道：${chDisplay}｜訊息：「${ac.welcomeMessage}」（v${ac.version}，生效於 ${ac.updatedAtDisplay}）`;
                   }
                 } else {
-                  appliedSummaryText.textContent = '目前尚無已確認生效的設定';
+                  appliedSummaryText.textContent = '尚未設定（初次設定，設定完成並儲存後將交由 Bot 套用）';
                 }
 
                 if (populateForm) {
@@ -545,21 +594,28 @@ public static class PortalPageRenderer
                   }
 
                   if (!res.ok) {
-                    let errMsg = `讀取設定失敗（HTTP ${res.status}）`;
+                    let serverErr = '';
+                    let traceId = '';
                     try {
                       const errData = await res.json();
-                      if (errData && errData.error) errMsg = errData.error;
+                      if (errData && typeof errData.error === 'string') serverErr = errData.error;
+                      if (errData && typeof errData.traceId === 'string') traceId = errData.traceId;
                     } catch (_) {}
                     if (mySelectionVersion !== selectionVersion || myReqSeq !== latestRequestSeq || guildId !== currentGuildId) {
                       return;
                     }
-                    stopPolling();
-                    if (populateForm) {
-                      isLoadingForm = false;
-                      loadedGuildId = '';
+                    let errMsg;
+                    if ((res.status === 401 || res.status === 403) && serverErr) {
+                      errMsg = `暫時無法讀取設定：${serverErr}`;
+                    } else {
+                      const traceSuffix = traceId ? `（追蹤碼：${traceId}）` : '';
+                      errMsg = `暫時無法讀取設定，請點擊「重新讀取」重試。${traceSuffix}`;
                     }
-                    updateControlsState();
-                    showAlert('error', errMsg);
+                    if (populateForm) {
+                      renderReadFailureState(guildId, errMsg);
+                    } else {
+                      stopPolling();
+                    }
                     return;
                   }
 
@@ -586,13 +642,11 @@ public static class PortalPageRenderer
                   if (mySelectionVersion !== selectionVersion || myReqSeq !== latestRequestSeq || guildId !== currentGuildId) {
                     return;
                   }
-                  stopPolling();
                   if (populateForm) {
-                    isLoadingForm = false;
-                    loadedGuildId = '';
+                    renderReadFailureState(guildId, '暫時無法讀取設定，請點擊「重新讀取」重試。');
+                  } else {
+                    stopPolling();
                   }
-                  updateControlsState();
-                  showAlert('error', '讀取設定失敗，請重試。');
                 } finally {
                   if (activeFetchController === controller) {
                     activeFetchController = null;
@@ -617,23 +671,14 @@ public static class PortalPageRenderer
                   return;
                 }
 
-                panelTitle.textContent = `載入伺服器 (${currentGuildId}) 設定中...`;
-                statusBadge.textContent = '載入中';
-                statusBadge.className = 'badge badge-neutral';
-                versionLabel.textContent = '';
-                failureBox.className = 'alert alert-error hidden';
-                failureBox.textContent = '';
-                appliedSummaryText.textContent = '載入中...';
-                channelSelect.innerHTML = '';
-                messageInput.value = '';
-                panel.classList.remove('hidden');
-
+                renderLoadingState(currentGuildId);
                 loadGuildWelcome(currentGuildId, true);
               });
 
               reloadBtn.addEventListener('click', () => {
                 showAlert('', '');
                 if (currentGuildId && !isSaving) {
+                  renderLoadingState(currentGuildId);
                   loadGuildWelcome(currentGuildId, true);
                 }
               });

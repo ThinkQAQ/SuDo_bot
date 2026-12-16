@@ -1,12 +1,77 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
 using SuDoBot.Web.Configuration;
 using SuDoBot.Web.Models;
 
 namespace SuDoBot.Web.Services;
+
+public sealed class SupabaseUpstreamException : Exception
+{
+    public int UpstreamStatusCode { get; }
+    public string HttpMethodName { get; }
+    public string EndpointPath { get; }
+    public string? UpstreamErrorCode { get; }
+    public string RedactedSummary { get; }
+
+    public SupabaseUpstreamException(
+        int upstreamStatusCode,
+        string httpMethodName,
+        string endpointPath,
+        string? upstreamErrorCode,
+        string redactedSummary,
+        Exception? innerException = null)
+        : base(redactedSummary, innerException)
+    {
+        UpstreamStatusCode = upstreamStatusCode;
+        HttpMethodName = httpMethodName;
+        EndpointPath = endpointPath;
+        UpstreamErrorCode = upstreamErrorCode;
+        RedactedSummary = redactedSummary;
+    }
+}
+
+public static class DiagnosticRedactor
+{
+    private static readonly Regex OpaqueSupabaseKeyPattern = new(
+        @"sb_(?:secret|publishable)_[A-Za-z0-9_\-]+",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex JwtPattern = new(
+        @"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+",
+        RegexOptions.Compiled);
+
+    private static readonly Regex AuthHeaderValuePattern = new(
+        @"(?i)\b(Bearer|Bot)\s+[A-Za-z0-9_\-\.]+",
+        RegexOptions.Compiled);
+
+    public static string Sanitize(string? text, params string?[] knownSecrets)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        var sanitized = text;
+        foreach (var secret in knownSecrets)
+        {
+            var trimmed = secret?.Trim();
+            if (!string.IsNullOrEmpty(trimmed) && trimmed.Length >= 4)
+            {
+                sanitized = sanitized.Replace(trimmed, "[REDACTED]", StringComparison.Ordinal);
+            }
+        }
+
+        sanitized = OpaqueSupabaseKeyPattern.Replace(sanitized, "sb_[REDACTED]");
+        sanitized = JwtPattern.Replace(sanitized, "[REDACTED_JWT]");
+        sanitized = AuthHeaderValuePattern.Replace(sanitized, "$1 [REDACTED]");
+        return sanitized.Length > 320 ? $"{sanitized[..320]}..." : sanitized;
+    }
+}
 
 public interface IWelcomePersistenceBackend
 {
@@ -291,27 +356,106 @@ public sealed class SupabaseWelcomePersistenceBackend : IWelcomePersistenceBacke
                ?? throw new InvalidOperationException($"Supabase RPC {functionName} returned no rows.");
     }
 
+    public static string NormalizeBaseUrl(string rawUrl)
+    {
+        var cleaned = DotEnvConfigurationLoader.StripWrappingQuotes(rawUrl).TrimEnd('/');
+        if (cleaned.EndsWith("/rest/v1", StringComparison.OrdinalIgnoreCase))
+        {
+            cleaned = cleaned[..^"/rest/v1".Length].TrimEnd('/');
+        }
+
+        return cleaned;
+    }
+
+    public static bool IsOpaqueSupabaseApiKey(string apiKey)
+    {
+        var cleaned = DotEnvConfigurationLoader.StripWrappingQuotes(apiKey);
+        return cleaned.StartsWith("sb_", StringComparison.OrdinalIgnoreCase);
+    }
+
     private HttpRequestMessage CreateRequest(HttpMethod method, string relativePathAndQuery)
     {
-        var baseUrl = _options.Url.Trim().TrimEnd('/');
-        var key = _options.ServiceRoleKey.Trim();
+        var baseUrl = NormalizeBaseUrl(_options.Url);
+        var key = DotEnvConfigurationLoader.StripWrappingQuotes(_options.ServiceRoleKey);
         var req = new HttpRequestMessage(method, $"{baseUrl}{relativePathAndQuery}");
         req.Headers.TryAddWithoutValidation("apikey", key);
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        if (!IsOpaqueSupabaseApiKey(key))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        }
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         return req;
     }
 
     private async Task<HttpResponseMessage> SendRequiredAsync(HttpRequestMessage request, CancellationToken ct)
     {
-        var client = _httpClientFactory.CreateClient("SupabaseRest");
-        var resp = await client.SendAsync(request, ct);
+        var methodName = request.Method.Method;
+        var pathOnly = request.RequestUri?.AbsolutePath ?? "/rest/v1";
+        HttpResponseMessage resp;
+        try
+        {
+            var client = _httpClientFactory.CreateClient("SupabaseRest");
+            resp = await client.SendAsync(request, ct);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or UriFormatException)
+        {
+            var safeReason = DiagnosticRedactor.Sanitize(ex.Message, _options.ServiceRoleKey);
+            throw new SupabaseUpstreamException(
+                upstreamStatusCode: 0,
+                httpMethodName: methodName,
+                endpointPath: pathOnly,
+                upstreamErrorCode: "NETWORK_OR_TIMEOUT",
+                redactedSummary: $"Supabase connection failed for {methodName} {pathOnly}: {safeReason}",
+                innerException: ex);
+        }
+
         if (!resp.IsSuccessStatusCode)
         {
-            resp.Dispose();
-            throw new HttpRequestException(
-                $"Supabase REST request failed with HTTP {(int)resp.StatusCode} for {request.Method} {request.RequestUri?.AbsolutePath}.");
+            var statusCode = (int)resp.StatusCode;
+            string? upstreamCode = null;
+            string? upstreamMsg = null;
+            try
+            {
+                var rawErr = await resp.Content.ReadAsStringAsync(ct);
+                if (!string.IsNullOrWhiteSpace(rawErr))
+                {
+                    using var doc = JsonDocument.Parse(rawErr);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        if (doc.RootElement.TryGetProperty("code", out var cProp) && cProp.ValueKind == JsonValueKind.String)
+                        {
+                            upstreamCode = cProp.GetString();
+                        }
+                        if (doc.RootElement.TryGetProperty("message", out var mProp) && mProp.ValueKind == JsonValueKind.String)
+                        {
+                            upstreamMsg = mProp.GetString();
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore non-JSON upstream error body parsing failures
+            }
+            finally
+            {
+                resp.Dispose();
+            }
+
+            var safeCode = DiagnosticRedactor.Sanitize(upstreamCode, _options.ServiceRoleKey);
+            var safeMsg = DiagnosticRedactor.Sanitize(upstreamMsg, _options.ServiceRoleKey);
+            var detailSuffix = !string.IsNullOrEmpty(safeCode) || !string.IsNullOrEmpty(safeMsg)
+                ? $" (code={safeCode}, message={safeMsg})"
+                : string.Empty;
+
+            throw new SupabaseUpstreamException(
+                upstreamStatusCode: statusCode,
+                httpMethodName: methodName,
+                endpointPath: pathOnly,
+                upstreamErrorCode: string.IsNullOrEmpty(safeCode) ? null : safeCode,
+                redactedSummary: $"Supabase REST request failed with HTTP {statusCode} for {methodName} {pathOnly}{detailSuffix}.");
         }
+
         return resp;
     }
 

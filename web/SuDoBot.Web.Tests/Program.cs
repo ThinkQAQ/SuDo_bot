@@ -297,6 +297,7 @@ internal sealed class PortalTestSuite
         await RunTestAsync("Regression_SelectAThenB_LateAResponseIgnored_And_SaveDisabledWhileLoading", TestSelectAThenBOutOfOrderResponseRaceAsync);
         await RunTestAsync("SupabasePersistence_RestartRecovery_GuildIsolation_And_StaleBotProtection", TestSupabasePersistenceAndRestartRecoveryAsync);
         await RunTestAsync("Regression_InterleavedWrite_PreservesPendingVersion_And_UpdatesRemoveChannel", TestInterleavedWritePreservesPendingAndRemoveChannelAsync);
+        await RunTestAsync("WelcomeReadRecovery_SbSecretAuth_DependencyFailure_EmptyState_And_Redaction", TestWelcomeReadRecoveryAndSbSecretAuthAsync);
 
         Console.WriteLine($"Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -1577,6 +1578,691 @@ internal sealed class PortalTestSuite
         Assert(syncCheck.AuthoritativeApplied.Single(a => a.GuildId == "1001").RemoveChannelId == "1199", "Leave channel 1199 must be preserved and returned");
     }
 
+    private async Task TestWelcomeReadRecoveryAndSbSecretAuthAsync()
+    {
+        var sbSecretKey = "sb_" + "secret_" + new string('a', 12);
+        var clientSecret = "bbbbbbbbbbbb";
+        var sharedSecret = "aaaaaaaaaaaa";
+
+        var fakePostgRest = new InMemoryPostgRestHandler { ExpectedApiKey = sbSecretKey };
+        var sbHttpClient = new HttpClient(fakePostgRest);
+        var logCollector = new CollectingLoggerProvider();
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"sudobot_recovery_tests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        var time = new FakeTimeProvider();
+        var perms = new FakeDiscordPermissionState();
+        perms.InstalledGuilds["1001"] = ("Alpha Server", [new GuildChannelInfo { Id = "1101", Name = "welcome-a", CanSendWelcomeMessage = true }]);
+        perms.InstalledGuilds["3003"] = ("FirstTime Server", [new GuildChannelInfo { Id = "3301", Name = "general-new", CanSendWelcomeMessage = true }]);
+        perms.InstalledGuilds["9999"] = ("Unmanaged Server", [new GuildChannelInfo { Id = "9901", Name = "secret-ch", CanSendWelcomeMessage = true }]);
+        perms.UserManagedGuilds["admin-1"] = ["1001", "3003"];
+        perms.UserManagedGuilds["regular-user"] = [];
+
+        var overrides = new Dictionary<string, string?>
+        {
+            ["Discord:ClientId"] = "000000000000",
+            ["Discord:ClientSecret"] = clientSecret,
+            ["Discord:OwnerId"] = perms.OwnerUserId,
+            ["Discord:BotToken"] = "",
+            ["Supabase:Url"] = "\"https://supabase.test/rest/v1/\"",
+            ["Supabase:ServiceRoleKey"] = $"\"{sbSecretKey}\"",
+            ["Portal:SharedSecret"] = sharedSecret,
+            ["Portal:StateFilePath"] = Path.Combine(tempDir, "portal-state.json"),
+            ["Logging:LogLevel:Default"] = "Warning"
+        };
+
+        var app = PortalAppHost.BuildApp(
+            args: ["--urls", "http://127.0.0.1:0"],
+            configOverrides: overrides,
+            configureTestServices: services =>
+            {
+                services.AddLogging(lb => lb.AddProvider(logCollector));
+
+                services.RemoveAll<TimeProvider>();
+                services.AddSingleton<TimeProvider>(time);
+
+                services.RemoveAll<IDiscordPermissionService>();
+                services.AddSingleton(perms);
+                services.AddScoped<IDiscordPermissionService, FakeDiscordPermissionService>();
+
+                services.RemoveAll<IWelcomePersistenceBackend>();
+                services.AddSingleton<IWelcomePersistenceBackend>(sp =>
+                    new SupabaseWelcomePersistenceBackend(
+                        new SingleClientFactory(sbHttpClient),
+                        sp.GetRequiredService<IOptions<SupabaseOptions>>()));
+
+                services.AddAuthentication(options =>
+                {
+                    options.DefaultAuthenticateScheme = TestHeaderAuthHandler.SchemeName;
+                    options.DefaultChallengeScheme = TestHeaderAuthHandler.SchemeName;
+                })
+                .AddScheme<AuthenticationSchemeOptions, TestHeaderAuthHandler>(TestHeaderAuthHandler.SchemeName, _ => { });
+            },
+            loadDotEnv: false);
+
+        await app.StartAsync();
+        try
+        {
+            var baseUrl = app.Services.GetRequiredService<IServer>()
+                .Features.Get<IServerAddressesFeature>()!
+                .Addresses.First();
+
+            var cookieContainer = new CookieContainer();
+            using var http = new HttpClient(new HttpClientHandler
+            {
+                UseCookies = true,
+                CookieContainer = cookieContainer,
+                AllowAutoRedirect = false
+            })
+            {
+                BaseAddress = new Uri(baseUrl)
+            };
+
+            // 1. Seed Guild 1001 with existing config via Bot sync, while Guild 3003 remains unconfigured (first-time empty state!)
+            using (var syncReq = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/sync"))
+            {
+                syncReq.Headers.Add(PortalAppHost.BotSecretHeaderName, sharedSecret);
+                syncReq.Content = JsonContent.Create(new BotSyncRequest
+                {
+                    IsConnected = true,
+                    BotTag = "SuDo_bot#0001",
+                    Guilds =
+                    [
+                        new BotGuildSnapshot
+                        {
+                            Id = "1001",
+                            Name = "Alpha Server",
+                            MemberCount = 25,
+                            Channels = [new GuildChannelInfo { Id = "1101", Name = "welcome-a", CanSendWelcomeMessage = true }],
+                            ActiveWelcome = new InitialWelcomeSeed
+                            {
+                                Enabled = true,
+                                ChannelId = "1101",
+                                WelcomeMessage = "Existing Alpha {user}!",
+                                AppliedVersion = 1
+                            }
+                        },
+                        new BotGuildSnapshot
+                        {
+                            Id = "3003",
+                            Name = "FirstTime Server",
+                            MemberCount = 10,
+                            Channels = [new GuildChannelInfo { Id = "3301", Name = "general-new", CanSendWelcomeMessage = true }],
+                            ActiveWelcome = null
+                        }
+                    ]
+                });
+                using var syncResp = await http.SendAsync(syncReq);
+                Assert(syncResp.StatusCode == HttpStatusCode.OK, $"Bot sync with sb_secret_ key must succeed (got {(int)syncResp.StatusCode})");
+            }
+            Assert(fakePostgRest.SawAuthorizationHeaderCount == 0, "Opaque sb_secret_ requests must NOT send Authorization: Bearer header");
+
+            // 2. Verify unauthorized & non-admin users are still rejected (401 / 403)
+            using (var unauthResp = await http.GetAsync("/api/guilds/1001/welcome"))
+            {
+                Assert(unauthResp.StatusCode == HttpStatusCode.Unauthorized, "Unauthenticated welcome read rejected with 401");
+            }
+            using (var regReq = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/welcome"))
+            {
+                regReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, "regular-user");
+                using var regResp = await http.SendAsync(regReq);
+                Assert(regResp.StatusCode == HttpStatusCode.Forbidden, "Regular non-admin user rejected with 403");
+            }
+            using (var crossReq = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/9999/welcome"))
+            {
+                crossReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, "admin-1");
+                using var crossResp = await http.SendAsync(crossReq);
+                Assert(crossResp.StatusCode == HttpStatusCode.Forbidden, "Admin querying unmanaged server rejected with 403");
+            }
+
+            // 3. Fetch server portal HTML + CSRF cookie for admin-1
+            string pageHtml;
+            string csrfToken;
+            string cookieHeader;
+            using (var pageReq = new HttpRequestMessage(HttpMethod.Get, "/"))
+            {
+                pageReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, "admin-1");
+                using var pageResp = await http.SendAsync(pageReq);
+                Assert(pageResp.StatusCode == HttpStatusCode.OK, "Admin server portal renders 200 OK");
+                pageHtml = await pageResp.Content.ReadAsStringAsync();
+                var m = Regex.Match(pageHtml, """<meta\s+name="csrf-token"\s+content="([^"]+)"\s*/>""");
+                Assert(m.Success, "CSRF meta token rendered");
+                csrfToken = WebUtility.HtmlDecode(m.Groups[1].Value);
+                cookieHeader = cookieContainer.GetCookieHeader(new Uri(baseUrl));
+            }
+
+            // 4. Inject upstream Supabase failure (deliberately echoing secret strings in upstream body to test redaction!)
+            fakePostgRest.FaultInjector = _ => new HttpResponseMessage(HttpStatusCode.Unauthorized)
+            {
+                Content = new StringContent(
+                    JsonSerializer.Serialize(new
+                    {
+                        code = "PGRST301",
+                        message = $"JWSError JWSInvalidCompact for Bearer {sbSecretKey} and secret {sharedSecret}"
+                    }),
+                    Encoding.UTF8,
+                    "application/json")
+            };
+
+            using (var failReq = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/welcome"))
+            {
+                failReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, "admin-1");
+                using var failResp = await http.SendAsync(failReq);
+                Assert(failResp.StatusCode == HttpStatusCode.ServiceUnavailable, $"Upstream failure returns controlled 503 (got {(int)failResp.StatusCode})");
+                var failBody = await failResp.Content.ReadAsStringAsync();
+                Assert(failBody.Contains("暫時無法讀取設定", StringComparison.Ordinal), "Error response contains 暫時無法讀取設定");
+                Assert(!failBody.Contains(sbSecretKey, StringComparison.Ordinal), "Error response must NOT leak sb_secret_ key");
+                Assert(!failBody.Contains(sharedSecret, StringComparison.Ordinal), "Error response must NOT leak shared secret");
+                Assert(!failBody.Contains(clientSecret, StringComparison.Ordinal), "Error response must NOT leak client secret");
+            }
+
+            var allLogs = string.Join("\n", logCollector.Entries);
+            Assert(allLogs.Contains("UpstreamStatus=401", StringComparison.Ordinal), "Logs record upstream HTTP status 401");
+            Assert(allLogs.Contains("PGRST301", StringComparison.Ordinal), "Logs record upstream PostgREST code PGRST301");
+            Assert(!allLogs.Contains(sbSecretKey, StringComparison.Ordinal), "Runtime logs must redact sb_secret_ key");
+            Assert(!allLogs.Contains(sharedSecret, StringComparison.Ordinal), "Runtime logs must redact shared secret");
+            Assert(!allLogs.Contains(clientSecret, StringComparison.Ordinal), "Runtime logs must redact client secret");
+
+            // 5. Execute unmodified production frontend JS via Node:
+            //    (a) While FaultInjector is active -> exits loading state, displays 暫時無法讀取設定 & 無法確認, disables save, enables reload
+            //    (b) Also verifies raw HTTP 500 response leaves loading state identically
+            //    (c) Restores Supabase dependency (via test control header) -> reload succeeds on 1001, and first-time empty state 3003 saves & applies!
+            fakePostgRest.FaultInjector = req =>
+            {
+                if (fakePostgRest.SimulateRecovered)
+                {
+                    return null;
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                {
+                    Content = new StringContent("""{"code":"57P03","message":"cannot connect now"}""", Encoding.UTF8, "application/json")
+                };
+            };
+
+            var scriptMatch = Regex.Match(pageHtml, "<script>([\\s\\S]*?)</script>", RegexOptions.IgnoreCase);
+            Assert(scriptMatch.Success, "Server portal script block exists");
+            var portalScript = scriptMatch.Groups[1].Value;
+
+            var nodeScript = $$"""
+                const baseUrl = {{JsonSerializer.Serialize(baseUrl.TrimEnd('/'))}};
+                const csrfTokenValue = {{JsonSerializer.Serialize(csrfToken)}};
+                const cookieHeader = {{JsonSerializer.Serialize(cookieHeader)}};
+
+                class MockElement {
+                  constructor(tagName, id = '') {
+                    this.tagName = tagName.toUpperCase();
+                    this.id = id;
+                    this.className = '';
+                    this.textContent = '';
+                    this._innerHTML = '';
+                    this._value = '';
+                    this.disabled = false;
+                    this.checked = false;
+                    this.style = {};
+                    this.children = [];
+                    this._attrs = new Map();
+                    this._listeners = new Map();
+                    this.classList = {
+                      add: (...cls) => {
+                        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+                        for (const c of cls) set.add(c);
+                        this.className = [...set].join(' ');
+                      },
+                      remove: (...cls) => {
+                        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+                        for (const c of cls) set.delete(c);
+                        this.className = [...set].join(' ');
+                      },
+                      contains: (c) => this.className.split(/\s+/).filter(Boolean).includes(c)
+                    };
+                  }
+                  get innerHTML() { return this._innerHTML; }
+                  set innerHTML(v) {
+                    this._innerHTML = String(v);
+                    if (v === '') {
+                      this.children = [];
+                      if (this.tagName === 'SELECT') this._value = '';
+                    }
+                  }
+                  get value() { return this._value; }
+                  set value(v) { this._value = String(v ?? ''); }
+                  appendChild(child) {
+                    this.children.push(child);
+                    if (this.tagName === 'SELECT' && this.children.length === 1 && this._value === '') {
+                      this._value = child.value;
+                    }
+                    return child;
+                  }
+                  setAttribute(k, v) { this._attrs.set(k, String(v)); }
+                  getAttribute(k) { return this._attrs.get(k) ?? null; }
+                  addEventListener(type, fn) {
+                    if (!this._listeners.has(type)) this._listeners.set(type, []);
+                    this._listeners.get(type).push(fn);
+                  }
+                  async dispatchAsync(type) {
+                    const list = this._listeners.get(type) || [];
+                    const ev = { type, preventDefault() {} };
+                    for (const fn of list) {
+                      await fn(ev);
+                    }
+                  }
+                }
+
+                const elements = new Map();
+                function reg(tag, id, init) {
+                  const el = new MockElement(tag, id);
+                  if (init) init(el);
+                  elements.set(id, el);
+                  return el;
+                }
+
+                const guildSelect = reg('select', 'guild-select', el => {
+                  const o0 = new MockElement('option'); o0.value = ''; el.appendChild(o0);
+                  const oA = new MockElement('option'); oA.value = '1001'; oA.setAttribute('data-guild-name', 'Alpha Server'); el.appendChild(oA);
+                  const oC = new MockElement('option'); oC.value = '3003'; oC.setAttribute('data-guild-name', 'FirstTime Server'); el.appendChild(oC);
+                  el.value = '';
+                });
+                const panel = reg('section', 'guild-settings-panel', el => { el.className = 'card hidden'; });
+                const panelTitle = reg('h2', 'panel-guild-title');
+                const statusBadge = reg('span', 'apply-status-badge');
+                const versionLabel = reg('span', 'apply-version-label');
+                const uiAlert = reg('div', 'ui-alert', el => { el.className = 'alert hidden'; });
+                const failureBox = reg('div', 'failure-box', el => { el.className = 'alert alert-error hidden'; });
+                const appliedSummaryText = reg('span', 'applied-summary-text');
+                const enabledTrue = reg('input', 'enabled-true', el => { el.checked = true; });
+                const enabledFalse = reg('input', 'enabled-false', el => { el.checked = false; });
+                const welcomeFields = reg('div', 'welcome-fields');
+                const channelSelect = reg('select', 'channel-select');
+                const messageInput = reg('textarea', 'welcome-message');
+                const form = reg('form', 'welcome-form');
+                const saveBtn = reg('button', 'save-welcome-btn', el => { el.disabled = true; });
+                const reloadBtn = reg('button', 'reload-guild-btn');
+
+                const csrfMeta = new MockElement('meta');
+                csrfMeta.setAttribute('content', csrfTokenValue);
+
+                globalThis.document = {
+                  getElementById(id) { return elements.get(id) ?? null; },
+                  querySelector(sel) { return sel === 'meta[name="csrf-token"]' ? csrfMeta : null; },
+                  createElement(tag) { return new MockElement(tag); }
+                };
+
+                const realSetInterval = globalThis.setInterval;
+                globalThis.setInterval = (fn, ms) => {
+                  const t = realSetInterval(fn, ms);
+                  if (t && typeof t.unref === 'function') t.unref();
+                  return t;
+                };
+
+                let forceRaw500 = false;
+                const putCalls = [];
+                const realFetch = globalThis.fetch;
+                globalThis.fetch = async function (input, init = {}) {
+                  const relUrl = String(input);
+                  const method = (init.method || 'GET').toUpperCase();
+                  if (method === 'PUT') {
+                    putCalls.push({ url: relUrl, body: JSON.parse(init.body) });
+                  }
+                  if (forceRaw500 && method === 'GET') {
+                    return {
+                      ok: false,
+                      status: 500,
+                      async json() { throw new SyntaxError('Unexpected token < in JSON'); }
+                    };
+                  }
+                  const headers = Object.assign({}, init.headers || {}, {
+                    'X-Test-User-Id': 'admin-1',
+                    'Cookie': cookieHeader
+                  });
+                  return await realFetch(baseUrl + relUrl, {
+                    method,
+                    headers,
+                    body: init.body,
+                    signal: init.signal
+                  });
+                };
+
+                {{portalScript}}
+
+                async function flush() {
+                  for (let i = 0; i < 12; i++) {
+                    await new Promise(r => setTimeout(r, 5));
+                  }
+                }
+                function assert(cond, msg) {
+                  if (!cond) {
+                    console.error('RECOVERY_UI_FAIL: ' + msg);
+                    process.exit(1);
+                  }
+                }
+
+                // Step A: Select Guild 1001 while backend persistence dependency fails (503)
+                guildSelect.value = '1001';
+                await guildSelect.dispatchAsync('change');
+                await flush();
+
+                assert(!panelTitle.textContent.includes('載入'), `Title must exit loading state on 503, got: ${panelTitle.textContent}`);
+                assert(panelTitle.textContent.includes('Alpha Server (1001)'), `Title should identify Alpha Server, got: ${panelTitle.textContent}`);
+                assert(statusBadge.textContent === '暫時無法讀取設定', `Status badge must show 暫時無法讀取設定, got: ${statusBadge.textContent}`);
+                assert(appliedSummaryText.textContent === '無法確認', `Applied summary must show 無法確認, got: ${appliedSummaryText.textContent}`);
+                assert(uiAlert.textContent.includes('暫時無法讀取設定'), `Alert must show 暫時無法讀取設定, got: ${uiAlert.textContent}`);
+                assert(saveBtn.disabled === true, 'Save button must remain disabled on read failure');
+                assert(reloadBtn.disabled === false, 'Reload button must be enabled on read failure');
+                await form.dispatchAsync('submit');
+                assert(putCalls.length === 0, 'Save submit during read-failure state must be blocked');
+
+                // Step B: Also verify raw non-JSON HTTP 500 gateway error exits loading state cleanly
+                forceRaw500 = true;
+                await reloadBtn.dispatchAsync('click');
+                await flush();
+                assert(!panelTitle.textContent.includes('載入'), `Title must exit loading state on raw 500, got: ${panelTitle.textContent}`);
+                assert(statusBadge.textContent === '暫時無法讀取設定', `Status badge on raw 500: ${statusBadge.textContent}`);
+                assert(appliedSummaryText.textContent === '無法確認', `Applied summary on raw 500: ${appliedSummaryText.textContent}`);
+                assert(saveBtn.disabled === true, 'Save disabled on raw 500');
+                forceRaw500 = false;
+
+                console.log('PHASE_FAILURE_VERIFIED');
+                process.exit(0);
+                """;
+
+            var psi1 = new ProcessStartInfo("node", "--input-type=module -")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            using (var node1 = Process.Start(psi1)!)
+            {
+                await node1.StandardInput.WriteAsync(nodeScript);
+                node1.StandardInput.Close();
+                var out1 = await node1.StandardOutput.ReadToEndAsync();
+                var err1 = await node1.StandardError.ReadToEndAsync();
+                await node1.WaitForExitAsync();
+                Assert(node1.ExitCode == 0 && out1.Contains("PHASE_FAILURE_VERIFIED", StringComparison.Ordinal),
+                    $"Frontend failure-state test failed (exit={node1.ExitCode}): {err1} {out1}");
+            }
+
+            // 6. Now restore Supabase dependency and verify BOTH existing guild reload AND first-time empty guild save + Bot ACK!
+            fakePostgRest.SimulateRecovered = true;
+
+            var nodeRecoveryScript = $$"""
+                const baseUrl = {{JsonSerializer.Serialize(baseUrl.TrimEnd('/'))}};
+                const csrfTokenValue = {{JsonSerializer.Serialize(csrfToken)}};
+                const cookieHeader = {{JsonSerializer.Serialize(cookieHeader)}};
+                const sharedSecret = {{JsonSerializer.Serialize(sharedSecret)}};
+
+                class MockElement {
+                  constructor(tagName, id = '') {
+                    this.tagName = tagName.toUpperCase();
+                    this.id = id;
+                    this.className = '';
+                    this.textContent = '';
+                    this._innerHTML = '';
+                    this._value = '';
+                    this.disabled = false;
+                    this.checked = false;
+                    this.style = {};
+                    this.children = [];
+                    this._attrs = new Map();
+                    this._listeners = new Map();
+                    this.classList = {
+                      add: (...cls) => {
+                        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+                        for (const c of cls) set.add(c);
+                        this.className = [...set].join(' ');
+                      },
+                      remove: (...cls) => {
+                        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+                        for (const c of cls) set.delete(c);
+                        this.className = [...set].join(' ');
+                      },
+                      contains: (c) => this.className.split(/\s+/).filter(Boolean).includes(c)
+                    };
+                  }
+                  get innerHTML() { return this._innerHTML; }
+                  set innerHTML(v) {
+                    this._innerHTML = String(v);
+                    if (v === '') {
+                      this.children = [];
+                      if (this.tagName === 'SELECT') this._value = '';
+                    }
+                  }
+                  get value() { return this._value; }
+                  set value(v) { this._value = String(v ?? ''); }
+                  appendChild(child) {
+                    this.children.push(child);
+                    if (this.tagName === 'SELECT' && this.children.length === 1 && this._value === '') {
+                      this._value = child.value;
+                    }
+                    return child;
+                  }
+                  setAttribute(k, v) { this._attrs.set(k, String(v)); }
+                  getAttribute(k) { return this._attrs.get(k) ?? null; }
+                  addEventListener(type, fn) {
+                    if (!this._listeners.has(type)) this._listeners.set(type, []);
+                    this._listeners.get(type).push(fn);
+                  }
+                  async dispatchAsync(type) {
+                    const list = this._listeners.get(type) || [];
+                    const ev = { type, preventDefault() {} };
+                    for (const fn of list) {
+                      await fn(ev);
+                    }
+                  }
+                }
+
+                const elements = new Map();
+                function reg(tag, id, init) {
+                  const el = new MockElement(tag, id);
+                  if (init) init(el);
+                  elements.set(id, el);
+                  return el;
+                }
+
+                const guildSelect = reg('select', 'guild-select', el => {
+                  const o0 = new MockElement('option'); o0.value = ''; el.appendChild(o0);
+                  const oA = new MockElement('option'); oA.value = '1001'; oA.setAttribute('data-guild-name', 'Alpha Server'); el.appendChild(oA);
+                  const oC = new MockElement('option'); oC.value = '3003'; oC.setAttribute('data-guild-name', 'FirstTime Server'); el.appendChild(oC);
+                  el.value = '';
+                });
+                const panel = reg('section', 'guild-settings-panel', el => { el.className = 'card hidden'; });
+                const panelTitle = reg('h2', 'panel-guild-title');
+                const statusBadge = reg('span', 'apply-status-badge');
+                const versionLabel = reg('span', 'apply-version-label');
+                const uiAlert = reg('div', 'ui-alert', el => { el.className = 'alert hidden'; });
+                const failureBox = reg('div', 'failure-box', el => { el.className = 'alert alert-error hidden'; });
+                const appliedSummaryText = reg('span', 'applied-summary-text');
+                const enabledTrue = reg('input', 'enabled-true', el => { el.checked = true; });
+                const enabledFalse = reg('input', 'enabled-false', el => { el.checked = false; });
+                const welcomeFields = reg('div', 'welcome-fields');
+                const channelSelect = reg('select', 'channel-select');
+                const messageInput = reg('textarea', 'welcome-message');
+                const form = reg('form', 'welcome-form');
+                const saveBtn = reg('button', 'save-welcome-btn', el => { el.disabled = true; });
+                const reloadBtn = reg('button', 'reload-guild-btn');
+
+                const csrfMeta = new MockElement('meta');
+                csrfMeta.setAttribute('content', csrfTokenValue);
+
+                globalThis.document = {
+                  getElementById(id) { return elements.get(id) ?? null; },
+                  querySelector(sel) { return sel === 'meta[name="csrf-token"]' ? csrfMeta : null; },
+                  createElement(tag) { return new MockElement(tag); }
+                };
+
+                const realSetInterval = globalThis.setInterval;
+                globalThis.setInterval = (fn, ms) => {
+                  const t = realSetInterval(fn, ms);
+                  if (t && typeof t.unref === 'function') t.unref();
+                  return t;
+                };
+
+                let failNextGetOnce = true;
+                const realFetch = globalThis.fetch;
+                globalThis.fetch = async function (input, init = {}) {
+                  const relUrl = String(input);
+                  const method = (init.method || 'GET').toUpperCase();
+                  if (failNextGetOnce && method === 'GET') {
+                    failNextGetOnce = false;
+                    return {
+                      ok: false,
+                      status: 503,
+                      async json() { return { error: '暫時無法讀取設定', traceId: 'trace-123' }; }
+                    };
+                  }
+                  const headers = Object.assign({}, init.headers || {}, {
+                    'X-Test-User-Id': 'admin-1',
+                    'Cookie': cookieHeader
+                  });
+                  return await realFetch(baseUrl + relUrl, {
+                    method,
+                    headers,
+                    body: init.body,
+                    signal: init.signal
+                  });
+                };
+
+                {{portalScript}}
+
+                async function flush() {
+                  for (let i = 0; i < 12; i++) {
+                    await new Promise(r => setTimeout(r, 5));
+                  }
+                }
+                function assert(cond, msg) {
+                  if (!cond) {
+                    console.error('RECOVERY_FLOW_FAIL: ' + msg);
+                    process.exit(1);
+                  }
+                }
+
+                // 1) Initial read fails -> click Reload after recovery -> loads existing Guild 1001 cleanly!
+                guildSelect.value = '1001';
+                await guildSelect.dispatchAsync('change');
+                await flush();
+                assert(saveBtn.disabled === true && appliedSummaryText.textContent === '無法確認', 'Initial failure state active');
+
+                await reloadBtn.dispatchAsync('click');
+                await flush();
+                assert(saveBtn.disabled === false, 'Save button enabled after dependency recovery + Reload');
+                assert(statusBadge.textContent === '已套用', `Expected 已套用 on Guild 1001, got ${statusBadge.textContent}`);
+                assert(messageInput.value === 'Existing Alpha {user}!', `Expected existing message, got ${messageInput.value}`);
+
+                // 2) Switch to First-Time Empty Guild 3003 -> displays configurable empty state, saves, Bot ACKs -> shows 已套用!
+                guildSelect.value = '3003';
+                await guildSelect.dispatchAsync('change');
+                await flush();
+                assert(statusBadge.textContent === '尚未設定', `Expected 尚未設定 on empty Guild 3003, got ${statusBadge.textContent}`);
+                assert(appliedSummaryText.textContent.includes('尚未設定'), `Expected empty summary on Guild 3003, got ${appliedSummaryText.textContent}`);
+                assert(saveBtn.disabled === false, 'First-time empty guild must allow editing and saving');
+
+                channelSelect.value = '3301';
+                messageInput.value = 'First-time {user} at {server}!';
+                await form.dispatchAsync('submit');
+                await flush();
+                assert(statusBadge.textContent === '等待套用', `Expected 等待套用 after save, got ${statusBadge.textContent}`);
+
+                // Simulate Bot ACKing v1 on Guild 3003, then reload to confirm active state reflects v1!
+                const ackRes = await realFetch(baseUrl + '/internal/bot/ack', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'X-Bot-Shared-Secret': sharedSecret
+                  },
+                  body: JSON.stringify({ guildId: '3003', version: 1, success: true })
+                });
+                assert(ackRes.status === 200, 'Bot ACK for Guild 3003 v1 succeeded');
+
+                await reloadBtn.dispatchAsync('click');
+                await flush();
+                assert(statusBadge.textContent === '已套用', `Expected 已套用 after Bot ACK, got ${statusBadge.textContent}`);
+                assert(appliedSummaryText.textContent.includes('First-time {user} at {server}!'), `Applied summary must display newly active message, got ${appliedSummaryText.textContent}`);
+
+                console.log('PHASE_RECOVERY_AND_EMPTY_VERIFIED');
+                process.exit(0);
+                """;
+
+            var psi2 = new ProcessStartInfo("node", "--input-type=module -")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            using (var node2 = Process.Start(psi2)!)
+            {
+                await node2.StandardInput.WriteAsync(nodeRecoveryScript);
+                node2.StandardInput.Close();
+                var out2 = await node2.StandardOutput.ReadToEndAsync();
+                var err2 = await node2.StandardError.ReadToEndAsync();
+                await node2.WaitForExitAsync();
+                Assert(node2.ExitCode == 0 && out2.Contains("PHASE_RECOVERY_AND_EMPTY_VERIFIED", StringComparison.Ordinal),
+                    $"Frontend recovery & empty-state test failed (exit={node2.ExitCode}): {err2} {out2}");
+            }
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { /* ignore */ }
+            }
+        }
+    }
+
+    private sealed class CollectingLoggerProvider : ILoggerProvider
+    {
+        private readonly object _lock = new();
+        private readonly List<string> _entries = [];
+
+        public IReadOnlyList<string> Entries
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _entries.ToList();
+                }
+            }
+        }
+
+        public ILogger CreateLogger(string categoryName) => new EntryLogger(categoryName, this);
+
+        public void Dispose() { }
+
+        private void Add(string line)
+        {
+            lock (_lock)
+            {
+                _entries.Add(line);
+            }
+        }
+
+        private sealed class EntryLogger(string category, CollectingLoggerProvider owner) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                if (!IsEnabled(logLevel)) return;
+                var msg = formatter(state, exception);
+                var exPart = exception is null ? string.Empty : $" | EX: {exception}";
+                owner.Add($"[{logLevel}] {category}: {msg}{exPart}");
+            }
+        }
+    }
+
     private sealed class InMemoryPostgRestHandler : HttpMessageHandler
     {
         private readonly object _gate = new();
@@ -1584,6 +2270,10 @@ internal sealed class PortalTestSuite
         private readonly List<JsonElement> _failureRows = [];
 
         public int RawWelcomeTableUpsertCount { get; private set; }
+        public int SawAuthorizationHeaderCount { get; private set; }
+        public string ExpectedApiKey { get; set; } = "dddddddddddd";
+        public Func<HttpRequestMessage, HttpResponseMessage?>? FaultInjector { get; set; }
+        public bool SimulateRecovered { get; set; }
 
         private sealed class MutableRow
         {
@@ -1618,9 +2308,43 @@ internal sealed class PortalTestSuite
             var uri = request.RequestUri!;
             var path = uri.AbsolutePath;
 
-            if (!request.Headers.Contains("apikey") || request.Headers.Authorization?.Scheme != "Bearer")
+            if (!request.Headers.TryGetValues("apikey", out var apiKeyVals))
             {
-                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                return JsonResponse(HttpStatusCode.Unauthorized, """{"code":"PGRST301","message":"No API key found in request"}""");
+            }
+
+            var providedApiKey = apiKeyVals.FirstOrDefault() ?? string.Empty;
+            if (!string.Equals(providedApiKey, ExpectedApiKey, StringComparison.Ordinal))
+            {
+                return JsonResponse(HttpStatusCode.Unauthorized, """{"code":"PGRST301","message":"Invalid API key"}""");
+            }
+
+            if (request.Headers.Authorization is not null)
+            {
+                SawAuthorizationHeaderCount++;
+            }
+
+            if (ExpectedApiKey.StartsWith("sb_", StringComparison.OrdinalIgnoreCase))
+            {
+                // Real Supabase API Gateway rule: opaque sb_secret_ keys are NOT JWTs; passing them in Authorization: Bearer fails with 401!
+                if (request.Headers.Authorization is not null)
+                {
+                    return JsonResponse(HttpStatusCode.Unauthorized, """{"code":"PGRST301","message":"JWSError JWSInvalidCompact"}""");
+                }
+            }
+            else if (request.Headers.Authorization?.Scheme != "Bearer" ||
+                     !string.Equals(request.Headers.Authorization.Parameter, ExpectedApiKey, StringComparison.Ordinal))
+            {
+                return JsonResponse(HttpStatusCode.Unauthorized, """{"code":"PGRST301","message":"Missing or invalid Bearer JWT"}""");
+            }
+
+            if (FaultInjector is not null)
+            {
+                var injected = FaultInjector(request);
+                if (injected is not null)
+                {
+                    return injected;
+                }
             }
 
             if (path == "/rest/v1/welcome_guild_settings")

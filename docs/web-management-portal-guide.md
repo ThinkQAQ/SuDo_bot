@@ -140,8 +140,20 @@ PORTAL_SYNC_INTERVAL_SECONDS=5
 | `OWNER_ID` | 必填 | 必填 | Bot 擁有者 Discord 帳號 ID |
 | `PORTAL_SHARED_SECRET` | 必填 | 必填 | Web 與 Bot 內部同步 API 共用密鑰（兩邊須一致） |
 | `PORTAL_API_URL` | - | 必填 | C# 管理頁公開網址（例如 `https://<portal>.onrender.com`） |
-| `SUPABASE_URL` | 必填 | 必填 | Supabase 專案網址（`https://<project-ref>.supabase.co`） |
-| `SUPABASE_SERVICE_ROLE_KEY` | 必填 | 必填 | Supabase Service Role Key（僅放伺服器端環境變數） |
+| `SUPABASE_URL` | 必填 | 必填 | Supabase 專案網址（`https://<project-ref>.supabase.co`，兩服務須指向同一環境專案） |
+| `SUPABASE_SERVICE_ROLE_KEY` | 必填 | 必填 | Supabase 後端密鑰（同時支援新版 `sb_secret_*` Secret Key 與舊版 `service_role` JWT；亦可設於別名 `SUPABASE_SECRET_KEY`） |
+
+### 4.2.3 Northflank／雲端環境歡迎設定讀取排查與驗證要點
+
+1. **Supabase 新版 `sb_secret_*` 金鑰與 Data API 標頭規範**：
+   - 新版 `sb_secret_*` 金鑰並非 JWT，對 PostgREST（`/rest/v1/*`）發送請求時**只能放入 `apikey` 標頭**；若同時放入 `Authorization: Bearer ...`，Supabase Data API 會因嘗試解析 JWT 而回傳 `HTTP 401`（`PGRST301 / JWSError JWSInvalidCompact`）。
+   - `SupabaseWelcomePersistenceBackend`（C#）與 `SupabaseWelcomeClient`（Python）已自動依金鑰字首分流：`sb_*` 金鑰僅送出 `apikey` 標頭，舊版 JWT 金鑰則保留 `apikey` 與 `Authorization: Bearer` 雙標頭，並自動去除環境變數誤帶的首尾引號或尾端 `/rest/v1`。
+2. **確認資料表、序列與 RPC 權限生效**：
+   - 於目標測試 Supabase 專案的 **SQL Editor** 執行最新版 [`supabase/migrations/001_welcome_portal_persistence.sql`](../supabase/migrations/001_welcome_portal_persistence.sql)，確認 `welcome_guild_settings`、`welcome_apply_failures` 資料表、Identity 序列及 5 個原子 RPC 函式皆已對 `service_role` 明確授予權限，並撤銷 `anon`／`authenticated` 直接存取。
+3. **Runtime Logs 追蹤與敏感資訊遮蔽**：
+   - 當 `GET /api/guilds/{guildId}/welcome` 或 `PUT /api/guilds/{guildId}/welcome` 發生上游依賴錯誤時，管理頁會離開載入狀態、顯示「暫時無法讀取設定」（附帶 `追蹤碼`）、將目前生效設定標示為「無法確認」並停用儲存。
+   - 可於 Northflank `sudo-portal` **Runtime Logs** 以該 `TraceId` 對照 `UpstreamMethod`、`UpstreamPath`、`UpstreamStatus` 與 `UpstreamCode`（所有金鑰與憑證均自動遮蔽為 `[REDACTED]`），修復後點擊「重新讀取」即可恢復編輯。
+   - 若需回滾資料庫權限調整，可重新執行前一版已驗證的 SQL 遷移檔並將 `sudo-portal`／`sudo-bot` 切回前一個通過 CI 的部署 SHA。
 
 ### 4.3 啟動網頁端與 Bot
 
