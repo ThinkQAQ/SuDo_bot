@@ -17,8 +17,29 @@ Render 建立新服務時的首次部署須另行確認。此流程直接接既�
 - 以已安裝版本進行套件稽核。Git 來源的 `youtube-dl` 鎖定提交，列入稽核排除報告。PyPI 公告掃描未涵蓋該套件，更新 Git 提交時須另外核對上游。其他執行套件仍以嚴格模式檢查。
 - Gitleaks 掃描 Git 歷史，Semgrep 在 Python 3.11 執行並上傳 SARIF。掃描發現供審查。
 - C# 專案存在時執行 .NET 10 建置、NuGet 稽核及對應測試。管理頁整合測試應跨平台啟動 Release DLL。
+- Docker 映像驗證（`docker` job）：建置根目錄 Python 3.11 Bot 映像（`Dockerfile`）與 C# 管理頁映像（`web/Dockerfile`），並啟動 Bot 容器確認 `.env` 與本機髒資料未封裝進映像、啟動範本與資源完整且 HTTP 健康檢查可回應。
 
-每週一台北時間 02:17 重跑檢查。設定 GitHub repository variable `BOT_HEALTH_URL` 後，可探測 Render 上既有 Bot 的 HTTPS 根網址。HTTP 回應用來檢查 Web 程序，Discord Gateway 連線從 Bot 實際回應或心跳判斷。
+每週一台北時間 02:17 重跑檢查。設定 GitHub repository variable `BOT_HEALTH_URL` 後，可探測 Render 上既有 Bot 的 HTTPS 根網址（正式切換至 Northflank 前維持對應 Render）。若 Bot 於 Northflank 未對外開放 HTTP 連接埠，改以平台 Runtime Logs、管理頁「已連線」心跳與 Discord 測試伺服器實際指令回應判斷運行狀態。
+
+## Northflank 雙服務部署與驗收流程
+
+將 Python Discord Bot 與 C# 管理頁部署為同一個 Northflank 專案內的兩個服務（Sandbox 先行驗收，正式切換另行安排）：
+
+1. **Python Discord Bot 服務（`sudo-bot`）**：
+   - **Build Context / Dockerfile**：專案根目錄 `/` 與 `/Dockerfile`（Python 3.11、`requirements.txt`、啟動指令 `python main.py`；`.dockerignore` 排除 `.env`、`venv/`、`web/` 與本機 `json/*.json` 使用者狀態，保留 `json/templates/` 與 `json/item.json`）。
+   - **執行實例與網路**：固定 **1 個實例** 維持單一 Discord Gateway 連線；**無須公開 HTTP 連接埠**，改以容器內 `HEALTHCHECK`（探測 `127.0.0.1:$PORT/`）或平台內部健康檢查監控程序。
+2. **C# 管理頁服務（`sudo-portal`）**：
+   - **Build Context / Dockerfile**：沿用 `web/Dockerfile`，以 `web` 為建置 context，對外公開容器 **`8080`** HTTP 連接埠並使用 Northflank HTTPS 網域。
+   - **Discord OAuth2 Redirect URI**：`https://<Northflank 管理頁網域>/signin-discord`（Bot 端 `PORTAL_API_URL` 指向該 HTTPS 網址）。
+3. **CI 閘門與手動部署驗證**：
+   - 關閉 Northflank 自動部署。於 GitHub Actions 確認目標分支之 `Quality and Security` 全數通過後，再於兩個服務手動部署**與 CI 通過結果完全相同的 Commit SHA**，並記錄雙方實際部署 SHA 與記憶體／CPU 觀察數據。
+4. **環境變數與測試隔離**：
+   - 兩個服務皆需設定一致的 `PORTAL_SHARED_SECRET`，並指向同一個環境對應的 `SUPABASE_URL` 與 `SUPABASE_SERVICE_ROLE_KEY`。
+   - Sandbox 驗收階段須使用獨立測試 Bot Token、獨立測試 OAuth Application、獨立測試 Supabase 專案及隔離 Discord 測試伺服器。
+5. **Render 切換與回滾步驟**：
+   - **切換前準備**：先確認 `docs/web-management-portal-guide.md` 所列本機 `json/` 狀態已完成備份，並記錄 Render 最後穩定版本的 Commit SHA、環境變數清單與部署時間點。
+   - **切換至 Northflank**：確認測試驗收通過且人員安排停機窗口後，**先停止 Render 上的正式 Bot**（避免雙 Gateway 同時上線），核對 `BOT_TOKEN`、`OWNER_ID`、`PORTAL_SHARED_SECRET`、`PORTAL_API_URL`、Supabase 與 Discord OAuth2 Redirect URI，再啟動 Northflank 雙服務；完成切換後視需要調整或停用 `BOT_HEALTH_URL` 對 Render 的舊探測。
+   - **緊急回滾至 Render**：**先停止 Northflank 正式 Bot**，視需要還原備份的 `json/` 狀態與 Supabase 資料版本相容性檢查，再從 Render Events 重新啟用／部署記錄的前一個已驗證版本，並確認 Discord OAuth2 Redirect URI 與 `PORTAL_API_URL` 切回 Render 網域。
 
 ## 管理頁、Render Docker 與 Supabase 持久化
 
