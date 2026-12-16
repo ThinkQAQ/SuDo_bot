@@ -6,36 +6,126 @@ namespace SuDoBot.Web.Services;
 
 public static class PortalPageRenderer
 {
+    private const string ThemeScriptBody = """
+              // --- Theme Preference (OS Fallback + LocalStorage Persistence + Zero-Reload Switch) ---
+              const THEME_STORAGE_KEY = 'sudobot-portal-theme';
+              const themeBtn = document.getElementById('theme-toggle-btn');
+              const themeIconEl = document.getElementById('theme-toggle-icon');
+              const themeLabelEl = document.getElementById('theme-toggle-label');
+
+              function readStoredTheme() {
+                try {
+                  const st = globalThis.localStorage;
+                  if (st && typeof st.getItem === 'function') {
+                    const v = st.getItem(THEME_STORAGE_KEY);
+                    if (v === 'light' || v === 'dark') return v;
+                  }
+                } catch (_) {}
+                return null;
+              }
+
+              function detectSystemTheme() {
+                try {
+                  if (typeof globalThis.matchMedia === 'function') {
+                    const mq = globalThis.matchMedia('(prefers-color-scheme: dark)');
+                    if (mq && mq.matches === true) return 'dark';
+                  }
+                } catch (_) {}
+                return 'light';
+              }
+
+              let activeTheme = readStoredTheme() || detectSystemTheme();
+
+              function applyTheme(nextTheme, persistPreference) {
+                activeTheme = nextTheme === 'dark' ? 'dark' : 'light';
+                const rootEl = document.documentElement;
+                if (rootEl && typeof rootEl.setAttribute === 'function') {
+                  rootEl.setAttribute('data-theme', activeTheme);
+                  if (rootEl.style) rootEl.style.colorScheme = activeTheme;
+                }
+                if (persistPreference) {
+                  try {
+                    const st = globalThis.localStorage;
+                    if (st && typeof st.setItem === 'function') {
+                      st.setItem(THEME_STORAGE_KEY, activeTheme);
+                    }
+                  } catch (_) {}
+                }
+                const isDark = activeTheme === 'dark';
+                if (themeBtn) {
+                  themeBtn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+                  themeBtn.setAttribute('aria-label', isDark ? '切換淺色或深色主題（目前：深色模式）' : '切換淺色或深色主題（目前：淺色模式）');
+                }
+                if (themeIconEl) themeIconEl.textContent = isDark ? '☾' : '☀';
+                if (themeLabelEl) themeLabelEl.textContent = isDark ? '深色' : '淺色';
+              }
+
+              applyTheme(activeTheme, false);
+
+              if (themeBtn) {
+                themeBtn.addEventListener('click', () => {
+                  applyTheme(activeTheme === 'dark' ? 'light' : 'dark', true);
+                });
+              }
+
+              try {
+                if (typeof globalThis.matchMedia === 'function') {
+                  const sysMq = globalThis.matchMedia('(prefers-color-scheme: dark)');
+                  if (sysMq && typeof sysMq.addEventListener === 'function') {
+                    sysMq.addEventListener('change', (ev) => {
+                      if (!readStoredTheme()) {
+                        applyTheme(ev && ev.matches ? 'dark' : 'light', false);
+                      }
+                    });
+                  }
+                }
+              } catch (_) {}
+        """;
+
     public static string RenderLoginPage(bool oauthConfigured, string? errorMessage = null)
     {
         var sb = new StringBuilder();
-        AppendHtmlHeader(sb, "登入 - SuDo_bot 網頁管理端", csrfToken: null);
+        AppendHtmlHeader(sb, "登入 - SuDo_bot 管理後台", csrfToken: null);
+        AppendTopBar(
+            sb,
+            userDisplay: null,
+            roleLabel: null,
+            isOwner: false,
+            hasManageableGuilds: false,
+            activeMode: string.Empty,
+            guilds: null,
+            csrfToken: null,
+            showSidebarToggle: false);
+
         sb.AppendLine("""
-            <main class="container narrow">
-              <section class="card hero-card">
-                <div class="brand-badge">SuDo_bot Portal</div>
-                <h1>SuDo_bot 網頁管理端</h1>
-                <p class="muted">請使用 Discord 帳號登入。系統將依您的帳號資格顯示伺服器管理介面或 Bot 擁有者後台。</p>
+            <main class="login-shell">
+              <section class="erp-card login-card">
+                <div class="login-brand-mark" aria-hidden="true">SU</div>
+                <h1>SuDo_bot 管理後台</h1>
+                <p class="muted">請使用 Discord 帳號驗證身分，系統將依權限開啟伺服器管理工作區或 Bot 擁有者唯讀後台。</p>
             """);
 
         if (!string.IsNullOrWhiteSpace(errorMessage))
         {
-            sb.AppendLine($"""<div class="alert alert-error">{Encode(errorMessage)}</div>""");
+            sb.AppendLine($"""<div class="alert alert-error" role="alert">{Encode(errorMessage)}</div>""");
         }
 
         if (!oauthConfigured)
         {
             sb.AppendLine("""
-                <div class="alert alert-warn">
-                  尚未設定伺服器端 Discord OAuth2 憑證（<code>DISCORD_CLIENT_ID</code> 與 <code>DISCORD_CLIENT_SECRET</code>）。請先於環境變數或設定檔完成設定後重新啟動網頁端。
+                <div class="alert alert-warn" role="status">
+                  尚未設定伺服器端 Discord OAuth2 憑證（<code>DISCORD_CLIENT_ID</code> 與 <code>DISCORD_CLIENT_SECRET</code>）。請先完成環境變數設定後重新啟動網頁端。
                 </div>
                 """);
         }
         else
         {
             sb.AppendLine("""
-                <div class="actions">
-                  <a class="btn btn-primary" href="/auth/login">使用 Discord 帳號登入</a>
+                <div class="actions actions-center">
+                  <a class="btn btn-discord" href="/auth/login">
+                    <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M19.27 5.33C17.94 4.71 16.5 4.26 15 4a.09.09 0 0 0-.07.03c-.18.33-.39.76-.53 1.09a16.09 16.09 0 0 0-4.8 0c-.14-.34-.35-.76-.54-1.09-.01-.02-.04-.03-.07-.03-1.5.26-2.93.71-4.27 1.33-.01 0-.02.01-.03.02-2.72 4.07-3.47 8.03-3.1 11.95 0 .02.01.04.03.05 1.8 1.32 3.53 2.12 5.24 2.65.03.01.06 0 .07-.02.4-.55.76-1.13 1.07-1.74.02-.04 0-.08-.04-.09-.57-.22-1.11-.48-1.64-.78-.04-.02-.04-.08-.01-.11.11-.08.22-.17.33-.25.02-.02.05-.02.07-.01 3.44 1.57 7.15 1.57 10.55 0 .02-.01.05-.01.07.01.11.09.22.17.33.26.04.03.04.09-.01.11-.52.31-1.07.56-1.64.78-.04.01-.05.06-.04.09.32.61.68 1.19 1.07 1.74.03.01.06.02.09.01 1.72-.53 3.45-1.33 5.25-2.65.02-.01.03-.03.03-.05.44-4.53-.73-8.46-3.1-11.95-.01-.01-.02-.02-.04-.02ZM8.52 14.91c-1.03 0-1.89-.95-1.89-2.12s.84-2.12 1.89-2.12c1.06 0 1.9.96 1.89 2.12 0 1.17-.84 2.12-1.89 2.12Zm6.97 0c-1.03 0-1.89-.95-1.89-2.12s.84-2.12 1.89-2.12c1.06 0 1.9.96 1.89 2.12 0 1.17-.83 2.12-1.89 2.12Z"/></svg>
+                    <span>使用 Discord 帳號登入</span>
+                  </a>
                 </div>
                 """);
         }
@@ -43,6 +133,13 @@ public static class PortalPageRenderer
         sb.AppendLine("""
               </section>
             </main>
+            <script>
+            (function () {
+            """);
+        sb.AppendLine(ThemeScriptBody);
+        sb.AppendLine("""
+            })();
+            </script>
             </body>
             </html>
             """);
@@ -52,22 +149,37 @@ public static class PortalPageRenderer
     public static string RenderForbiddenPage(string title, string message, bool isAuthenticated, string? username, string? csrfToken)
     {
         var sb = new StringBuilder();
-        AppendHtmlHeader(sb, $"{title} - SuDo_bot 網頁管理端", csrfToken);
-        if (isAuthenticated)
-        {
-            AppendTopNav(sb, username ?? string.Empty, isOwner: false, hasManageableGuilds: false, activeMode: string.Empty, csrfToken);
-        }
+        AppendHtmlHeader(sb, $"{title} - SuDo_bot 管理後台", csrfToken);
+        AppendTopBar(
+            sb,
+            isAuthenticated ? (username ?? string.Empty) : null,
+            roleLabel: isAuthenticated ? "權限受限" : null,
+            isOwner: false,
+            hasManageableGuilds: false,
+            activeMode: string.Empty,
+            guilds: null,
+            csrfToken: isAuthenticated ? csrfToken : null,
+            showSidebarToggle: false);
 
         sb.AppendLine($"""
-            <main class="container narrow">
-              <section class="card">
+            <main class="login-shell">
+              <section class="erp-card login-card">
                 <h1>{Encode(title)}</h1>
-                <div class="alert alert-error">{Encode(message)}</div>
-                <div class="actions">
-                  <a class="btn btn-secondary" href="/">返回首頁</a>
+                <div class="alert alert-error" role="alert">{Encode(message)}</div>
+                <div class="actions actions-center">
+                  <a class="btn btn-secondary" href="/">返回管理首頁</a>
                 </div>
               </section>
             </main>
+            """);
+        sb.AppendLine("""
+            <script>
+            (function () {
+            """);
+        sb.AppendLine(ThemeScriptBody);
+        sb.AppendLine("""
+            })();
+            </script>
             </body>
             </html>
             """);
@@ -77,18 +189,34 @@ public static class PortalPageRenderer
     public static string RenderNoPermissionPage(string username, string userId, string csrfToken)
     {
         var sb = new StringBuilder();
-        AppendHtmlHeader(sb, "無可管理的伺服器 - SuDo_bot 網頁管理端", csrfToken);
-        AppendTopNav(sb, $"{username} ({userId})", isOwner: false, hasManageableGuilds: false, activeMode: string.Empty, csrfToken);
+        AppendHtmlHeader(sb, "無可管理的伺服器 - SuDo_bot 管理後台", csrfToken);
+        AppendTopBar(
+            sb,
+            $"{username} ({userId})",
+            roleLabel: "一般使用者（無管理權限）",
+            isOwner: false,
+            hasManageableGuilds: false,
+            activeMode: string.Empty,
+            guilds: null,
+            csrfToken: csrfToken,
+            showSidebarToggle: false);
 
         sb.AppendLine("""
-            <main class="container narrow">
-              <section class="card">
+            <main class="login-shell">
+              <section class="erp-card login-card">
                 <h1>無可管理的伺服器或權限不足</h1>
                 <p class="muted">
                   您目前已登入 Discord，但未具備任何已安裝 SuDo_bot 伺服器的管理資格（限伺服器擁有者或具有 <code>Administrator</code> 權限的成員），亦非設定的 Bot 擁有者。
                 </p>
               </section>
             </main>
+            <script>
+            (function () {
+            """);
+        sb.AppendLine(ThemeScriptBody);
+        sb.AppendLine("""
+            })();
+            </script>
             </body>
             </html>
             """);
@@ -100,11 +228,22 @@ public static class PortalPageRenderer
         string userId,
         bool hasManageableGuilds,
         OwnerDashboardDto dashboard,
-        string csrfToken)
+        string csrfToken,
+        string activeTab = "overview")
     {
+        var normalizedTab = activeTab is "guilds" or "failures" ? activeTab : "overview";
         var sb = new StringBuilder();
-        AppendHtmlHeader(sb, "Bot 擁有者後台 - SuDo_bot 網頁管理端", csrfToken);
-        AppendTopNav(sb, $"{username} ({userId})", isOwner: true, hasManageableGuilds, activeMode: "owner", csrfToken);
+        AppendHtmlHeader(sb, "Bot 擁有者後台 - SuDo_bot 管理後台", csrfToken);
+        AppendTopBar(
+            sb,
+            $"{username} ({userId})",
+            roleLabel: "Bot 擁有者（唯讀）",
+            isOwner: true,
+            hasManageableGuilds: hasManageableGuilds,
+            activeMode: "owner",
+            guilds: null,
+            csrfToken: csrfToken,
+            showSidebarToggle: true);
 
         var statusClass = dashboard.ConnectionStatus switch
         {
@@ -113,151 +252,352 @@ public static class PortalPageRenderer
             _ => "badge-neutral"
         };
 
+        var bannerClass = dashboard.ConnectionStatus switch
+        {
+            "已連線" => "conn-banner conn-banner-sky",
+            "離線" => "conn-banner conn-banner-err",
+            _ => "conn-banner conn-banner-neutral"
+        };
+
+        var overviewHidden = normalizedTab == "overview" ? string.Empty : " hidden";
+        var guildsHidden = normalizedTab == "guilds" ? string.Empty : " hidden";
+        var failuresHidden = normalizedTab == "failures" ? string.Empty : " hidden";
+
+        var pageTitle = normalizedTab switch
+        {
+            "guilds" => "伺服器清單",
+            "failures" => "套用失敗紀錄",
+            _ => "擁有者總覽"
+        };
+
+        sb.AppendLine("""
+            <div class="erp-shell">
+              <div class="sidebar-backdrop hidden" id="sidebar-backdrop"></div>
+              <aside class="erp-sidebar" id="erp-sidebar" aria-label="Bot 擁有者功能導覽">
+                <div class="sidebar-brand">
+                  <span class="sidebar-brand-mark" aria-hidden="true">SU</span>
+                  <div class="sidebar-brand-copy">
+                    <div class="sidebar-brand-title">SuDo</div>
+                  </div>
+                </div>
+                <div class="sidebar-context">
+                  <span class="sidebar-pill">擁有者唯讀</span>
+                  <div class="sidebar-context-sub">全局運行心跳與套用稽核紀錄</div>
+                </div>
+                <nav class="sidebar-nav" aria-label="擁有者後台頁面">
+            """);
+
+        AppendOwnerNavButton(sb, "nav-owner-overview", "overview", "總覽", normalizedTab == "overview");
+        AppendOwnerNavButton(sb, "nav-owner-guilds", "guilds", "伺服器清單", normalizedTab == "guilds");
+        AppendOwnerNavButton(sb, "nav-owner-failures", "failures", "套用失敗紀錄", normalizedTab == "failures");
+
         sb.AppendLine($"""
-            <main class="container">
-              <div class="page-header">
-                <div>
-                  <h1>Bot 擁有者後台 <span class="badge badge-readonly">唯讀</span></h1>
-                  <p class="muted">檢視 SuDo_bot 連線狀態、已加入的伺服器清單與近期設定套用失敗紀錄。</p>
-                </div>
-                <button type="button" class="btn btn-secondary" id="refresh-owner-btn">重新整理</button>
-              </div>
+                </nav>
+              </aside>
 
-              <section class="grid-two">
-                <div class="card">
-                  <div class="stat-label">Bot 連線狀態</div>
-                  <div class="stat-value"><span id="owner-conn-status" class="badge {statusClass}">{Encode(dashboard.ConnectionStatus)}</span></div>
-                  <div class="muted small" id="owner-bot-tag">{(string.IsNullOrWhiteSpace(dashboard.BotTag) ? "" : $"Bot 帳號：{Encode(dashboard.BotTag)}")}</div>
+              <main class="erp-main" id="main-content" data-initial-tab="{normalizedTab}" tabindex="-1">
+                <div class="page-header">
+                  <div>
+                    <div class="breadcrumb muted small">Bot 擁有者後台 / <span id="owner-breadcrumb-current">{Encode(pageTitle)}</span></div>
+                    <div class="heading-bar-row">
+                      <span class="heading-accent" aria-hidden="true"></span>
+                      <h1 id="owner-page-title">{Encode(pageTitle)} <span class="badge badge-readonly">唯讀</span></h1>
+                    </div>
+                  </div>
+                  <div class="page-actions">
+                    <button type="button" class="btn btn-secondary" id="refresh-owner-btn">重新整理</button>
+                  </div>
                 </div>
-                <div class="card">
-                  <div class="stat-label">最後回報時間</div>
-                  <div class="stat-value mono" id="owner-last-heartbeat">{Encode(dashboard.LastHeartbeatDisplay)}</div>
-                </div>
-              </section>
 
-              <section class="card">
-                <h2>已加入的伺服器清單（共 <span id="owner-guild-count">{dashboard.JoinedGuilds.Count}</span> 個）</h2>
-                <div class="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>伺服器名稱</th>
-                        <th>伺服器 ID</th>
-                        <th>成員數</th>
-                      </tr>
-                    </thead>
-                    <tbody id="owner-guilds-tbody">
+                <div id="owner-alert" class="alert hidden" role="status" aria-live="polite"></div>
+
+                <section id="owner-tab-overview" class="erp-view{overviewHidden}" aria-labelledby="nav-owner-overview">
+                  <div id="owner-conn-banner" class="{bannerClass}">
+                    <span class="conn-banner-dot" aria-hidden="true"></span>
+                    <span id="owner-banner-text">Bot 狀態：{Encode(dashboard.ConnectionStatus)}</span>
+                    <span class="conn-banner-sep" aria-hidden="true">·</span>
+                    <span class="mono small" id="owner-bot-tag">{(string.IsNullOrWhiteSpace(dashboard.BotTag) ? "尚未取得 Bot 帳號識別" : $"帳號：{Encode(dashboard.BotTag)}")}</span>
+                  </div>
+
+                  <div class="owner-overview-grid">
+                    <article class="erp-card owner-primary-card">
+                      <div class="card-eyebrow">即時運行狀態</div>
+                      <div class="owner-primary-metrics">
+                        <div class="primary-metric-block">
+                          <div class="kpi-label">Bot 連線狀態</div>
+                          <div class="primary-status-row">
+                            <span id="owner-conn-status" class="badge badge-lg {statusClass}">{Encode(dashboard.ConnectionStatus)}</span>
+                          </div>
+                          <div class="muted small">Discord Gateway 與同步通道</div>
+                        </div>
+                        <div class="primary-metric-divider" aria-hidden="true"></div>
+                        <div class="primary-metric-block">
+                          <div class="kpi-label">最後回報時間</div>
+                          <div class="primary-heartbeat mono" id="owner-last-heartbeat">{Encode(dashboard.LastHeartbeatDisplay)}</div>
+                          <div class="muted small">心跳逾 30 秒未更新將轉為未知</div>
+                        </div>
+                      </div>
+                    </article>
+
+                    <aside class="erp-card owner-secondary-card">
+                      <div>
+                        <div class="kpi-label">已加入伺服器數</div>
+                        <div class="secondary-stat-number mono" id="owner-guild-count">{Encode(dashboard.GuildCountDisplay)}</div>
+                        <div class="muted small" id="owner-next-step">依最近一次同步清單統計</div>
+                      </div>
+                      <div class="owner-quick-links">
+                        <button type="button" class="btn btn-secondary btn-sm" data-owner-jump="guilds">伺服器清單</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-owner-jump="failures">套用失敗紀錄</button>
+                      </div>
+                    </aside>
+                  </div>
+                </section>
+
+                <section id="owner-tab-guilds" class="erp-card erp-card-table erp-view{guildsHidden}" aria-labelledby="nav-owner-guilds">
+                  <div class="table-card-header">
+                    <h2>伺服器清單</h2>
+                    <span class="muted small">依最近一次心跳回報排序（唯讀）</span>
+                  </div>
+                  <div class="table-wrap">
+                    <table class="erp-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">伺服器名稱</th>
+                          <th scope="col">伺服器 ID</th>
+                          <th scope="col" class="num-col">成員數</th>
+                        </tr>
+                      </thead>
+                      <tbody id="owner-guilds-tbody">
             """);
 
-        if (dashboard.JoinedGuilds.Count == 0)
-        {
-            sb.AppendLine("""<tr><td colspan="3" class="muted">目前尚無伺服器資料（等待 Bot 回報或尚未加入伺服器）。</td></tr>""");
-        }
-        else
-        {
-            foreach (var g in dashboard.JoinedGuilds)
-            {
-                sb.AppendLine($"""
-                    <tr>
-                      <td>{Encode(g.Name)}</td>
-                      <td class="mono">{Encode(g.Id)}</td>
-                      <td>{g.MemberCount}</td>
-                    </tr>
-                    """);
-            }
-        }
+        AppendOwnerGuildRows(sb, dashboard);
 
         sb.AppendLine("""
-                    </tbody>
-                  </table>
-                </div>
-              </section>
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
 
-              <section class="card">
-                <h2>近期設定套用失敗紀錄</h2>
-                <div class="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>時間</th>
-                        <th>目標伺服器</th>
-                        <th>版本</th>
-                        <th>失敗原因</th>
-                      </tr>
-                    </thead>
-                    <tbody id="owner-failures-tbody">
+                <section id="owner-tab-failures" class="erp-card erp-card-table erp-view{failuresHidden}" aria-labelledby="nav-owner-failures">
+            """.Replace("{failuresHidden}", failuresHidden, StringComparison.Ordinal));
+
+        sb.AppendLine("""
+                  <div class="table-card-header">
+                    <h2>套用失敗紀錄</h2>
+                    <span class="muted small">套用失敗時保留原生效設定（唯讀）</span>
+                  </div>
+                  <div class="table-wrap">
+                    <table class="erp-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">發生時間</th>
+                          <th scope="col">目標伺服器</th>
+                          <th scope="col">版本</th>
+                          <th scope="col">錯誤原因</th>
+                        </tr>
+                      </thead>
+                      <tbody id="owner-failures-tbody">
             """);
 
-        if (dashboard.RecentFailures.Count == 0)
-        {
-            sb.AppendLine("""<tr><td colspan="4" class="muted">目前沒有設定套用失敗紀錄。</td></tr>""");
-        }
-        else
-        {
-            foreach (var f in dashboard.RecentFailures)
-            {
-                var verText = f.Version.HasValue ? $"v{f.Version.Value}" : "-";
-                sb.AppendLine($"""
-                    <tr>
-                      <td class="mono">{Encode(f.TimestampDisplay)}</td>
-                      <td>{Encode(f.GuildName)} <span class="muted mono">({Encode(f.GuildId)})</span></td>
-                      <td class="mono">{Encode(verText)}</td>
-                      <td>{Encode(f.Reason)}</td>
-                    </tr>
-                    """);
-            }
-        }
+        AppendOwnerFailureRows(sb, dashboard);
 
         sb.AppendLine("""
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-            </main>
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              </main>
+            </div>
             <script>
             (function () {
-              const btn = document.getElementById('refresh-owner-btn');
-              if (!btn) return;
+            """);
+        sb.AppendLine(ThemeScriptBody);
+        sb.AppendLine("""
+              const sidebar = document.getElementById('erp-sidebar');
+              const backdrop = document.getElementById('sidebar-backdrop');
+              const toggleBtn = document.getElementById('sidebar-toggle-btn');
+
+              function setSidebarOpen(open) {
+                if (!sidebar || !toggleBtn || !backdrop) return;
+                sidebar.classList.toggle('open', open);
+                backdrop.classList.toggle('hidden', !open);
+                toggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+              }
+
+              if (toggleBtn) {
+                toggleBtn.addEventListener('click', () => {
+                  const isOpen = sidebar && sidebar.classList.contains('open');
+                  setSidebarOpen(!isOpen);
+                });
+              }
+              if (backdrop) {
+                backdrop.addEventListener('click', () => setSidebarOpen(false));
+              }
+              if (typeof globalThis.addEventListener === 'function') {
+                globalThis.addEventListener('keydown', (ev) => {
+                  if (ev.key === 'Escape') setSidebarOpen(false);
+                });
+              }
+
+              const tabViews = {
+                overview: document.getElementById('owner-tab-overview'),
+                guilds: document.getElementById('owner-tab-guilds'),
+                failures: document.getElementById('owner-tab-failures')
+              };
+              const navButtons = {
+                overview: document.getElementById('nav-owner-overview'),
+                guilds: document.getElementById('nav-owner-guilds'),
+                failures: document.getElementById('nav-owner-failures')
+              };
+              const tabTitles = {
+                overview: '擁有者總覽',
+                guilds: '伺服器清單',
+                failures: '套用失敗紀錄'
+              };
+              const pageTitleEl = document.getElementById('owner-page-title');
+              const breadcrumbEl = document.getElementById('owner-breadcrumb-current');
+              const ownerAlert = document.getElementById('owner-alert');
+
+              function switchOwnerTab(tabKey) {
+                const target = tabViews[tabKey] ? tabKey : 'overview';
+                for (const key of Object.keys(tabViews)) {
+                  const view = tabViews[key];
+                  const nav = navButtons[key];
+                  const active = key === target;
+                  if (view) view.classList.toggle('hidden', !active);
+                  if (nav) {
+                    nav.classList.toggle('active', active);
+                    if (active) nav.setAttribute('aria-current', 'page');
+                    else nav.removeAttribute('aria-current');
+                  }
+                }
+                const label = tabTitles[target] || '擁有者總覽';
+                if (breadcrumbEl) breadcrumbEl.textContent = label;
+                if (pageTitleEl) {
+                  pageTitleEl.innerHTML = '';
+                  pageTitleEl.appendChild(document.createTextNode(label + ' '));
+                  const ro = document.createElement('span');
+                  ro.className = 'badge badge-readonly';
+                  ro.textContent = '唯讀';
+                  pageTitleEl.appendChild(ro);
+                }
+                if (typeof globalThis.history?.replaceState === 'function') {
+                  try {
+                    globalThis.history.replaceState(null, '', `/?mode=owner&tab=${target}`);
+                  } catch (_) {}
+                }
+                setSidebarOpen(false);
+              }
+
+              for (const key of Object.keys(navButtons)) {
+                const nav = navButtons[key];
+                if (nav) {
+                  nav.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    switchOwnerTab(key);
+                  });
+                }
+              }
+
+              if (typeof document.querySelectorAll === 'function') {
+                for (const jumpBtn of document.querySelectorAll('[data-owner-jump]')) {
+                  jumpBtn.addEventListener('click', () => {
+                    switchOwnerTab(jumpBtn.getAttribute('data-owner-jump') || 'overview');
+                  });
+                }
+              }
+
+              const refreshBtn = document.getElementById('refresh-owner-btn');
+              if (!refreshBtn) return;
+
               function esc(s) {
                 const d = document.createElement('div');
                 d.textContent = s ?? '';
                 return d.innerHTML;
               }
-              btn.addEventListener('click', async () => {
-                btn.disabled = true;
+
+              function showOwnerAlert(kind, msg) {
+                if (!ownerAlert) return;
+                if (!msg) {
+                  ownerAlert.className = 'alert hidden';
+                  ownerAlert.textContent = '';
+                  return;
+                }
+                ownerAlert.className = 'alert ' + (kind === 'error' ? 'alert-error' : 'alert-ok');
+                ownerAlert.textContent = msg;
+              }
+
+              function updateOwnerBanner(statusText) {
+                const banner = document.getElementById('owner-conn-banner');
+                const bannerText = document.getElementById('owner-banner-text');
+                if (bannerText) bannerText.textContent = 'Bot 狀態：' + statusText;
+                if (banner) {
+                  banner.className = statusText === '已連線'
+                    ? 'conn-banner conn-banner-sky'
+                    : (statusText === '離線' ? 'conn-banner conn-banner-err' : 'conn-banner conn-banner-neutral');
+                }
+              }
+
+              refreshBtn.addEventListener('click', async () => {
+                refreshBtn.disabled = true;
+                showOwnerAlert('', '');
                 try {
                   const res = await fetch('/api/owner/dashboard', { headers: { 'Accept': 'application/json' } });
                   if (!res.ok) {
-                    alert('無法重新整理擁有者後台資料（HTTP ' + res.status + '）');
+                    const statusEl = document.getElementById('owner-conn-status');
+                    statusEl.textContent = '未知';
+                    statusEl.className = 'badge badge-lg badge-neutral';
+                    updateOwnerBanner('未知');
+                    document.getElementById('owner-last-heartbeat').textContent = '無法讀取';
+                    document.getElementById('owner-guild-count').textContent = '無法讀取';
+                    showOwnerAlert('error', '暫時無法讀取擁有者後台資料（HTTP ' + res.status + '），摘要已標示為無法讀取。');
                     return;
                   }
                   const data = await res.json();
+                  const st = data.connectionStatus || '未知';
                   const statusEl = document.getElementById('owner-conn-status');
-                  statusEl.textContent = data.connectionStatus;
-                  statusEl.className = 'badge ' + (data.connectionStatus === '已連線' ? 'badge-ok' : (data.connectionStatus === '離線' ? 'badge-err' : 'badge-neutral'));
-                  document.getElementById('owner-last-heartbeat').textContent = data.lastHeartbeatDisplay;
-                  document.getElementById('owner-bot-tag').textContent = data.botTag ? ('Bot 帳號：' + data.botTag) : '';
-                  document.getElementById('owner-guild-count').textContent = String((data.joinedGuilds || []).length);
+                  statusEl.textContent = st;
+                  statusEl.className = 'badge badge-lg ' + (st === '已連線' ? 'badge-ok' : (st === '離線' ? 'badge-err' : 'badge-neutral'));
+                  updateOwnerBanner(st);
+                  document.getElementById('owner-last-heartbeat').textContent = data.lastHeartbeatDisplay || '尚未回報';
+                  document.getElementById('owner-bot-tag').textContent = data.botTag ? ('帳號：' + data.botTag) : '尚未取得 Bot 帳號識別';
+
+                  const countDisplay = data.guildCountDisplay
+                    ? data.guildCountDisplay
+                    : (data.dataSourceAvailable === false ? '無法讀取' : (data.lastHeartbeatUtc ? String((data.joinedGuilds || []).length) : '未知'));
+                  document.getElementById('owner-guild-count').textContent = countDisplay;
 
                   const gBody = document.getElementById('owner-guilds-tbody');
-                  if (!data.joinedGuilds || data.joinedGuilds.length === 0) {
+                  if (data.dataSourceAvailable === false) {
+                    gBody.innerHTML = '<tr><td colspan="3" class="muted">資料來源暫時無法讀取，請稍後重試。</td></tr>';
+                  } else if (!data.joinedGuilds || data.joinedGuilds.length === 0) {
                     gBody.innerHTML = '<tr><td colspan="3" class="muted">目前尚無伺服器資料（等待 Bot 回報或尚未加入伺服器）。</td></tr>';
                   } else {
                     gBody.innerHTML = data.joinedGuilds.map(g =>
-                      `<tr><td>${esc(g.name)}</td><td class="mono">${esc(g.id)}</td><td>${Number(g.memberCount) || 0}</td></tr>`
+                      `<tr><td class="cell-strong">${esc(g.name)}</td><td class="mono cell-nowrap">${esc(g.id)}</td><td class="mono num-col">${Number(g.memberCount) || 0}</td></tr>`
                     ).join('');
                   }
 
                   const fBody = document.getElementById('owner-failures-tbody');
-                  if (!data.recentFailures || data.recentFailures.length === 0) {
+                  if (data.dataSourceAvailable === false) {
+                    fBody.innerHTML = '<tr><td colspan="4" class="muted">資料來源暫時無法讀取，請稍後重試。</td></tr>';
+                  } else if (!data.recentFailures || data.recentFailures.length === 0) {
                     fBody.innerHTML = '<tr><td colspan="4" class="muted">目前沒有設定套用失敗紀錄。</td></tr>';
                   } else {
                     fBody.innerHTML = data.recentFailures.map(f =>
-                      `<tr><td class="mono">${esc(f.timestampDisplay)}</td><td>${esc(f.guildName)} <span class="muted mono">(${esc(f.guildId)})</span></td><td class="mono">${f.version != null ? ('v' + f.version) : '-'}</td><td>${esc(f.reason)}</td></tr>`
+                      `<tr><td class="mono cell-nowrap">${esc(f.timestampDisplay)}</td><td><span class="cell-strong">${esc(f.guildName)}</span> <span class="muted mono">(${esc(f.guildId)})</span></td><td class="mono cell-nowrap"><span class="ver-chip">${f.version != null ? ('v' + f.version) : '-'}</span></td><td class="failure-reason-cell">${esc(f.reason)}</td></tr>`
                     ).join('');
                   }
+                } catch (_) {
+                  const statusEl = document.getElementById('owner-conn-status');
+                  statusEl.textContent = '未知';
+                  statusEl.className = 'badge badge-lg badge-neutral';
+                  updateOwnerBanner('未知');
+                  document.getElementById('owner-last-heartbeat').textContent = '無法讀取';
+                  document.getElementById('owner-guild-count').textContent = '無法讀取';
+                  showOwnerAlert('error', '無法連線至後端讀取擁有者資料，請重試。');
                 } finally {
-                  btn.disabled = false;
+                  refreshBtn.disabled = false;
                 }
               });
             })();
@@ -274,116 +614,300 @@ public static class PortalPageRenderer
         string userId,
         bool isOwner,
         IReadOnlyList<ManageableGuildDto> guilds,
-        string csrfToken)
+        string csrfToken,
+        string activeTab = "overview")
     {
+        var normalizedTab = activeTab == "welcome" ? "welcome" : "overview";
         var sb = new StringBuilder();
-        AppendHtmlHeader(sb, "伺服器管理介面 - SuDo_bot 網頁管理端", csrfToken);
-        AppendTopNav(sb, $"{username} ({userId})", isOwner, hasManageableGuilds: guilds.Count > 0, activeMode: "server", csrfToken);
-
-        sb.AppendLine("""<main class="container">""");
-        sb.AppendLine("""
-              <div class="page-header">
-                <div>
-                  <h1>伺服器管理介面</h1>
-                  <p class="muted">請先選取您具備管理資格的 Discord 伺服器，再讀取或修改該伺服器的歡迎訊息與歡迎頻道。</p>
-                </div>
-              </div>
-            """);
+        AppendHtmlHeader(sb, "伺服器管理工作區 - SuDo_bot 管理後台", csrfToken);
+        AppendTopBar(
+            sb,
+            $"{username} ({userId})",
+            roleLabel: "伺服器管理者",
+            isOwner: isOwner,
+            hasManageableGuilds: guilds.Count > 0,
+            activeMode: "server",
+            guilds: guilds,
+            csrfToken: csrfToken,
+            showSidebarToggle: guilds.Count > 0);
 
         if (guilds.Count == 0)
         {
             sb.AppendLine("""
-                <section class="card">
-                  <h2>無可管理的伺服器</h2>
-                  <p class="muted">您目前沒有具備管理資格（伺服器擁有者或 <code>Administrator</code>）且已安裝 SuDo_bot 的伺服器。</p>
-                </section>
-                </main></body></html>
+                <main class="login-shell">
+                  <section class="erp-card login-card">
+                    <h1>無可管理的伺服器</h1>
+                    <p class="muted">您目前沒有具備管理資格（伺服器擁有者或 <code>Administrator</code>）且已安裝 SuDo_bot 的伺服器。</p>
+                  </section>
+                </main>
+                <script>
+                (function () {
+                """);
+            sb.AppendLine(ThemeScriptBody);
+            sb.AppendLine("""
+                })();
+                </script>
+                </body>
+                </html>
                 """);
             return sb.ToString();
         }
 
+        var overviewHidden = normalizedTab == "overview" ? string.Empty : " hidden";
+        var welcomeHidden = normalizedTab == "welcome" ? string.Empty : " hidden";
+        var pageTitle = normalizedTab == "welcome" ? "歡迎設定" : "伺服器總覽";
+
         sb.AppendLine("""
-              <section class="card">
-                <label class="field-label" for="guild-select">選取伺服器</label>
-                <select id="guild-select" class="input">
-                  <option value="">-- 請選擇要管理的伺服器 --</option>
+            <div class="erp-shell">
+              <div class="sidebar-backdrop hidden" id="sidebar-backdrop"></div>
+              <aside class="erp-sidebar" id="erp-sidebar" aria-label="伺服器管理功能導覽">
+                <div class="sidebar-brand">
+                  <span class="sidebar-brand-mark" aria-hidden="true">SU</span>
+                  <div class="sidebar-brand-copy">
+                    <div class="sidebar-brand-title">SuDo</div>
+                  </div>
+                </div>
+                <div class="sidebar-context">
+                  <div class="sidebar-context-label">目前管理伺服器</div>
+                  <div class="sidebar-guild-name" id="sidebar-guild-indicator">尚未選擇伺服器</div>
+                </div>
+                <nav class="sidebar-nav" aria-label="伺服器管理頁面">
             """);
 
-        foreach (var g in guilds)
-        {
-            sb.AppendLine($"""  <option value="{Encode(g.Id)}" data-guild-name="{Encode(g.Name)}">{Encode(g.Name)} ({Encode(g.Id)}) — {Encode(g.RoleLabel)}</option>""");
-        }
+        AppendServerNavButton(sb, "nav-server-overview", "overview", "總覽", normalizedTab == "overview");
+        AppendServerNavButton(sb, "nav-server-welcome", "welcome", "歡迎設定", normalizedTab == "welcome");
+
+        sb.AppendLine($"""
+                </nav>
+              </aside>
+
+              <main class="erp-main" id="main-content" data-initial-tab="{normalizedTab}" tabindex="-1">
+                <header class="server-page-heading">
+                  <div class="breadcrumb muted small">伺服器管理 / <span id="server-breadcrumb-current">{Encode(pageTitle)}</span></div>
+                  <div class="server-title-row">
+                    <span class="heading-accent" aria-hidden="true"></span>
+                    <h1 id="panel-guild-title">尚未選擇伺服器</h1>
+                    <span id="unsaved-indicator" class="badge badge-warn hidden">未儲存變更</span>
+                  </div>
+                  <div class="sr-only" id="summary-guild-name">尚未選擇伺服器</div>
+                </header>
+
+                <div id="server-conn-banner" class="conn-banner conn-banner-sky">
+                  <span class="conn-banner-dot" aria-hidden="true"></span>
+                  <span id="server-conn-text">請由上方「切換伺服器」選取要管理的伺服器</span>
+                  <span class="conn-banner-sep" aria-hidden="true">·</span>
+                  <span class="mono small" id="summary-guild-id">未選擇伺服器</span>
+                </div>
+
+                <div id="ui-alert" class="alert hidden" role="status" aria-live="polite"></div>
+                <div id="failure-box" class="alert alert-error hidden" role="alert"></div>
+
+                <section id="server-empty-guide" class="erp-card empty-guide-card">
+                  <h2>請先選擇要管理的伺服器</h2>
+                  <p class="muted">由頂部「切換伺服器」選單選取目標 Discord 伺服器後，即可檢視生效版本或編輯歡迎訊息設定。</p>
+                </section>
+
+                <section id="guild-settings-panel" class="hidden">
+                  <div id="server-tab-overview" class="erp-view{overviewHidden}" aria-labelledby="nav-server-overview">
+                    <div class="grid-two">
+                      <section class="erp-card erp-section">
+                        <div class="erp-section-title">目前生效狀態</div>
+                        <p id="overview-applied-text" class="erp-section-body">尚未選擇伺服器</p>
+                      </section>
+                      <section class="erp-card erp-section">
+                        <div class="erp-section-title">最新一次設定結果</div>
+                        <p id="overview-latest-text" class="erp-section-body">尚未選擇伺服器</p>
+                      </section>
+                    </div>
+                    <section class="erp-card">
+                      <div class="section-header">
+                        <div>
+                          <h2>歡迎設定管理</h2>
+                          <p class="muted small">調整歡迎開關、發送頻道與訊息內容；送出後由 Bot 驗證並確認套用。</p>
+                        </div>
+                        <div class="actions-inline">
+                          <button type="button" class="btn btn-secondary" id="overview-reload-btn">重新讀取</button>
+                          <button type="button" class="btn btn-primary" id="goto-welcome-btn">編輯歡迎設定</button>
+                        </div>
+                      </div>
+                    </section>
+                  </div>
+
+                  <div id="server-tab-welcome" class="erp-view{welcomeHidden}" aria-labelledby="nav-server-welcome">
+                    <div class="welcome-split-grid">
+                      <section class="erp-card welcome-main-card">
+                        <div class="card-tint-header">
+                          <h2>設定編輯</h2>
+                          <p class="muted small section-sub">送出後標記「等待套用」，經 Bot 驗證確認後轉為「已套用」。</p>
+                        </div>
+            """);
 
         sb.AppendLine("""
-                </select>
-              </section>
+                        <form id="welcome-form" class="card-body-padded">
+                          <div class="form-group">
+                            <span class="field-label" id="welcome-switch-label">歡迎訊息開關</span>
+                            <div class="radio-cards" role="radiogroup" aria-labelledby="welcome-switch-label">
+                              <label class="radio-card" for="enabled-true">
+                                <input type="radio" name="welcome-enabled" id="enabled-true" value="true" checked>
+                                <span>
+                                  <strong class="radio-card-title">啟用歡迎訊息</strong>
+                                  <small class="radio-card-desc">新成員加入時於指定頻道發送</small>
+                                </span>
+                              </label>
+                              <label class="radio-card" for="enabled-false">
+                                <input type="radio" name="welcome-enabled" id="enabled-false" value="false">
+                                <span>
+                                  <strong class="radio-card-title">停用／不發送</strong>
+                                  <small class="radio-card-desc">保留訊息範本但暫停發送通知</small>
+                                </span>
+                              </label>
+                            </div>
+                          </div>
 
-              <section id="guild-settings-panel" class="card hidden">
-                <div class="panel-header">
-                  <div>
-                    <h2 id="panel-guild-title">伺服器歡迎設定</h2>
-                    <div class="muted small">最新狀態：<span id="apply-status-badge" class="badge badge-neutral">-</span> <span id="apply-version-label" class="mono"></span></div>
+                          <div id="welcome-fields">
+                            <div class="form-group">
+                              <label class="field-label" for="channel-select">歡迎頻道</label>
+                              <select id="channel-select" class="input"></select>
+                              <div class="field-hint muted small">僅列出 SuDo_bot 具備檢視與發送訊息權限的文字頻道。</div>
+                            </div>
+
+                            <div class="form-group">
+                              <div class="field-label-row">
+                                <label class="field-label" for="welcome-message">歡迎訊息內容</label>
+                                <span class="muted small mono" id="msg-char-count">0 / 2000</span>
+                              </div>
+                              <textarea id="welcome-message" class="input" rows="4" maxlength="2000" placeholder="Welcome {user}!"></textarea>
+                              <div class="field-help-row">
+                                <span class="muted small">可用變數：<code>{user}</code> 提及新成員、<code>{server}</code> 伺服器名稱</span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div class="actions form-actions-bar">
+                            <button type="submit" class="btn btn-primary" id="save-welcome-btn" disabled>儲存變更</button>
+                            <button type="button" class="btn btn-secondary" id="reload-guild-btn" disabled>重新讀取</button>
+                          </div>
+                        </form>
+                      </section>
+
+                      <aside id="applied-summary" class="erp-card welcome-side-card" aria-label="目前生效設定摘要">
+                        <div class="erp-section-header side-card-header">
+                          <h2>目前生效</h2>
+                          <span id="apply-status-badge" class="badge badge-neutral">尚未選擇</span>
+                        </div>
+
+                        <dl class="meta-list">
+                          <div class="meta-row">
+                            <dt>生效版本</dt>
+                            <dd class="mono" id="applied-version-val">尚無版本</dd>
+                          </div>
+                          <div class="meta-row">
+                            <dt>發送頻道</dt>
+                            <dd id="applied-channel-val">尚未設定</dd>
+                          </div>
+                          <div class="meta-row">
+                            <dt>最新同步</dt>
+                            <dd class="mono small" id="apply-version-label">尚無版本資訊</dd>
+                          </div>
+                        </dl>
+
+                        <div class="side-preview-label">生效設定內容</div>
+                        <div class="summary-box">
+                          <span id="applied-summary-text">尚未設定</span>
+                        </div>
+
+                        <p class="side-next-step muted small" id="summary-next-step">請先從頂部選取要管理的 Discord 伺服器。</p>
+                      </aside>
+                    </div>
                   </div>
-                  <button type="button" class="btn btn-secondary" id="reload-guild-btn">重新讀取</button>
+                </section>
+              </main>
+            </div>
+
+            <div id="unsaved-confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="unsaved-modal-title">
+              <div class="erp-card modal-card">
+                <h2 id="unsaved-modal-title">尚未儲存的變更提醒</h2>
+                <p id="unsaved-modal-message" class="muted">目前伺服器的歡迎設定尚有未儲存變更，切換伺服器將會捨棄這些變更。確定要切換嗎？</p>
+                <div class="actions">
+                  <button type="button" class="btn btn-secondary" id="cancel-switch-btn">留在此伺服器</button>
+                  <button type="button" class="btn btn-danger" id="confirm-switch-btn">捨棄變更並切換</button>
                 </div>
-
-                <div id="ui-alert" class="alert hidden"></div>
-                <div id="failure-box" class="alert alert-error hidden"></div>
-
-                <div id="applied-summary" class="summary-box">
-                  <strong>目前 Bot 生效設定：</strong>
-                  <span id="applied-summary-text">尚未設定</span>
-                </div>
-
-                <form id="welcome-form">
-                  <div class="form-group">
-                    <label class="field-label">歡迎訊息開關</label>
-                    <div class="radio-row">
-                      <label><input type="radio" name="welcome-enabled" id="enabled-true" value="true" checked> 啟用歡迎訊息</label>
-                      <label><input type="radio" name="welcome-enabled" id="enabled-false" value="false"> 停用／不發送</label>
-                    </div>
-                  </div>
-
-                  <div id="welcome-fields">
-                    <div class="form-group">
-                      <label class="field-label" for="channel-select">歡迎頻道（僅列出 Bot 可發送訊息的文字頻道）</label>
-                      <select id="channel-select" class="input"></select>
-                    </div>
-
-                    <div class="form-group">
-                      <label class="field-label" for="welcome-message">歡迎訊息內容</label>
-                      <textarea id="welcome-message" class="input" rows="4" maxlength="2000" placeholder="Welcome {user}!"></textarea>
-                      <div class="muted small">可用佔位符：<code>{user}</code> 會替換為提及新成員（<code>&lt;@成員ID&gt;</code>），<code>{server}</code> 會替換為伺服器名稱。上限 2000 字元。</div>
-                    </div>
-                  </div>
-
-                  <div class="actions">
-                    <button type="submit" class="btn btn-primary" id="save-welcome-btn" disabled>儲存變更</button>
-                  </div>
-                </form>
-              </section>
-            </main>
+              </div>
+            </div>
 
             <script>
             (function () {
+            """);
+        sb.AppendLine(ThemeScriptBody);
+        sb.AppendLine("""
               const csrfToken = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
+              const sidebar = document.getElementById('erp-sidebar');
+              const backdrop = document.getElementById('sidebar-backdrop');
+              const toggleBtn = document.getElementById('sidebar-toggle-btn');
+
+              function setSidebarOpen(open) {
+                if (!sidebar || !toggleBtn || !backdrop) return;
+                sidebar.classList.toggle('open', open);
+                backdrop.classList.toggle('hidden', !open);
+                toggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+              }
+
+              if (toggleBtn) {
+                toggleBtn.addEventListener('click', () => {
+                  const isOpen = sidebar && sidebar.classList.contains('open');
+                  setSidebarOpen(!isOpen);
+                });
+              }
+              if (backdrop) {
+                backdrop.addEventListener('click', () => setSidebarOpen(false));
+              }
+
               const guildSelect = document.getElementById('guild-select');
+              const topbarActiveGuild = document.getElementById('topbar-active-guild');
+              const sidebarGuildIndicator = document.getElementById('sidebar-guild-indicator');
+              const serverBreadcrumbCurrent = document.getElementById('server-breadcrumb-current');
+              const summaryGuildName = document.getElementById('summary-guild-name');
+              const summaryGuildId = document.getElementById('summary-guild-id');
+              const serverConnBanner = document.getElementById('server-conn-banner');
+              const serverConnText = document.getElementById('server-conn-text');
+              const summaryNextStep = document.getElementById('summary-next-step');
+              const unsavedIndicator = document.getElementById('unsaved-indicator');
+
+              const emptyGuide = document.getElementById('server-empty-guide');
               const panel = document.getElementById('guild-settings-panel');
               const panelTitle = document.getElementById('panel-guild-title');
               const statusBadge = document.getElementById('apply-status-badge');
               const versionLabel = document.getElementById('apply-version-label');
+              const appliedVersionVal = document.getElementById('applied-version-val');
+              const appliedChannelVal = document.getElementById('applied-channel-val');
               const uiAlert = document.getElementById('ui-alert');
               const failureBox = document.getElementById('failure-box');
+              const overviewAppliedText = document.getElementById('overview-applied-text');
+              const overviewLatestText = document.getElementById('overview-latest-text');
               const appliedSummaryText = document.getElementById('applied-summary-text');
+
               const enabledTrue = document.getElementById('enabled-true');
               const enabledFalse = document.getElementById('enabled-false');
               const welcomeFields = document.getElementById('welcome-fields');
               const channelSelect = document.getElementById('channel-select');
               const messageInput = document.getElementById('welcome-message');
+              const msgCharCount = document.getElementById('msg-char-count');
               const form = document.getElementById('welcome-form');
               const saveBtn = document.getElementById('save-welcome-btn');
               const reloadBtn = document.getElementById('reload-guild-btn');
+              const overviewReloadBtn = document.getElementById('overview-reload-btn');
+              const gotoWelcomeBtn = document.getElementById('goto-welcome-btn');
 
+              const navOverview = document.getElementById('nav-server-overview');
+              const navWelcome = document.getElementById('nav-server-welcome');
+              const tabOverview = document.getElementById('server-tab-overview');
+              const tabWelcome = document.getElementById('server-tab-welcome');
+
+              const unsavedModal = document.getElementById('unsaved-confirm-modal');
+              const cancelSwitchBtn = document.getElementById('cancel-switch-btn');
+              const confirmSwitchBtn = document.getElementById('confirm-switch-btn');
+
+              let activeTab = document.getElementById('main-content')?.getAttribute('data-initial-tab') || 'overview';
               let currentGuildId = '';
               let loadedGuildId = '';
               let selectionVersion = 0;
@@ -392,6 +916,55 @@ public static class PortalPageRenderer
               let isSaving = false;
               let activeFetchController = null;
               let pollTimer = null;
+              let baselineState = null;
+              let pendingSwitchGuildId = null;
+
+              function getSelectedGuildName(guildId) {
+                if (!guildId || !guildSelect) return '';
+                const opts = guildSelect.options || guildSelect.children || [];
+                for (let i = 0; i < opts.length; i++) {
+                  const opt = opts[i];
+                  if (opt && opt.value === guildId) {
+                    const attrName = typeof opt.getAttribute === 'function' ? opt.getAttribute('data-guild-name') : null;
+                    if (attrName) return attrName;
+                    return opt.textContent || guildId;
+                  }
+                }
+                return guildId;
+              }
+
+              function setServerBanner(kind, message) {
+                if (serverConnText) serverConnText.textContent = message;
+                if (serverConnBanner) {
+                  serverConnBanner.className = kind === 'err'
+                    ? 'conn-banner conn-banner-err'
+                    : (kind === 'neutral' ? 'conn-banner conn-banner-neutral' : 'conn-banner conn-banner-sky');
+                }
+              }
+
+              function computeDirty() {
+                if (!baselineState || !currentGuildId || loadedGuildId !== currentGuildId || isLoadingForm) {
+                  return false;
+                }
+                const currentEnabled = Boolean(enabledTrue.checked);
+                const currentChannel = String(channelSelect.value || '');
+                const currentMessage = String(messageInput.value || '');
+                return (
+                  currentEnabled !== baselineState.enabled ||
+                  currentChannel !== baselineState.channelId ||
+                  currentMessage !== baselineState.welcomeMessage
+                );
+              }
+
+              function updateDirtyIndicator() {
+                const dirty = computeDirty();
+                if (unsavedIndicator) {
+                  unsavedIndicator.classList.toggle('hidden', !dirty);
+                }
+                if (msgCharCount) {
+                  msgCharCount.textContent = `${String(messageInput.value || '').length} / 2000`;
+                }
+              }
 
               function stopPolling() {
                 if (pollTimer) {
@@ -417,31 +990,104 @@ public static class PortalPageRenderer
                 uiAlert.textContent = msg;
               }
 
-              function getSelectedGuildName(guildId) {
-                const opts = guildSelect.options || guildSelect.children || [];
-                for (let i = 0; i < opts.length; i++) {
-                  const opt = opts[i];
-                  if (opt && opt.value === guildId) {
-                    const attrName = typeof opt.getAttribute === 'function' ? opt.getAttribute('data-guild-name') : null;
-                    if (attrName) return attrName;
-                  }
+              function switchServerTab(tabKey) {
+                activeTab = tabKey === 'welcome' ? 'welcome' : 'overview';
+                const isOverview = activeTab === 'overview';
+                if (tabOverview) tabOverview.classList.toggle('hidden', !isOverview);
+                if (tabWelcome) tabWelcome.classList.toggle('hidden', isOverview);
+                if (navOverview) {
+                  navOverview.classList.toggle('active', isOverview);
+                  if (isOverview) navOverview.setAttribute('aria-current', 'page');
+                  else navOverview.removeAttribute('aria-current');
                 }
-                return '';
+                if (navWelcome) {
+                  navWelcome.classList.toggle('active', !isOverview);
+                  if (!isOverview) navWelcome.setAttribute('aria-current', 'page');
+                  else navWelcome.removeAttribute('aria-current');
+                }
+                if (serverBreadcrumbCurrent) {
+                  serverBreadcrumbCurrent.textContent = isOverview ? '伺服器總覽' : '歡迎設定';
+                }
+                if (typeof globalThis.history?.replaceState === 'function') {
+                  try {
+                    globalThis.history.replaceState(null, '', `/?mode=server&tab=${activeTab}`);
+                  } catch (_) {}
+                }
+                setSidebarOpen(false);
+              }
+
+              if (navOverview) {
+                navOverview.addEventListener('click', (ev) => {
+                  ev.preventDefault();
+                  switchServerTab('overview');
+                });
+              }
+              if (navWelcome) {
+                navWelcome.addEventListener('click', (ev) => {
+                  ev.preventDefault();
+                  switchServerTab('welcome');
+                });
+              }
+              if (gotoWelcomeBtn) {
+                gotoWelcomeBtn.addEventListener('click', () => switchServerTab('welcome'));
+              }
+
+              function updateControlsState() {
+                const readyForEdit = Boolean(currentGuildId) && loadedGuildId === currentGuildId && !isLoadingForm && !isSaving;
+                saveBtn.disabled = !readyForEdit;
+                reloadBtn.disabled = !currentGuildId || isLoadingForm || isSaving;
+                if (overviewReloadBtn) {
+                  overviewReloadBtn.disabled = !currentGuildId || isLoadingForm || isSaving;
+                }
+                enabledTrue.disabled = !readyForEdit;
+                enabledFalse.disabled = !readyForEdit;
+                messageInput.disabled = !readyForEdit;
+                const enabled = enabledTrue.checked;
+                welcomeFields.style.opacity = enabled ? '1' : '0.55';
+                channelSelect.disabled = !readyForEdit || !enabled;
+                updateDirtyIndicator();
+              }
+
+              enabledTrue.addEventListener('change', updateControlsState);
+              enabledFalse.addEventListener('change', updateControlsState);
+              channelSelect.addEventListener('change', updateDirtyIndicator);
+              messageInput.addEventListener('input', updateDirtyIndicator);
+
+              function setGuildSummaryHeader(guildId, guildName) {
+                if (!guildId) {
+                  if (topbarActiveGuild) topbarActiveGuild.textContent = '未選擇';
+                  if (sidebarGuildIndicator) sidebarGuildIndicator.textContent = '尚未選擇伺服器';
+                  if (summaryGuildName) summaryGuildName.textContent = '尚未選擇伺服器';
+                  if (summaryGuildId) summaryGuildId.textContent = '未選擇伺服器';
+                  return;
+                }
+                const displayName = guildName || getSelectedGuildName(guildId) || guildId;
+                if (topbarActiveGuild) topbarActiveGuild.textContent = displayName;
+                if (sidebarGuildIndicator) sidebarGuildIndicator.textContent = `${displayName} (${guildId})`;
+                if (summaryGuildName) summaryGuildName.textContent = displayName;
+                if (summaryGuildId) summaryGuildId.textContent = `伺服器 ID：${guildId}`;
               }
 
               function renderLoadingState(guildId) {
                 const gName = getSelectedGuildName(guildId);
-                panelTitle.textContent = gName
-                  ? `載入 ${gName} (${guildId}) 設定中...`
-                  : `載入伺服器 (${guildId}) 設定中...`;
+                setGuildSummaryHeader(guildId, gName);
+                panelTitle.textContent = gName ? `${gName} (${guildId})` : `伺服器 ${guildId}`;
+                setServerBanner('neutral', '正在向後端讀取伺服器歡迎設定與頻道清單...');
                 statusBadge.textContent = '載入中';
                 statusBadge.className = 'badge badge-neutral';
-                versionLabel.textContent = '';
+                versionLabel.textContent = '讀取中...';
+                if (appliedVersionVal) appliedVersionVal.textContent = '載入中...';
+                if (appliedChannelVal) appliedChannelVal.textContent = '載入中...';
+                if (summaryNextStep) summaryNextStep.textContent = '正在讀取伺服器歡迎設定，載入完成前停用儲存。';
                 failureBox.className = 'alert alert-error hidden';
                 failureBox.textContent = '';
                 appliedSummaryText.textContent = '載入中...';
+                if (overviewAppliedText) overviewAppliedText.textContent = '載入中...';
+                if (overviewLatestText) overviewLatestText.textContent = '載入中...';
                 channelSelect.innerHTML = '';
                 messageInput.value = '';
+                baselineState = null;
+                if (emptyGuide) emptyGuide.classList.add('hidden');
                 panel.classList.remove('hidden');
               }
 
@@ -449,16 +1095,22 @@ public static class PortalPageRenderer
                 stopPolling();
                 isLoadingForm = false;
                 loadedGuildId = '';
+                baselineState = null;
                 const gName = getSelectedGuildName(guildId);
-                panelTitle.textContent = gName
-                  ? `${gName} (${guildId}) — 歡迎設定`
-                  : `伺服器 (${guildId}) — 歡迎設定`;
-                statusBadge.textContent = '暫時無法讀取設定';
+                setGuildSummaryHeader(guildId, gName);
+                panelTitle.textContent = gName ? `${gName} (${guildId})` : `伺服器 ${guildId}`;
+                setServerBanner('err', '暫時無法讀取設定，請點擊「重新讀取」重試');
+                statusBadge.textContent = '讀取失敗';
                 statusBadge.className = 'badge badge-err';
-                versionLabel.textContent = '';
+                versionLabel.textContent = '無法確認';
+                if (appliedVersionVal) appliedVersionVal.textContent = '無法確認';
+                if (appliedChannelVal) appliedChannelVal.textContent = '無法確認';
+                if (summaryNextStep) summaryNextStep.textContent = '請點擊「重新讀取」重試；讀取失敗期間不可儲存。';
                 failureBox.className = 'alert alert-error hidden';
                 failureBox.textContent = '';
-                appliedSummaryText.textContent = '無法確認';
+                appliedSummaryText.textContent = '無法確認（讀取失敗）';
+                if (overviewAppliedText) overviewAppliedText.textContent = '無法讀取';
+                if (overviewLatestText) overviewLatestText.textContent = alertMessage || '讀取失敗';
                 channelSelect.innerHTML = '';
                 messageInput.value = '';
                 panel.classList.remove('hidden');
@@ -466,29 +1118,14 @@ public static class PortalPageRenderer
                 showAlert('error', alertMessage);
               }
 
-              function updateControlsState() {
-                const readyForEdit = Boolean(currentGuildId) && loadedGuildId === currentGuildId && !isLoadingForm && !isSaving;
-                saveBtn.disabled = !readyForEdit;
-                reloadBtn.disabled = !currentGuildId || isLoadingForm || isSaving;
-                enabledTrue.disabled = !readyForEdit;
-                enabledFalse.disabled = !readyForEdit;
-                messageInput.disabled = !readyForEdit;
-                const enabled = enabledTrue.checked;
-                welcomeFields.style.opacity = enabled ? '1' : '0.55';
-                channelSelect.disabled = !readyForEdit || !enabled;
-              }
-
-              function syncEnabledVisibility() {
-                updateControlsState();
-              }
-
-              enabledTrue.addEventListener('change', syncEnabledVisibility);
-              enabledFalse.addEventListener('change', syncEnabledVisibility);
-
               function renderGuildData(data, populateForm) {
-                panelTitle.textContent = `${data.guildName} (${data.guildId}) — 歡迎設定`;
+                setGuildSummaryHeader(data.guildId, data.guildName);
+                panelTitle.textContent = `${data.guildName} (${data.guildId})`;
 
                 const statusText = data.currentStatusText || '尚未設定';
+                const chCount = Array.isArray(data.sendableChannels) ? data.sendableChannels.length : 0;
+                setServerBanner('sky', `已連線同步頻道清單（共 ${chCount} 個可發送頻道）`);
+
                 statusBadge.textContent = statusText;
                 statusBadge.className = 'badge ' + (
                   statusText === '已套用' ? 'badge-ok' :
@@ -497,9 +1134,19 @@ public static class PortalPageRenderer
                 );
 
                 if (data.latestAttempt) {
-                  versionLabel.textContent = `(版本 v${data.latestAttempt.version}，更新於 ${data.latestAttempt.updatedAtDisplay})`;
+                  versionLabel.textContent = `v${data.latestAttempt.version} · ${data.latestAttempt.updatedAtDisplay}`;
                 } else {
-                  versionLabel.textContent = '';
+                  versionLabel.textContent = '尚無變更紀錄';
+                }
+
+                if (summaryNextStep) {
+                  summaryNextStep.textContent = statusText === '等待套用'
+                    ? '已送出變更並等待 Bot 確認套用。'
+                    : (statusText === '套用失敗'
+                      ? '請檢查上方錯誤原因與頻道權限後重新儲存。'
+                      : (statusText === '已套用'
+                        ? '設定已由 Bot 確認生效，可於表單修改後儲存。'
+                        : '此伺服器尚未建立歡迎設定，填寫表單並儲存即可啟用。'));
                 }
 
                 if (data.latestAttempt && data.latestAttempt.status === 'Failed') {
@@ -510,16 +1157,35 @@ public static class PortalPageRenderer
                   failureBox.textContent = '';
                 }
 
+                let appliedLine;
                 if (data.appliedConfig) {
                   const ac = data.appliedConfig;
+                  if (appliedVersionVal) appliedVersionVal.textContent = `版本 v${ac.version}`;
                   if (!ac.enabled) {
-                    appliedSummaryText.textContent = `已停用歡迎訊息（v${ac.version}，生效於 ${ac.updatedAtDisplay}）`;
+                    if (appliedChannelVal) appliedChannelVal.textContent = '已停用（不發送）';
+                    appliedLine = `已停用歡迎訊息（v${ac.version}，生效於 ${ac.updatedAtDisplay}）`;
                   } else {
                     const chDisplay = ac.channelName ? `#${ac.channelName} (${ac.channelId})` : ac.channelId;
-                    appliedSummaryText.textContent = `啟用中｜頻道：${chDisplay}｜訊息：「${ac.welcomeMessage}」（v${ac.version}，生效於 ${ac.updatedAtDisplay}）`;
+                    if (appliedChannelVal) appliedChannelVal.textContent = chDisplay;
+                    appliedLine = `「${ac.welcomeMessage}」（生效於 ${ac.updatedAtDisplay}）`;
                   }
                 } else {
-                  appliedSummaryText.textContent = '尚未設定（初次設定，設定完成並儲存後將交由 Bot 套用）';
+                  if (appliedVersionVal) appliedVersionVal.textContent = '尚無生效版本';
+                  if (appliedChannelVal) appliedChannelVal.textContent = '無資料';
+                  appliedLine = '尚未設定（無資料）';
+                }
+                appliedSummaryText.textContent = appliedLine;
+                if (overviewAppliedText) overviewAppliedText.textContent = appliedLine;
+
+                if (overviewLatestText) {
+                  if (data.latestAttempt) {
+                    const la = data.latestAttempt;
+                    overviewLatestText.textContent = la.status === 'Failed'
+                      ? `${la.statusText}（v${la.version}）：${la.failureReason || '未知錯誤'}（${la.updatedAtDisplay}）`
+                      : `${la.statusText}（v${la.version}，${la.updatedAtDisplay}）`;
+                  } else {
+                    overviewLatestText.textContent = '無設定紀錄（首次設定可前往歡迎設定填寫並儲存）';
+                  }
                 }
 
                 if (populateForm) {
@@ -551,7 +1217,12 @@ public static class PortalPageRenderer
                   enabledFalse.checked = !source.enabled;
                   channelSelect.value = source.channelId || '';
                   messageInput.value = source.welcomeMessage || 'Welcome {user}!';
-                  syncEnabledVisibility();
+                  baselineState = {
+                    enabled: !!source.enabled,
+                    channelId: String(channelSelect.value || ''),
+                    welcomeMessage: String(messageInput.value || '')
+                  };
+                  updateControlsState();
                 }
 
                 if (data.latestAttempt && data.latestAttempt.status === 'Pending') {
@@ -571,6 +1242,7 @@ public static class PortalPageRenderer
                   cancelInFlightFetch();
                   isLoadingForm = true;
                   loadedGuildId = '';
+                  baselineState = null;
                   updateControlsState();
                 } else if (isLoadingForm || isSaving || loadedGuildId !== guildId) {
                   return;
@@ -615,6 +1287,7 @@ public static class PortalPageRenderer
                       renderReadFailureState(guildId, errMsg);
                     } else {
                       stopPolling();
+                      showAlert('error', errMsg);
                     }
                     return;
                   }
@@ -632,6 +1305,7 @@ public static class PortalPageRenderer
                     loadedGuildId = guildId;
                   }
 
+                  if (emptyGuide) emptyGuide.classList.add('hidden');
                   panel.classList.remove('hidden');
                   renderGuildData(data, populateForm);
                   updateControlsState();
@@ -646,6 +1320,7 @@ public static class PortalPageRenderer
                     renderReadFailureState(guildId, '暫時無法讀取設定，請點擊「重新讀取」重試。');
                   } else {
                     stopPolling();
+                    showAlert('error', '重新整理狀態失敗，請重試。');
                   }
                 } finally {
                   if (activeFetchController === controller) {
@@ -654,34 +1329,104 @@ public static class PortalPageRenderer
                 }
               }
 
-              guildSelect.addEventListener('change', () => {
+              function proceedSelectGuild(nextGuildId) {
                 selectionVersion++;
                 latestRequestSeq++;
                 stopPolling();
                 cancelInFlightFetch();
                 showAlert('', '');
-                currentGuildId = guildSelect.value || '';
+                currentGuildId = nextGuildId || '';
                 loadedGuildId = '';
                 isLoadingForm = false;
                 isSaving = false;
+                baselineState = null;
 
                 if (!currentGuildId) {
+                  setGuildSummaryHeader('', '');
+                  panelTitle.textContent = '尚未選擇伺服器';
+                  setServerBanner('sky', '請由上方「切換伺服器」選取要管理的伺服器');
+                  statusBadge.textContent = '尚未選擇';
+                  statusBadge.className = 'badge badge-neutral';
+                  versionLabel.textContent = '尚無版本資訊';
+                  if (appliedVersionVal) appliedVersionVal.textContent = '尚無版本';
+                  if (appliedChannelVal) appliedChannelVal.textContent = '尚未設定';
+                  if (summaryNextStep) summaryNextStep.textContent = '請先從頂部選取要管理的 Discord 伺服器。';
+                  failureBox.className = 'alert alert-error hidden';
+                  failureBox.textContent = '';
+                  appliedSummaryText.textContent = '尚未設定';
+                  if (overviewAppliedText) overviewAppliedText.textContent = '尚未選擇伺服器';
+                  if (overviewLatestText) overviewLatestText.textContent = '尚未選擇伺服器';
+                  channelSelect.innerHTML = '';
+                  messageInput.value = '';
                   panel.classList.add('hidden');
+                  if (emptyGuide) emptyGuide.classList.remove('hidden');
                   updateControlsState();
                   return;
                 }
 
                 renderLoadingState(currentGuildId);
                 loadGuildWelcome(currentGuildId, true);
+              }
+
+              function closeUnsavedModal() {
+                pendingSwitchGuildId = null;
+                if (unsavedModal) unsavedModal.classList.add('hidden');
+              }
+
+              if (cancelSwitchBtn) {
+                cancelSwitchBtn.addEventListener('click', () => {
+                  closeUnsavedModal();
+                });
+              }
+              if (confirmSwitchBtn) {
+                confirmSwitchBtn.addEventListener('click', () => {
+                  const target = pendingSwitchGuildId || '';
+                  closeUnsavedModal();
+                  guildSelect.value = target;
+                  proceedSelectGuild(target);
+                });
+              }
+              if (typeof globalThis.addEventListener === 'function') {
+                globalThis.addEventListener('keydown', (ev) => {
+                  if (ev.key === 'Escape') {
+                    setSidebarOpen(false);
+                    closeUnsavedModal();
+                  }
+                });
+                globalThis.addEventListener('beforeunload', (ev) => {
+                  if (computeDirty()) {
+                    ev.preventDefault();
+                    ev.returnValue = '';
+                  }
+                });
+              }
+
+              guildSelect.addEventListener('change', () => {
+                const nextGuildId = guildSelect.value || '';
+                if (computeDirty() && nextGuildId !== currentGuildId && unsavedModal && unsavedModal.classList.contains('hidden')) {
+                  pendingSwitchGuildId = nextGuildId;
+                  guildSelect.value = currentGuildId;
+                  unsavedModal.classList.remove('hidden');
+                  if (cancelSwitchBtn && typeof cancelSwitchBtn.focus === 'function') {
+                    cancelSwitchBtn.focus();
+                  }
+                  return;
+                }
+                proceedSelectGuild(nextGuildId);
               });
 
-              reloadBtn.addEventListener('click', () => {
+              function handleReloadClick() {
                 showAlert('', '');
                 if (currentGuildId && !isSaving) {
                   renderLoadingState(currentGuildId);
                   loadGuildWelcome(currentGuildId, true);
                 }
-              });
+              }
+
+              reloadBtn.addEventListener('click', handleReloadClick);
+              if (overviewReloadBtn) {
+                overviewReloadBtn.addEventListener('click', handleReloadClick);
+              }
 
               form.addEventListener('submit', async (ev) => {
                 ev.preventDefault();
@@ -725,7 +1470,13 @@ public static class PortalPageRenderer
                     await loadGuildWelcome(targetGuildId, false);
                     return;
                   }
-                  showAlert('ok', '設定已送出，等待 Bot 確認套用中。');
+
+                  baselineState = {
+                    enabled: Boolean(payload.enabled),
+                    channelId: String(payload.channelId || ''),
+                    welcomeMessage: String(payload.welcomeMessage || '')
+                  };
+                  showAlert('ok', '設定已送出，狀態為「等待套用」，正等待 Bot 確認套用。');
                   renderGuildData(body, false);
                   updateControlsState();
                 } catch (_) {
@@ -748,10 +1499,78 @@ public static class PortalPageRenderer
         return sb.ToString();
     }
 
+    private static void AppendOwnerNavButton(StringBuilder sb, string id, string tabKey, string label, bool isActive)
+    {
+        var cls = isActive ? "nav-item active" : "nav-item";
+        var ariaCurrent = isActive ? " aria-current=\"page\"" : string.Empty;
+        sb.AppendLine($"""      <a id="{Encode(id)}" class="{cls}" href="/?mode=owner&amp;tab={Encode(tabKey)}" data-owner-tab="{Encode(tabKey)}"{ariaCurrent}><span class="nav-dot" aria-hidden="true"></span><span>{Encode(label)}</span></a>""");
+    }
+
+    private static void AppendServerNavButton(StringBuilder sb, string id, string tabKey, string label, bool isActive)
+    {
+        var cls = isActive ? "nav-item active" : "nav-item";
+        var ariaCurrent = isActive ? " aria-current=\"page\"" : string.Empty;
+        sb.AppendLine($"""      <a id="{Encode(id)}" class="{cls}" href="/?mode=server&amp;tab={Encode(tabKey)}" data-server-tab="{Encode(tabKey)}"{ariaCurrent}><span class="nav-dot" aria-hidden="true"></span><span>{Encode(label)}</span></a>""");
+    }
+
+    private static void AppendOwnerGuildRows(StringBuilder sb, OwnerDashboardDto dashboard)
+    {
+        if (!dashboard.DataSourceAvailable)
+        {
+            sb.AppendLine("""<tr><td colspan="3" class="muted">資料來源暫時無法讀取，請稍後重試。</td></tr>""");
+            return;
+        }
+
+        if (dashboard.JoinedGuilds.Count == 0)
+        {
+            sb.AppendLine("""<tr><td colspan="3" class="muted">目前尚無伺服器資料（等待 Bot 回報或尚未加入伺服器）。</td></tr>""");
+            return;
+        }
+
+        foreach (var g in dashboard.JoinedGuilds)
+        {
+            sb.AppendLine($"""
+                <tr>
+                  <td class="cell-strong">{Encode(g.Name)}</td>
+                  <td class="mono cell-nowrap">{Encode(g.Id)}</td>
+                  <td class="mono num-col">{g.MemberCount}</td>
+                </tr>
+                """);
+        }
+    }
+
+    private static void AppendOwnerFailureRows(StringBuilder sb, OwnerDashboardDto dashboard)
+    {
+        if (!dashboard.DataSourceAvailable)
+        {
+            sb.AppendLine("""<tr><td colspan="4" class="muted">資料來源暫時無法讀取，請稍後重試。</td></tr>""");
+            return;
+        }
+
+        if (dashboard.RecentFailures.Count == 0)
+        {
+            sb.AppendLine("""<tr><td colspan="4" class="muted">目前沒有設定套用失敗紀錄。</td></tr>""");
+            return;
+        }
+
+        foreach (var f in dashboard.RecentFailures)
+        {
+            var verText = f.Version.HasValue ? $"v{f.Version.Value}" : "-";
+            sb.AppendLine($"""
+                <tr>
+                  <td class="mono cell-nowrap">{Encode(f.TimestampDisplay)}</td>
+                  <td><span class="cell-strong">{Encode(f.GuildName)}</span> <span class="muted mono">({Encode(f.GuildId)})</span></td>
+                  <td class="mono cell-nowrap"><span class="ver-chip">{Encode(verText)}</span></td>
+                  <td class="failure-reason-cell">{Encode(f.Reason)}</td>
+                </tr>
+                """);
+        }
+    }
+
     private static void AppendHtmlHeader(StringBuilder sb, string title, string? csrfToken)
     {
         sb.AppendLine("<!DOCTYPE html>");
-        sb.AppendLine("<html lang=\"zh-Hant\">");
+        sb.AppendLine("<html lang=\"zh-Hant\" data-theme=\"light\">");
         sb.AppendLine("<head>");
         sb.AppendLine("  <meta charset=\"utf-8\" />");
         sb.AppendLine("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />");
@@ -762,179 +1581,1006 @@ public static class PortalPageRenderer
         sb.AppendLine($"  <title>{Encode(title)}</title>");
         sb.AppendLine("""
               <style>
-                :root {
-                  --bg: #0f172a;
-                  --surface: #1e293b;
-                  --surface-2: #273549;
-                  --border: #334155;
-                  --text: #f8fafc;
-                  --muted: #94a3b8;
-                  --primary: #5865f2;
-                  --primary-hover: #4752c4;
-                  --ok-bg: rgba(34, 197, 94, 0.16);
-                  --ok-text: #86efac;
-                  --warn-bg: rgba(234, 179, 8, 0.18);
-                  --warn-text: #fde047;
-                  --err-bg: rgba(239, 68, 68, 0.18);
-                  --err-text: #fca5a5;
+                :root, html[data-theme="light"] {
+                  color-scheme: light;
+                  --bg: #FFF6E8;
+                  --sidebar-bg: #FCEEE0;
+                  --sidebar-surface: #FFF8F0;
+                  --sidebar-hover: #F9E2CE;
+                  --sidebar-active: #FAD6C4;
+                  --sidebar-border: #E8D2BD;
+                  --sidebar-text: #3D2B32;
+                  --sidebar-muted: #694D57;
+                  --surface: #FFFFFF;
+                  --surface-muted: #F7E8D6;
+                  --surface-tint: #FDEEE2;
+                  --card-head-tint: #FFF5EC;
+                  --border: #E7D2BE;
+                  --border-strong: #C9AE98;
+                  --text: #3D2B32;
+                  --text-secondary: #553C45;
+                  --muted: #6B4E58;
+                  --peach: #F58B68;
+                  --peach-soft: #FCE1D5;
+                  --peach-border: #E8A68E;
+                  --peach-ink: #6B2A1A;
+                  --primary: #A9432C;
+                  --primary-hover: #8E3622;
+                  --primary-ink: #FFFFFF;
+                  --primary-soft: #FDEAE2;
+                  --secondary-border: #C48E7C;
+                  --focus-ring: #A9432C;
+                  --discord: #5865F2;
+                  --discord-hover: #4752C4;
+                  --sky-bg: #DCEEFF;
+                  --sky-border: #9CC7F2;
+                  --sky-text: #184B7A;
+                  --ok-bg: #E3F5E8;
+                  --ok-text: #1B5C30;
+                  --ok-border: #8AC89B;
+                  --warn-bg: #FFF0D6;
+                  --warn-text: #754404;
+                  --warn-border: #E5B567;
+                  --err-bg: #FDE8E6;
+                  --err-text: #8C2219;
+                  --err-border: #E5A29B;
+                  --neutral-bg: #EAECEF;
+                  --neutral-text: #384452;
+                  --neutral-border: #BFC6D0;
+                  --danger: #B33124;
+                  --danger-hover: #92261B;
+                  --danger-ink: #FFFFFF;
+                  --shadow-card: 0 2px 6px rgba(61, 43, 50, 0.05);
+                }
+                html[data-theme="dark"] {
+                  color-scheme: dark;
+                  --bg: #20191D;
+                  --sidebar-bg: #1A1417;
+                  --sidebar-surface: #281F24;
+                  --sidebar-hover: #32262C;
+                  --sidebar-active: #3F2F35;
+                  --sidebar-border: #46363F;
+                  --sidebar-text: #FFF1E5;
+                  --sidebar-muted: #CEB7AA;
+                  --surface: #30252C;
+                  --surface-muted: #271E24;
+                  --surface-tint: #372A32;
+                  --card-head-tint: #362931;
+                  --border: #4D3C47;
+                  --border-strong: #6F5866;
+                  --text: #FFF1E5;
+                  --text-secondary: #EAD7CA;
+                  --muted: #CEB7AA;
+                  --peach: #F58B68;
+                  --peach-soft: #432F31;
+                  --peach-border: #8A5344;
+                  --peach-ink: #FFD8C9;
+                  --primary: #F58B68;
+                  --primary-hover: #FAA284;
+                  --primary-ink: #26191E;
+                  --primary-soft: #432F31;
+                  --secondary-border: #826470;
+                  --focus-ring: #F58B68;
+                  --discord: #5865F2;
+                  --discord-hover: #6A76F7;
+                  --sky-bg: #1D2D3D;
+                  --sky-border: #385B7D;
+                  --sky-text: #A3D4FF;
+                  --ok-bg: #1B3326;
+                  --ok-text: #93E8B2;
+                  --ok-border: #316647;
+                  --warn-bg: #392A17;
+                  --warn-text: #FFD28D;
+                  --warn-border: #785625;
+                  --err-bg: #3C1F22;
+                  --err-text: #FFADA8;
+                  --err-border: #7D3B40;
+                  --neutral-bg: #2B3038;
+                  --neutral-text: #CFD9E6;
+                  --neutral-border: #525C6B;
+                  --danger: #F2796D;
+                  --danger-hover: #F79187;
+                  --danger-ink: #241619;
+                  --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.25);
                 }
                 * { box-sizing: border-box; }
+                *:focus-visible {
+                  outline: 3px solid var(--focus-ring);
+                  outline-offset: 2px;
+                }
                 body {
                   margin: 0;
                   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft JhengHei", sans-serif;
                   background: var(--bg);
                   color: var(--text);
-                  line-height: 1.55;
+                  line-height: 1.5;
+                  font-size: 0.9375rem;
+                }
+                .sr-only {
+                  position: absolute;
+                  width: 1px;
+                  height: 1px;
+                  padding: 0;
+                  margin: -1px;
+                  overflow: hidden;
+                  clip: rect(0, 0, 0, 0);
+                  white-space: nowrap;
+                  border: 0;
                 }
                 .topbar {
+                  position: sticky;
+                  top: 0;
+                  z-index: 30;
                   background: var(--surface);
                   border-bottom: 1px solid var(--border);
-                  padding: 0.75rem 1.5rem;
+                  padding: 0.56rem 1.25rem;
                   display: flex;
-                  flex-wrap: wrap;
+                  flex-wrap: nowrap;
                   align-items: center;
                   justify-content: space-between;
-                  gap: 1rem;
+                  gap: 0.85rem;
                 }
-                .topbar-left, .topbar-right {
+                .topbar-left, .topbar-right, .topbar-guild-picker {
                   display: flex;
                   align-items: center;
-                  gap: 0.75rem;
-                  flex-wrap: wrap;
+                  gap: 0.55rem;
+                  flex-wrap: nowrap;
+                  min-width: 0;
                 }
-                .brand { font-weight: 700; font-size: 1.05rem; color: var(--text); text-decoration: none; }
-                .mode-tabs { display: inline-flex; background: var(--bg); padding: 0.2rem; border-radius: 0.5rem; border: 1px solid var(--border); }
-                .mode-tab {
-                  padding: 0.35rem 0.8rem;
-                  border-radius: 0.38rem;
-                  color: var(--muted);
+                .topbar-left { flex-shrink: 0; }
+                .topbar-guild-picker {
+                  flex: 1 1 auto;
+                  justify-content: center;
+                }
+                .topbar-right { flex-shrink: 0; }
+                .brand {
+                  display: inline-flex;
+                  align-items: center;
+                  gap: 0.5rem;
+                  font-weight: 800;
+                  font-size: 1rem;
+                  color: var(--text);
                   text-decoration: none;
-                  font-size: 0.9rem;
+                  letter-spacing: -0.01em;
+                  white-space: nowrap;
                 }
-                .mode-tab.active { background: var(--primary); color: #fff; font-weight: 600; }
-                .container { max-width: 980px; margin: 1.75rem auto; padding: 0 1.25rem; }
-                .container.narrow { max-width: 620px; margin-top: 3.5rem; }
-                .card {
+                .brand-dot {
+                  width: 0.68rem;
+                  height: 0.68rem;
+                  border-radius: 50%;
+                  background: var(--peach);
+                  border: 1.5px solid var(--text);
+                  flex-shrink: 0;
+                }
+                .role-badge {
+                  display: inline-flex;
+                  align-items: center;
+                  padding: 0.18rem 0.62rem;
+                  border-radius: 999px;
+                  font-size: 0.78rem;
+                  font-weight: 700;
+                  background: var(--peach-soft);
+                  color: var(--peach-ink);
+                  border: 1px solid var(--peach-border);
+                  white-space: nowrap;
+                }
+                .mode-tabs {
+                  display: inline-flex;
+                  background: var(--surface-muted);
+                  padding: 0.18rem;
+                  border-radius: 0.48rem;
+                  border: 1px solid var(--border);
+                }
+                .mode-tab {
+                  padding: 0.28rem 0.72rem;
+                  border-radius: 0.36rem;
+                  color: var(--text-secondary);
+                  text-decoration: none;
+                  font-size: 0.84rem;
+                  font-weight: 600;
+                }
+                .mode-tab:hover { color: var(--text); }
+                .mode-tab.active {
+                  background: var(--primary);
+                  color: var(--primary-ink);
+                  font-weight: 700;
+                }
+                .guild-picker-label {
+                  font-size: 0.82rem;
+                  font-weight: 700;
+                  color: var(--text-secondary);
+                  white-space: nowrap;
+                }
+                .topbar-select {
+                  width: 100%;
+                  min-width: 185px;
+                  max-width: 310px;
+                  background: var(--surface);
+                  color: var(--text);
+                  border: 1.5px solid var(--border-strong);
+                  border-radius: 999px;
+                  padding: 0.34rem 0.8rem;
+                  font-size: 0.86rem;
+                  font-weight: 700;
+                  font-family: inherit;
+                }
+                .theme-toggle-btn {
+                  gap: 0.34rem;
+                  white-space: nowrap;
+                }
+                .theme-icon {
+                  font-size: 0.92rem;
+                  line-height: 1;
+                }
+                .erp-shell {
+                  display: flex;
+                  width: 100%;
+                  max-width: 100%;
+                  min-height: calc(100vh - 54px);
+                }
+                .erp-sidebar {
+                  width: 236px;
+                  flex-shrink: 0;
+                  background: var(--sidebar-bg);
+                  color: var(--sidebar-text);
+                  border-right: 1px solid var(--sidebar-border);
+                  padding: 1.15rem 0.85rem;
+                  display: flex;
+                  flex-direction: column;
+                  gap: 0.85rem;
+                }
+                .sidebar-brand {
+                  display: flex;
+                  align-items: center;
+                  gap: 0.68rem;
+                  padding: 0.1rem 0.35rem 0.85rem 0.35rem;
+                  border-bottom: 1px solid var(--sidebar-border);
+                }
+                .sidebar-brand-mark {
+                  width: 2.35rem;
+                  height: 2.35rem;
+                  border-radius: 50%;
+                  background: var(--peach-soft);
+                  color: var(--peach-ink);
+                  border: 2px solid var(--peach);
+                  font-weight: 800;
+                  font-size: 0.88rem;
+                  display: inline-flex;
+                  align-items: center;
+                  justify-content: center;
+                  letter-spacing: 0.02em;
+                  flex-shrink: 0;
+                }
+                .sidebar-brand-copy { min-width: 0; }
+                .sidebar-brand-title {
+                  font-weight: 800;
+                  font-size: 1.22rem;
+                  color: var(--sidebar-text);
+                  line-height: 1.1;
+                  letter-spacing: -0.01em;
+                }
+                .sidebar-context {
+                  background: var(--sidebar-surface);
+                  border: 1px solid var(--sidebar-border);
+                  border-radius: 0.52rem;
+                  padding: 0.62rem 0.72rem;
+                }
+                .sidebar-pill {
+                  display: inline-block;
+                  font-size: 0.73rem;
+                  font-weight: 700;
+                  color: var(--peach-ink);
+                  background: var(--peach-soft);
+                  border: 1px solid var(--peach-border);
+                  padding: 0.08rem 0.5rem;
+                  border-radius: 999px;
+                  margin-bottom: 0.24rem;
+                }
+                .sidebar-context-label {
+                  font-size: 0.76rem;
+                  color: var(--sidebar-muted);
+                  font-weight: 700;
+                }
+                .sidebar-context-sub {
+                  font-size: 0.78rem;
+                  color: var(--sidebar-muted);
+                  line-height: 1.4;
+                }
+                .sidebar-guild-name {
+                  font-weight: 700;
+                  font-size: 0.88rem;
+                  color: var(--sidebar-text);
+                  margin-top: 0.18rem;
+                  word-break: break-word;
+                }
+                .sidebar-nav {
+                  display: flex;
+                  flex-direction: column;
+                  gap: 0.3rem;
+                }
+                .nav-item {
+                  position: relative;
+                  display: flex;
+                  align-items: center;
+                  gap: 0.55rem;
+                  padding: 0.58rem 0.78rem 0.58rem 0.9rem;
+                  border-radius: 0.52rem;
+                  color: var(--sidebar-text);
+                  text-decoration: none;
+                  font-size: 0.92rem;
+                  font-weight: 600;
+                  border: 1px solid transparent;
+                }
+                .nav-dot {
+                  width: 0.4rem;
+                  height: 0.4rem;
+                  border-radius: 999px;
+                  background: var(--sidebar-muted);
+                  opacity: 0.55;
+                  flex-shrink: 0;
+                }
+                .nav-item:hover {
+                  background: var(--sidebar-hover);
+                }
+                .nav-item.active {
+                  background: var(--sidebar-active);
+                  color: var(--sidebar-text);
+                  border-color: var(--peach-border);
+                  box-shadow: inset 4px 0 0 var(--peach);
+                  font-weight: 800;
+                }
+                .nav-item.active .nav-dot {
+                  background: var(--peach);
+                  opacity: 1;
+                }
+                .erp-main {
+                  flex: 1;
+                  min-width: 0;
+                  width: 100%;
+                  overflow-wrap: anywhere;
+                  padding: 1.35rem 1.65rem 2.4rem 1.65rem;
+                  max-width: 1140px;
+                }
+                .login-shell {
+                  max-width: 480px;
+                  margin: 3.4rem auto;
+                  padding: 0 1.25rem;
+                }
+                .erp-card {
                   background: var(--surface);
                   border: 1px solid var(--border);
-                  border-radius: 0.75rem;
-                  padding: 1.35rem 1.5rem;
-                  margin-bottom: 1.25rem;
-                }
-                .hero-card { text-align: center; padding: 2.25rem 1.75rem; }
-                .brand-badge {
-                  display: inline-block;
-                  padding: 0.25rem 0.65rem;
-                  border-radius: 999px;
-                  background: rgba(88, 101, 242, 0.2);
-                  color: #a5b4fc;
-                  font-size: 0.8rem;
-                  font-weight: 600;
-                  margin-bottom: 0.5rem;
-                }
-                h1 { margin: 0 0 0.4rem 0; font-size: 1.5rem; }
-                h2 { margin: 0 0 0.85rem 0; font-size: 1.15rem; }
-                .muted { color: var(--muted); }
-                .small { font-size: 0.86rem; }
-                .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
-                .page-header, .panel-header {
-                  display: flex;
-                  align-items: flex-start;
-                  justify-content: space-between;
-                  gap: 1rem;
+                  border-radius: 0.72rem;
+                  padding: 1.15rem 1.25rem;
                   margin-bottom: 1rem;
+                  min-width: 0;
+                  max-width: 100%;
+                  box-shadow: var(--shadow-card);
+                }
+                .erp-card-table { padding: 0; overflow: hidden; }
+                .table-card-header {
+                  display: flex;
+                  align-items: baseline;
+                  justify-content: space-between;
+                  gap: 0.75rem;
+                  flex-wrap: wrap;
+                  padding: 0.9rem 1.15rem;
+                  border-bottom: 1px solid var(--border);
+                  background: var(--card-head-tint);
+                }
+                .table-card-header h2 { margin: 0; }
+                .login-card {
+                  text-align: center;
+                  padding: 2rem 1.65rem;
+                  border-top: 4px solid var(--peach);
+                }
+                .login-brand-mark {
+                  width: 3rem;
+                  height: 3rem;
+                  border-radius: 50%;
+                  background: var(--peach-soft);
+                  color: var(--peach-ink);
+                  border: 2px solid var(--peach);
+                  font-weight: 800;
+                  font-size: 1.05rem;
+                  display: flex;
+                  align-items: center;
+                  justify-content: center;
+                  margin: 0 auto 0.65rem auto;
+                }
+                h1 { margin: 0; font-size: 1.42rem; font-weight: 800; line-height: 1.28; letter-spacing: -0.01em; color: var(--text); }
+                h2 { margin: 0; font-size: 1.06rem; font-weight: 800; line-height: 1.35; color: var(--text); }
+                .muted { color: var(--muted); }
+                .small { font-size: 0.82rem; }
+                .mono {
+                  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+                  font-variant-numeric: tabular-nums;
+                }
+                .breadcrumb { margin-bottom: 0.3rem; font-weight: 600; }
+                .heading-bar-row, .server-title-row {
+                  display: flex;
+                  align-items: center;
+                  gap: 0.58rem;
+                  flex-wrap: wrap;
+                }
+                .heading-accent {
+                  width: 0.36rem;
+                  height: 1.55rem;
+                  border-radius: 999px;
+                  background: var(--peach);
+                  flex-shrink: 0;
+                }
+                .server-page-heading { margin-bottom: 0.75rem; }
+                /* Sky-blue Connection / Context Status Banner */
+                .conn-banner {
+                  display: flex;
+                  align-items: center;
+                  gap: 0.5rem;
+                  flex-wrap: wrap;
+                  padding: 0.62rem 0.95rem;
+                  border-radius: 0.6rem;
+                  font-size: 0.88rem;
+                  font-weight: 700;
+                  margin-bottom: 1rem;
+                  border: 1px solid transparent;
+                }
+                .conn-banner-sky {
+                  background: var(--sky-bg);
+                  border-color: var(--sky-border);
+                  color: var(--sky-text);
+                }
+                .conn-banner-err {
+                  background: var(--err-bg);
+                  border-color: var(--err-border);
+                  color: var(--err-text);
+                }
+                .conn-banner-neutral {
+                  background: var(--neutral-bg);
+                  border-color: var(--neutral-border);
+                  color: var(--neutral-text);
+                }
+                .conn-banner-dot {
+                  width: 0.52rem;
+                  height: 0.52rem;
+                  border-radius: 999px;
+                  background: currentColor;
+                  flex-shrink: 0;
+                }
+                .conn-banner-sep { opacity: 0.65; }
+                .page-header, .section-header, .erp-section-header {
+                  display: flex;
+                  align-items: center;
+                  justify-content: space-between;
+                  gap: 0.85rem;
+                  flex-wrap: wrap;
+                  margin-bottom: 0.95rem;
+                }
+                .empty-guide-card {
+                  background: var(--surface-tint);
+                  border-style: dashed;
+                  border-color: var(--border-strong);
+                }
+                .empty-guide-card h2 { margin-bottom: 0.35rem; }
+                .empty-guide-card p { margin: 0; }
+                .erp-section-header {
+                  padding-bottom: 0.65rem;
+                  border-bottom: 1px solid var(--border);
+                  margin-bottom: 0.85rem;
+                }
+                .section-sub { margin: 0.18rem 0 0 0; }
+                .erp-section-title {
+                  font-size: 0.92rem;
+                  font-weight: 700;
+                  color: var(--text);
+                  padding-bottom: 0.45rem;
+                  border-bottom: 1px solid var(--border);
+                  margin-bottom: 0.6rem;
+                }
+                .erp-section-body {
+                  margin: 0;
+                  color: var(--text-secondary);
+                  font-size: 0.92rem;
+                }
+                /* Owner Overview Primary / Secondary Hierarchy */
+                .owner-overview-grid {
+                  display: grid;
+                  grid-template-columns: minmax(0, 1.85fr) minmax(230px, 1fr);
+                  gap: 1rem;
+                  align-items: stretch;
+                  margin-bottom: 1rem;
+                }
+                .owner-primary-card {
+                  margin-bottom: 0;
+                  border-top: 3px solid var(--peach);
+                  display: flex;
+                  flex-direction: column;
+                  justify-content: space-between;
+                }
+                .card-eyebrow {
+                  font-size: 0.77rem;
+                  font-weight: 800;
+                  color: var(--text-secondary);
+                  letter-spacing: 0.03em;
+                  margin-bottom: 0.65rem;
+                }
+                .owner-primary-metrics {
+                  display: grid;
+                  grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1.15fr);
+                  gap: 1.1rem;
+                  align-items: start;
+                }
+                .primary-metric-divider {
+                  background: var(--border);
+                  align-self: stretch;
+                }
+                .primary-metric-block { min-width: 0; }
+                .primary-status-row { margin: 0.2rem 0 0.38rem 0; }
+                .primary-heartbeat {
+                  font-size: 1.16rem;
+                  font-weight: 800;
+                  color: var(--text);
+                  margin: 0.22rem 0 0.32rem 0;
+                  word-break: break-word;
+                }
+                .owner-secondary-card {
+                  margin-bottom: 0;
+                  background: var(--surface-tint);
+                  border-top: 3px solid var(--primary);
+                  display: flex;
+                  flex-direction: column;
+                  justify-content: space-between;
+                  gap: 0.85rem;
+                }
+                .secondary-stat-number {
+                  font-size: 1.72rem;
+                  font-weight: 800;
+                  line-height: 1.15;
+                  color: var(--text);
+                  margin: 0.15rem 0 0.25rem 0;
+                }
+                .owner-quick-links {
+                  display: flex;
+                  gap: 0.45rem;
+                  flex-wrap: wrap;
+                  padding-top: 0.65rem;
+                  border-top: 1px solid var(--border);
+                }
+                .kpi-label {
+                  color: var(--muted);
+                  font-size: 0.8rem;
+                  font-weight: 700;
+                  margin-bottom: 0.2rem;
                 }
                 .grid-two {
                   display: grid;
-                  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+                  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
                   gap: 1rem;
                 }
-                .stat-label { color: var(--muted); font-size: 0.88rem; margin-bottom: 0.4rem; }
-                .stat-value { font-size: 1.25rem; font-weight: 700; }
-                .badge {
-                  display: inline-block;
-                  padding: 0.2rem 0.6rem;
-                  border-radius: 999px;
-                  font-size: 0.82rem;
-                  font-weight: 600;
+                /* Desktop Primary / Secondary Two-Column Welcome Settings */
+                .welcome-split-grid {
+                  display: grid;
+                  grid-template-columns: minmax(0, 1.6fr) minmax(265px, 1fr);
+                  gap: 1.15rem;
+                  align-items: start;
                 }
-                .badge-ok { background: var(--ok-bg); color: var(--ok-text); }
-                .badge-warn { background: var(--warn-bg); color: var(--warn-text); }
-                .badge-err { background: var(--err-bg); color: var(--err-text); }
-                .badge-neutral { background: var(--surface-2); color: var(--muted); }
-                .badge-readonly { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; margin-left: 0.4rem; vertical-align: middle; }
+                .welcome-main-card {
+                  margin-bottom: 0;
+                  padding: 0;
+                  overflow: hidden;
+                }
+                .card-tint-header {
+                  padding: 0.95rem 1.25rem;
+                  background: var(--card-head-tint);
+                  border-bottom: 1px solid var(--border);
+                }
+                .card-body-padded {
+                  padding: 1.15rem 1.25rem;
+                }
+                .welcome-side-card {
+                  margin-bottom: 0;
+                  background: var(--surface-tint);
+                }
+                .side-card-header { margin-bottom: 0.75rem; }
+                .meta-list {
+                  margin: 0 0 0.85rem 0;
+                  display: flex;
+                  flex-direction: column;
+                  gap: 0.48rem;
+                }
+                .meta-row {
+                  display: flex;
+                  justify-content: space-between;
+                  align-items: baseline;
+                  gap: 0.65rem;
+                  padding: 0.36rem 0.6rem;
+                  background: var(--surface);
+                  border: 1px solid var(--border);
+                  border-radius: 0.45rem;
+                  font-size: 0.86rem;
+                }
+                .meta-row dt {
+                  color: var(--muted);
+                  font-weight: 700;
+                  flex-shrink: 0;
+                }
+                .meta-row dd {
+                  margin: 0;
+                  font-weight: 700;
+                  color: var(--text);
+                  text-align: right;
+                  min-width: 0;
+                  overflow-wrap: anywhere;
+                }
+                .side-preview-label {
+                  font-size: 0.8rem;
+                  font-weight: 700;
+                  color: var(--muted);
+                  margin-bottom: 0.35rem;
+                }
+                .side-next-step {
+                  margin: 0.75rem 0 0 0;
+                  line-height: 1.45;
+                }
+                /* Status Badges with Pale Background + Icon + Text */
+                .badge {
+                  display: inline-flex;
+                  align-items: center;
+                  gap: 0.3rem;
+                  padding: 0.18rem 0.6rem;
+                  border-radius: 999px;
+                  font-size: 0.79rem;
+                  font-weight: 700;
+                  border: 1px solid transparent;
+                  line-height: 1.35;
+                }
+                .badge-lg {
+                  font-size: 0.88rem;
+                  padding: 0.24rem 0.74rem;
+                }
+                .badge-ok { background: var(--ok-bg); color: var(--ok-text); border-color: var(--ok-border); }
+                .badge-ok::before { content: "✓"; font-weight: 800; }
+                .badge-warn { background: var(--warn-bg); color: var(--warn-text); border-color: var(--warn-border); }
+                .badge-warn::before { content: "◷"; }
+                .badge-err { background: var(--err-bg); color: var(--err-text); border-color: var(--err-border); }
+                .badge-err::before { content: "!"; font-weight: 800; }
+                .badge-neutral { background: var(--neutral-bg); color: var(--neutral-text); border-color: var(--neutral-border); }
+                .badge-neutral::before { content: "•"; }
+                .badge-readonly {
+                  background: var(--surface-muted);
+                  color: var(--text-secondary);
+                  border-color: var(--border-strong);
+                }
                 .btn {
                   display: inline-flex;
                   align-items: center;
                   justify-content: center;
-                  padding: 0.52rem 1.05rem;
-                  border-radius: 0.5rem;
-                  border: 1px solid transparent;
-                  font-size: 0.92rem;
-                  font-weight: 600;
+                  gap: 0.45rem;
+                  padding: 0.5rem 1.05rem;
+                  border-radius: 0.52rem;
+                  border: 1.5px solid transparent;
+                  font-size: 0.89rem;
+                  font-weight: 700;
                   cursor: pointer;
                   text-decoration: none;
+                  font-family: inherit;
+                  line-height: 1.3;
                 }
-                .btn:disabled { opacity: 0.6; cursor: not-allowed; }
-                .btn-primary { background: var(--primary); color: #fff; }
+                .btn-icon { width: 1.08rem; height: 1.08rem; flex-shrink: 0; }
+                .btn-sm { padding: 0.34rem 0.68rem; font-size: 0.82rem; }
+                .btn:disabled { opacity: 0.52; cursor: not-allowed; }
+                .btn-primary { background: var(--primary); color: var(--primary-ink); }
                 .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
-                .btn-secondary { background: var(--surface-2); color: var(--text); border-color: var(--border); }
-                .btn-secondary:hover:not(:disabled) { background: #334155; }
-                .alert {
-                  padding: 0.75rem 1rem;
-                  border-radius: 0.5rem;
-                  margin: 0.75rem 0;
-                  font-size: 0.92rem;
+                .btn-discord { background: var(--discord); color: #FFFFFF; padding: 0.58rem 1.2rem; }
+                .btn-discord:hover:not(:disabled) { background: var(--discord-hover); }
+                .btn-secondary {
+                  background: var(--surface);
+                  color: var(--text);
+                  border-color: var(--secondary-border);
                 }
-                .alert-error { background: var(--err-bg); color: var(--err-text); border: 1px solid rgba(239, 68, 68, 0.35); }
-                .alert-warn { background: var(--warn-bg); color: var(--warn-text); border: 1px solid rgba(234, 179, 8, 0.35); }
-                .alert-ok { background: var(--ok-bg); color: var(--ok-text); border: 1px solid rgba(34, 197, 94, 0.35); }
+                .btn-secondary:hover:not(:disabled) { background: var(--surface-muted); }
+                .btn-danger { background: var(--danger); color: var(--danger-ink); }
+                .btn-danger:hover:not(:disabled) { background: var(--danger-hover); }
+                .page-actions, .actions-inline { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+                .alert {
+                  padding: 0.68rem 0.95rem;
+                  border-radius: 0.52rem;
+                  margin: 0 0 0.95rem 0;
+                  font-size: 0.88rem;
+                  font-weight: 700;
+                  border: 1px solid transparent;
+                }
+                .alert-error { background: var(--err-bg); color: var(--err-text); border-color: var(--err-border); }
+                .alert-warn { background: var(--warn-bg); color: var(--warn-text); border-color: var(--warn-border); }
+                .alert-ok { background: var(--ok-bg); color: var(--ok-text); border-color: var(--ok-border); }
                 .summary-box {
-                  background: var(--surface-2);
+                  background: var(--surface);
                   border: 1px solid var(--border);
                   border-radius: 0.5rem;
-                  padding: 0.75rem 1rem;
-                  margin: 0.85rem 0 1.15rem 0;
-                  font-size: 0.92rem;
+                  padding: 0.72rem 0.88rem;
+                  font-size: 0.88rem;
+                  color: var(--text);
+                  min-width: 0;
+                  max-width: 100%;
+                  overflow-wrap: anywhere;
+                  word-break: break-word;
                 }
-                .form-group { margin-bottom: 1rem; }
-                .field-label { display: block; font-weight: 600; margin-bottom: 0.4rem; font-size: 0.92rem; }
+                .form-group { margin-bottom: 0.95rem; min-width: 0; max-width: 100%; }
+                .field-label { display: block; font-weight: 700; margin-bottom: 0.35rem; font-size: 0.89rem; color: var(--text); }
+                .field-label-row {
+                  display: flex;
+                  justify-content: space-between;
+                  align-items: baseline;
+                  gap: 0.5rem;
+                  margin-bottom: 0.35rem;
+                }
+                .field-label-row .field-label { margin-bottom: 0; }
+                .field-hint { margin-top: 0.3rem; }
+                .field-help-row { display: flex; justify-content: space-between; gap: 0.65rem; flex-wrap: wrap; margin-top: 0.32rem; min-width: 0; }
                 .input {
                   width: 100%;
-                  background: var(--bg);
+                  max-width: 100%;
+                  min-width: 0;
+                  background: var(--surface);
                   color: var(--text);
-                  border: 1px solid var(--border);
+                  border: 1.5px solid var(--border-strong);
                   border-radius: 0.5rem;
-                  padding: 0.58rem 0.75rem;
-                  font-size: 0.95rem;
+                  padding: 0.52rem 0.72rem;
+                  font-size: 0.92rem;
                   font-family: inherit;
+                  text-overflow: ellipsis;
                 }
-                .radio-row { display: flex; gap: 1.5rem; flex-wrap: wrap; }
-                .actions { margin-top: 1.15rem; display: flex; gap: 0.75rem; justify-content: flex-start; }
-                .hero-card .actions { justify-content: center; }
+                .input:focus {
+                  border-color: var(--focus-ring);
+                }
+                .input:disabled { background: var(--surface-muted); color: var(--muted); }
+                .radio-cards {
+                  display: grid;
+                  grid-template-columns: repeat(2, minmax(0, 1fr));
+                  gap: 0.6rem;
+                }
+                .radio-card {
+                  display: flex;
+                  align-items: flex-start;
+                  gap: 0.5rem;
+                  padding: 0.58rem 0.72rem;
+                  border: 1.5px solid var(--border-strong);
+                  border-radius: 0.52rem;
+                  background: var(--surface);
+                  cursor: pointer;
+                  min-width: 0;
+                }
+                .radio-card:has(input:checked) {
+                  border-color: var(--peach);
+                  background: var(--primary-soft);
+                }
+                .radio-card input {
+                  margin-top: 0.2rem;
+                  accent-color: var(--primary);
+                  flex-shrink: 0;
+                }
+                .radio-card-title {
+                  display: block;
+                  font-size: 0.88rem;
+                  color: var(--text);
+                  line-height: 1.3;
+                }
+                .radio-card-desc {
+                  display: block;
+                  font-size: 0.77rem;
+                  color: var(--muted);
+                  margin-top: 0.12rem;
+                  line-height: 1.35;
+                }
+                .actions { margin-top: 1rem; display: flex; gap: 0.6rem; flex-wrap: wrap; }
+                .form-actions-bar {
+                  padding-top: 0.9rem;
+                  border-top: 1px solid var(--border);
+                }
+                .actions-center { justify-content: center; }
+                /* Compact Scannable Tables */
                 .table-wrap { overflow-x: auto; }
-                table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
-                th, td { text-align: left; padding: 0.65rem 0.75rem; border-bottom: 1px solid var(--border); }
-                th { color: var(--muted); font-weight: 600; }
+                .erp-table { width: 100%; border-collapse: collapse; font-size: 0.87rem; }
+                .erp-table th, .erp-table td {
+                  text-align: left;
+                  padding: 0.5rem 0.85rem;
+                  border-bottom: 1px solid var(--border);
+                  vertical-align: top;
+                }
+                .erp-table th {
+                  background: var(--surface-muted);
+                  color: var(--text-secondary);
+                  font-weight: 700;
+                  font-size: 0.79rem;
+                  letter-spacing: 0.02em;
+                  border-bottom: 2px solid var(--border-strong);
+                  white-space: nowrap;
+                }
+                .erp-table tbody tr:last-child td { border-bottom: none; }
+                .erp-table tbody tr:hover { background: var(--surface-tint); }
+                .erp-table .num-col { text-align: right; white-space: nowrap; }
+                .cell-strong { font-weight: 700; color: var(--text); }
+                .cell-nowrap { white-space: nowrap; }
+                .ver-chip {
+                  display: inline-block;
+                  padding: 0.08rem 0.42rem;
+                  border-radius: 0.3rem;
+                  background: var(--surface-muted);
+                  border: 1px solid var(--border);
+                  font-size: 0.78rem;
+                  font-weight: 700;
+                }
+                .failure-reason-cell {
+                  color: var(--err-text);
+                  font-weight: 700;
+                  min-width: 200px;
+                }
+                .mobile-nav-toggle { display: none; }
+                .sidebar-backdrop {
+                  position: fixed;
+                  inset: 0;
+                  background: rgba(32, 25, 29, 0.52);
+                  z-index: 35;
+                }
+                .modal-backdrop {
+                  position: fixed;
+                  inset: 0;
+                  background: rgba(32, 25, 29, 0.56);
+                  display: flex;
+                  align-items: center;
+                  justify-content: center;
+                  padding: 1rem;
+                  z-index: 50;
+                }
+                .modal-card {
+                  max-width: 450px;
+                  width: 100%;
+                  margin: 0;
+                }
                 .hidden { display: none !important; }
-                code { background: rgba(15, 23, 42, 0.65); padding: 0.1rem 0.35rem; border-radius: 0.25rem; }
+                code {
+                  background: var(--surface-muted);
+                  color: var(--text);
+                  padding: 0.08rem 0.34rem;
+                  border-radius: 0.25rem;
+                  border: 1px solid var(--border);
+                  font-size: 0.82rem;
+                  overflow-wrap: anywhere;
+                  word-break: break-word;
+                }
+                @media (max-width: 1120px) {
+                  .topbar { flex-wrap: wrap; }
+                  .topbar-guild-picker { order: 3; width: 100%; justify-content: flex-start; flex-wrap: wrap; }
+                }
+                @media (max-width: 860px) {
+                  .mobile-nav-toggle { display: inline-flex; }
+                  .topbar {
+                    position: static;
+                    flex-direction: column;
+                    align-items: stretch;
+                    padding: 0.6rem 0.75rem;
+                    gap: 0.48rem;
+                    width: 100%;
+                    max-width: 100%;
+                  }
+                  .topbar-left {
+                    width: 100%;
+                    flex-shrink: 1;
+                    flex-wrap: wrap;
+                    gap: 0.42rem;
+                  }
+                  .mode-tabs {
+                    display: flex;
+                    width: 100%;
+                    max-width: 100%;
+                  }
+                  .mode-tab {
+                    flex: 1 1 0;
+                    min-width: 0;
+                    text-align: center;
+                    padding: 0.34rem 0.45rem;
+                    font-size: 0.82rem;
+                    white-space: normal;
+                  }
+                  .topbar-right {
+                    width: 100%;
+                    flex-shrink: 1;
+                    flex-wrap: wrap;
+                    justify-content: space-between;
+                    gap: 0.45rem;
+                  }
+                  #current-account-label {
+                    min-width: 0;
+                    overflow-wrap: anywhere;
+                    word-break: break-all;
+                  }
+                  .topbar-guild-picker {
+                    order: 0;
+                    width: 100%;
+                    max-width: 100%;
+                    flex-wrap: wrap;
+                    align-items: center;
+                    justify-content: space-between;
+                    gap: 0.35rem;
+                  }
+                  .topbar-select {
+                    order: 2;
+                    flex: 1 1 100%;
+                    width: 100%;
+                    min-width: 0;
+                    max-width: 100%;
+                    border-radius: 0.5rem;
+                    text-overflow: ellipsis;
+                  }
+                  .erp-shell {
+                    display: block;
+                    width: 100%;
+                    max-width: 100%;
+                  }
+                  .owner-overview-grid,
+                  .owner-primary-metrics,
+                  .welcome-split-grid,
+                  .grid-two,
+                  .radio-cards {
+                    grid-template-columns: minmax(0, 1fr);
+                    gap: 0.75rem;
+                  }
+                  .primary-metric-divider {
+                    height: 1px;
+                    width: 100%;
+                  }
+                  .erp-sidebar {
+                    position: fixed;
+                    top: 0;
+                    left: 0;
+                    bottom: 0;
+                    width: min(260px, 84vw);
+                    z-index: 40;
+                    visibility: hidden;
+                    transform: translateX(-100%);
+                    transition: transform 0.2s ease, visibility 0.2s ease;
+                    box-shadow: 0 10px 28px rgba(32, 25, 29, 0.38);
+                  }
+                  .erp-sidebar.open {
+                    visibility: visible;
+                    transform: translateX(0);
+                  }
+                  .erp-main {
+                    padding: 0.9rem 0.75rem 2rem 0.75rem;
+                    width: 100%;
+                    max-width: 100%;
+                  }
+                  .erp-card { padding: 0.95rem 0.9rem; }
+                  .welcome-main-card, .erp-card-table { padding: 0; }
+                  .card-tint-header, .card-body-padded { padding: 0.9rem; }
+                  .actions .btn { flex: 1 1 auto; min-height: 2.4rem; }
+                }
               </style>
             </head>
             <body>
             """);
     }
 
-    private static void AppendTopNav(
+    private static void AppendTopBar(
         StringBuilder sb,
-        string userDisplay,
+        string? userDisplay,
+        string? roleLabel,
         bool isOwner,
         bool hasManageableGuilds,
         string activeMode,
-        string? csrfToken)
+        IReadOnlyList<ManageableGuildDto>? guilds,
+        string? csrfToken,
+        bool showSidebarToggle)
     {
         sb.AppendLine("""<header class="topbar">""");
         sb.AppendLine("""  <div class="topbar-left">""");
-        sb.AppendLine("""    <a class="brand" href="/">SuDo_bot 網頁管理端</a>""");
+        if (showSidebarToggle)
+        {
+            sb.AppendLine("""    <button type="button" class="btn btn-secondary btn-sm mobile-nav-toggle" id="sidebar-toggle-btn" aria-expanded="false" aria-controls="erp-sidebar" aria-label="開啟或收合側邊導覽">選單</button>""");
+        }
+        sb.AppendLine("""    <a class="brand" href="/"><span class="brand-dot" aria-hidden="true"></span><span>SuDo_bot 管理後台</span></a>""");
+        if (!string.IsNullOrWhiteSpace(roleLabel))
+        {
+            sb.AppendLine($"""    <span class="role-badge" id="current-role-badge">{Encode(roleLabel)}</span>""");
+        }
 
         if (isOwner && hasManageableGuilds)
         {
@@ -942,30 +2588,46 @@ public static class PortalPageRenderer
             var ownerClass = activeMode == "owner" ? "mode-tab active" : "mode-tab";
             sb.AppendLine($"""
                     <nav class="mode-tabs" aria-label="模式切換">
-                      <a class="{serverClass}" href="/?mode=server">伺服器管理介面</a>
+                      <a class="{serverClass}" href="/?mode=server">伺服器管理工作區</a>
                       <a class="{ownerClass}" href="/?mode=owner">Bot 擁有者後台</a>
                     </nav>
                 """);
         }
-        else if (isOwner)
-        {
-            sb.AppendLine("""<span class="badge badge-neutral">Bot 擁有者模式</span>""");
-        }
-        else if (hasManageableGuilds)
-        {
-            sb.AppendLine("""<span class="badge badge-neutral">伺服器管理者模式</span>""");
-        }
 
         sb.AppendLine("""  </div>""");
-        sb.AppendLine("""  <div class="topbar-right">""");
-        sb.AppendLine($"""    <span class="muted small">{Encode(userDisplay)}</span>""");
-        sb.AppendLine("""    <form method="post" action="/auth/logout" style="margin:0;">""");
-        if (!string.IsNullOrWhiteSpace(csrfToken))
+
+        if (activeMode == "server" && guilds is { Count: > 0 })
         {
-            sb.AppendLine($"""      <input type="hidden" name="__RequestVerificationToken" value="{Encode(csrfToken)}" />""");
+            sb.AppendLine("""
+                  <div class="topbar-guild-picker">
+                    <label class="guild-picker-label" for="guild-select">切換伺服器：</label>
+                    <select id="guild-select" class="topbar-select">
+                      <option value="">-- 請選擇伺服器 --</option>
+                """);
+            foreach (var g in guilds)
+            {
+                sb.AppendLine($"""      <option value="{Encode(g.Id)}" data-guild-name="{Encode(g.Name)}">{Encode(g.Name)} ({Encode(g.Id)}) — {Encode(g.RoleLabel)}</option>""");
+            }
+            sb.AppendLine("""
+                    </select>
+                    <span class="sr-only" id="topbar-active-guild">未選擇</span>
+                  </div>
+                """);
         }
-        sb.AppendLine("""      <button type="submit" class="btn btn-secondary">登出</button>""");
-        sb.AppendLine("""    </form>""");
+
+        sb.AppendLine("""  <div class="topbar-right">""");
+        sb.AppendLine("""    <button type="button" class="btn btn-secondary btn-sm theme-toggle-btn" id="theme-toggle-btn" aria-pressed="false" aria-label="切換淺色或深色主題（目前：淺色模式）"><span class="theme-icon" id="theme-toggle-icon" aria-hidden="true">☀</span><span id="theme-toggle-label">淺色</span></button>""");
+        if (!string.IsNullOrWhiteSpace(userDisplay))
+        {
+            sb.AppendLine($"""    <span class="muted small" id="current-account-label">{Encode(userDisplay)}</span>""");
+            sb.AppendLine("""    <form method="post" action="/auth/logout" style="margin:0;">""");
+            if (!string.IsNullOrWhiteSpace(csrfToken))
+            {
+                sb.AppendLine($"""      <input type="hidden" name="__RequestVerificationToken" value="{Encode(csrfToken)}" />""");
+            }
+            sb.AppendLine("""      <button type="submit" class="btn btn-secondary btn-sm">登出</button>""");
+            sb.AppendLine("""    </form>""");
+        }
         sb.AppendLine("""  </div>""");
         sb.AppendLine("""</header>""");
     }

@@ -276,8 +276,11 @@ namespace SuDoBot.Web
                     _ => manageableGuilds.Count > 0 ? "server" : "owner"
                 };
 
+                var activeTab = httpContext.Request.Query["tab"].ToString().Trim().ToLowerInvariant();
+
                 if (effectiveMode == "owner")
                 {
+                    var ownerTab = activeTab is "guilds" or "failures" ? activeTab : "overview";
                     var dashboard = await stateStore.GetOwnerDashboardAsync(ct);
                     return Results.Content(
                         PortalPageRenderer.RenderOwnerPortalPage(
@@ -285,17 +288,20 @@ namespace SuDoBot.Web
                             userCtx.UserId,
                             hasManageableGuilds: manageableGuilds.Count > 0,
                             dashboard,
-                            csrfToken),
+                            csrfToken,
+                            ownerTab),
                         "text/html; charset=utf-8");
                 }
 
+                var serverTab = activeTab == "welcome" ? "welcome" : "overview";
                 return Results.Content(
                     PortalPageRenderer.RenderServerPortalPage(
                         userCtx.Username,
                         userCtx.UserId,
                         isOwner,
                         manageableGuilds,
-                        csrfToken),
+                        csrfToken,
+                        serverTab),
                     "text/html; charset=utf-8");
             });
 
