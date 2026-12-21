@@ -93,9 +93,26 @@ class Member(CogExtension):
 
     @commands.slash_command(description="設定成員離開訊息頻道", dm_permission=False)
     @commands.default_member_permissions(administrator=True)
-    async def set_remove_ch(self, inter, channel_id: int = commands.Param(name="頻道id", large=True)):
+    async def set_remove_ch(
+        self,
+        inter,
+        channel_id: int = commands.Param(name="頻道id", description="輸入0以清除離開通知頻道", large=True),
+    ):
         guild = inter.guild
         answer = YesNoButton()
+
+        if channel_id == 0:
+            if self.store.peek_has_remove_channel(guild.id) is None and not inter.response.is_done():
+                await inter.response.defer()
+            elif not inter.response.is_done():
+                await inter.response.defer()
+            result = await asyncio.to_thread(self.store.try_set_remove_channel, guild.id, "")
+            reply_text = "已清除設定" if result.applied else (result.reason or "此次設定未套用，已保留原離開通知頻道。")
+            if inter.response.is_done():
+                await inter.followup.send(reply_text)
+            else:
+                await inter.response.send_message(reply_text)
+            return
 
         cached_has = self.store.peek_has_remove_channel(guild.id)
         deferred = False

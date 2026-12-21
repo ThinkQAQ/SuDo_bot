@@ -5,13 +5,14 @@ import aiohttp
 import disnake
 from disnake.ext import commands, tasks
 from core.any import CogExtension
+from util.msg_manage_store import MsgManageStore, get_msg_manage_store
 from util.welcome_store import DEFAULT_WELCOME_MESSAGE, WelcomeStore, get_welcome_store
 
 
 class PortalSync(CogExtension):
     """
-    Synchronizes Bot connection status, joined guilds, sendable welcome channels,
-    and versioned welcome settings with the C# SuDo_bot Web Management Portal.
+    Synchronizes Bot connection status, joined guilds, text/sendable channels,
+    versioned welcome & leave settings, and message-log settings with the C# SuDo_bot Web Portal.
     """
 
     def __init__(
@@ -20,9 +21,11 @@ class PortalSync(CogExtension):
         store: Optional[WelcomeStore] = None,
         portal_api_url: Optional[str] = None,
         shared_secret: Optional[str] = None,
+        msg_store: Optional[MsgManageStore] = None,
     ):
         super().__init__(bot)
         self._custom_store = store
+        self._custom_msg_store = msg_store
         self._portal_api_url = (
             portal_api_url if portal_api_url is not None else os.getenv("PORTAL_API_URL", "")
         ).strip().rstrip("/")
@@ -44,12 +47,19 @@ class PortalSync(CogExtension):
         return self._custom_store or get_welcome_store()
 
     @property
+    def msg_store(self) -> MsgManageStore:
+        return self._custom_msg_store or get_msg_manage_store()
+
+    @property
     def is_configured(self) -> bool:
         return bool(self._portal_api_url and self._shared_secret)
 
     @commands.Cog.listener()
     async def on_ready(self):
-        await asyncio.to_thread(self.store.hydrate_from_supabase)
+        await asyncio.gather(
+            asyncio.to_thread(self.store.hydrate_from_supabase),
+            asyncio.to_thread(self.msg_store.hydrate_from_supabase),
+        )
         if self.is_configured and not self.sync_loop.is_running():
             self.sync_loop.start()
 
@@ -90,6 +100,7 @@ class PortalSync(CogExtension):
             return []
 
         sync_started_seq = self.store.get_mutation_seq()
+        msg_sync_started_seq = self.msg_store.get_mutation_seq()
         payload = self.build_sync_payload(override_connected=override_connected)
         session = await self._get_session()
         headers = {
@@ -107,10 +118,28 @@ class PortalSync(CogExtension):
         if authoritative:
             self.store.reconcile_authoritative_applied(authoritative, read_started_seq=sync_started_seq)
 
-        directives = body.get("pendingDirectives") or []
+        authoritative_leave = body.get("authoritativeLeave") or []
+        if authoritative_leave:
+            self.store.reconcile_authoritative_leave(authoritative_leave, read_started_seq=sync_started_seq)
+
+        authoritative_msg = body.get("authoritativeMessageLogs") or []
+        if authoritative_msg:
+            self.msg_store.reconcile_authoritative_applied(authoritative_msg, read_started_seq=msg_sync_started_seq)
+
         results: List[Dict[str, Any]] = []
-        for directive in directives:
+
+        for directive in body.get("pendingDirectives") or []:
             ack_payload = self.apply_directive_locally(directive)
+            results.append(ack_payload)
+            await session.post(f"{self._portal_api_url}/internal/bot/ack", json=ack_payload, headers=headers)
+
+        for leave_dir in body.get("pendingLeaveDirectives") or []:
+            ack_payload = self.apply_leave_directive_locally(leave_dir)
+            results.append(ack_payload)
+            await session.post(f"{self._portal_api_url}/internal/bot/ack", json=ack_payload, headers=headers)
+
+        for msg_dir in body.get("pendingMessageLogDirectives") or []:
+            ack_payload = self.apply_message_log_directive_locally(msg_dir)
             results.append(ack_payload)
             await session.post(f"{self._portal_api_url}/internal/bot/ack", json=ack_payload, headers=headers)
 
@@ -150,6 +179,17 @@ class PortalSync(CogExtension):
                     "removeChannelId": cfg.remove_channel_id,
                     "welcomeMessage": cfg.welcome_message,
                     "appliedVersion": cfg.applied_version,
+                    "leaveAppliedVersion": cfg.leave_applied_version,
+                }
+
+            msg_cfg = self.msg_store.get_guild_config(guild.id)
+            active_msg_log = None
+            if msg_cfg is not None:
+                active_msg_log = {
+                    "editChannelId": msg_cfg.edit_channel_id,
+                    "deleteChannelId": msg_cfg.delete_channel_id,
+                    "ignoredChannelIds": list(msg_cfg.ignored_channel_ids),
+                    "appliedVersion": msg_cfg.applied_version,
                 }
 
             member_count = getattr(guild, "member_count", None)
@@ -163,6 +203,7 @@ class PortalSync(CogExtension):
                     "memberCount": int(member_count or 0),
                     "channels": channels_payload,
                     "activeWelcome": active_welcome,
+                    "activeMessageLog": active_msg_log,
                 }
             )
 
@@ -187,6 +228,7 @@ class PortalSync(CogExtension):
         )
         if not ok:
             return {
+                "kind": "welcome",
                 "guildId": guild_id_str,
                 "version": version,
                 "success": False,
@@ -203,6 +245,7 @@ class PortalSync(CogExtension):
             )
         except Exception as exc:
             return {
+                "kind": "welcome",
                 "guildId": guild_id_str,
                 "version": version,
                 "success": False,
@@ -210,11 +253,186 @@ class PortalSync(CogExtension):
             }
 
         return {
+            "kind": "welcome",
             "guildId": guild_id_str,
             "version": version,
             "success": True,
             "reason": None,
         }
+
+    def apply_leave_directive_locally(self, directive: Dict[str, Any]) -> Dict[str, Any]:
+        guild_id_str = str(directive.get("guildId", "")).strip()
+        version = int(directive.get("version", 0))
+        enabled = bool(directive.get("enabled", False))
+        channel_id_str = str(directive.get("channelId", "") or "").strip()
+
+        ok, error_reason = self._validate_sendable_channel_directive(
+            guild_id_str=guild_id_str,
+            enabled=enabled,
+            channel_id_str=channel_id_str,
+            feature_label="離開通知",
+        )
+        if not ok:
+            return {
+                "kind": "leave",
+                "guildId": guild_id_str,
+                "version": version,
+                "success": False,
+                "reason": error_reason,
+            }
+
+        try:
+            self.store.apply_portal_leave_directive(
+                guild_id=guild_id_str,
+                version=version,
+                enabled=enabled,
+                channel_id=channel_id_str,
+            )
+        except Exception as exc:
+            return {
+                "kind": "leave",
+                "guildId": guild_id_str,
+                "version": version,
+                "success": False,
+                "reason": f"Bot 寫入離開通知設定檔失敗：{type(exc).__name__}",
+            }
+
+        return {
+            "kind": "leave",
+            "guildId": guild_id_str,
+            "version": version,
+            "success": True,
+            "reason": None,
+        }
+
+    def apply_message_log_directive_locally(self, directive: Dict[str, Any]) -> Dict[str, Any]:
+        guild_id_str = str(directive.get("guildId", "")).strip()
+        version = int(directive.get("version", 0))
+        edit_ch = str(directive.get("editChannelId", "") or "").strip()
+        del_ch = str(directive.get("deleteChannelId", "") or "").strip()
+        raw_ignored = directive.get("ignoredChannelIds") or []
+        ignored_list = [str(x or "").strip() for x in raw_ignored if str(x or "").strip()]
+
+        ok, error_reason = self._validate_message_log_directive(
+            guild_id_str=guild_id_str,
+            edit_channel_id=edit_ch,
+            delete_channel_id=del_ch,
+            ignored_channel_ids=ignored_list,
+        )
+        if not ok:
+            return {
+                "kind": "message_logs",
+                "guildId": guild_id_str,
+                "version": version,
+                "success": False,
+                "reason": error_reason,
+            }
+
+        try:
+            self.msg_store.apply_portal_directive(
+                guild_id=guild_id_str,
+                version=version,
+                edit_channel_id=edit_ch,
+                delete_channel_id=del_ch,
+                ignored_channel_ids=ignored_list,
+            )
+        except Exception as exc:
+            return {
+                "kind": "message_logs",
+                "guildId": guild_id_str,
+                "version": version,
+                "success": False,
+                "reason": f"Bot 寫入訊息紀錄設定檔失敗：{type(exc).__name__}",
+            }
+
+        return {
+            "kind": "message_logs",
+            "guildId": guild_id_str,
+            "version": version,
+            "success": True,
+            "reason": None,
+        }
+
+    def _validate_sendable_channel_directive(
+        self,
+        guild_id_str: str,
+        enabled: bool,
+        channel_id_str: str,
+        feature_label: str,
+    ) -> Tuple[bool, Optional[str]]:
+        if not guild_id_str.isdigit():
+            return False, "無效的目標伺服器 ID。"
+
+        guild = self.bot.get_guild(int(guild_id_str))
+        if guild is None:
+            return False, "Bot 目前不在目標伺服器中，無法套用設定。"
+
+        if not enabled:
+            return True, None
+
+        if not channel_id_str.isdigit():
+            return False, f"無效的{feature_label}頻道 ID。"
+
+        channel = guild.get_channel(int(channel_id_str))
+        if channel is None:
+            return False, f"目標伺服器中找不到頻道 ID {channel_id_str}（可能已被刪除）。"
+
+        text_channels = list(getattr(guild, "text_channels", []))
+        if channel not in text_channels and not isinstance(channel, disnake.TextChannel):
+            return False, f"頻道 #{getattr(channel, 'name', channel_id_str)} 不是文字頻道。"
+
+        me = getattr(guild, "me", None)
+        if me is None and getattr(self.bot, "user", None) is not None and hasattr(guild, "get_member"):
+            me = guild.get_member(self.bot.user.id)
+
+        if not self._can_bot_send_in_channel(channel, me):
+            return False, f"Bot 在頻道 #{getattr(channel, 'name', channel_id_str)} ({channel_id_str}) 缺少檢視或發送訊息權限。"
+
+        return True, None
+
+    def _validate_message_log_directive(
+        self,
+        guild_id_str: str,
+        edit_channel_id: str,
+        delete_channel_id: str,
+        ignored_channel_ids: List[str],
+    ) -> Tuple[bool, Optional[str]]:
+        if not guild_id_str.isdigit():
+            return False, "無效的目標伺服器 ID。"
+
+        guild = self.bot.get_guild(int(guild_id_str))
+        if guild is None:
+            return False, "Bot 目前不在目標伺服器中，無法套用設定。"
+
+        if edit_channel_id:
+            ok, reason = self._validate_sendable_channel_directive(
+                guild_id_str,
+                enabled=True,
+                channel_id_str=edit_channel_id,
+                feature_label="編輯紀錄",
+            )
+            if not ok:
+                return False, reason
+
+        if delete_channel_id:
+            ok, reason = self._validate_sendable_channel_directive(
+                guild_id_str,
+                enabled=True,
+                channel_id_str=delete_channel_id,
+                feature_label="刪除紀錄",
+            )
+            if not ok:
+                return False, reason
+
+        text_channels = list(getattr(guild, "text_channels", []))
+        for ign_id in ignored_channel_ids:
+            if not ign_id.isdigit():
+                return False, f"排除清單包含無效的頻道 ID：{ign_id}"
+            ch = guild.get_channel(int(ign_id))
+            if ch is None or (ch not in text_channels and not isinstance(ch, disnake.TextChannel)):
+                return False, f"排除頻道 ID {ign_id} 不屬於此伺服器或已被刪除。"
+
+        return True, None
 
     def _validate_directive_against_bot(
         self,
@@ -241,25 +459,12 @@ class PortalSync(CogExtension):
         if len(trimmed_msg) > 2000:
             return False, "歡迎訊息超過 2000 字元上限。"
 
-        if not channel_id_str.isdigit():
-            return False, "無效的歡迎頻道 ID。"
-
-        channel = guild.get_channel(int(channel_id_str))
-        if channel is None:
-            return False, f"目標伺服器中找不到頻道 ID {channel_id_str}（可能已被刪除）。"
-
-        text_channels = list(getattr(guild, "text_channels", []))
-        if channel not in text_channels and not isinstance(channel, disnake.TextChannel):
-            return False, f"頻道 #{getattr(channel, 'name', channel_id_str)} 不是文字頻道。"
-
-        me = getattr(guild, "me", None)
-        if me is None and getattr(self.bot, "user", None) is not None and hasattr(guild, "get_member"):
-            me = guild.get_member(self.bot.user.id)
-
-        if not self._can_bot_send_in_channel(channel, me):
-            return False, f"Bot 在頻道 #{getattr(channel, 'name', channel_id_str)} ({channel_id_str}) 缺少檢視或發送訊息權限。"
-
-        return True, None
+        return self._validate_sendable_channel_directive(
+            guild_id_str=guild_id_str,
+            enabled=True,
+            channel_id_str=channel_id_str,
+            feature_label="歡迎",
+        )
 
     @staticmethod
     def _can_bot_send_in_channel(channel: Any, me: Any) -> bool:

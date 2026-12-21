@@ -193,6 +193,109 @@ class SupabaseWelcomeClient:
         if status < 200 or status >= 300:
             raise RuntimeError(f"Supabase force UPSERT guild {row.get('guild_id')} failed with HTTP {status}")
 
+    def fetch_all_message_log_rows(self) -> List[Dict[str, Any]]:
+        status, body = self._request("GET", "/rest/v1/guild_message_log_settings?select=*")
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase GET guild_message_log_settings failed with HTTP {status}")
+        if not body.strip():
+            return []
+        parsed = json.loads(body)
+        return parsed if isinstance(parsed, list) else []
+
+    def fetch_message_log_row(self, guild_id: str) -> Optional[Dict[str, Any]]:
+        encoded_id = quote(str(guild_id), safe="")
+        status, body = self._request(
+            "GET",
+            f"/rest/v1/guild_message_log_settings?guild_id=eq.{encoded_id}&select=*&limit=1",
+        )
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase GET guild_message_log_settings {guild_id} failed with HTTP {status}")
+        rows = json.loads(body) if body.strip() else []
+        if isinstance(rows, list) and rows:
+            return rows[0]
+        return None
+
+    def seed_guild_message_log_if_absent_atomic(
+        self,
+        guild_id: str,
+        edit_channel_id: str,
+        delete_channel_id: str,
+        ignored_channel_ids: List[str],
+        version: int = 1,
+        updated_by: str = "json-import",
+    ) -> Optional[Dict[str, Any]]:
+        cleaned_ignored: List[str] = []
+        seen = set()
+        for ch in ignored_channel_ids or []:
+            val = str(ch or "").strip()
+            if val and val not in seen:
+                seen.add(val)
+                cleaned_ignored.append(val)
+
+        payload = json.dumps(
+            {
+                "p_guild_id": str(guild_id).strip(),
+                "p_edit_channel_id": str(edit_channel_id or "").strip(),
+                "p_delete_channel_id": str(delete_channel_id or "").strip(),
+                "p_ignored_channel_ids": cleaned_ignored,
+                "p_version": max(1, int(version)),
+                "p_updated_by": updated_by,
+            },
+            ensure_ascii=False,
+        )
+        status, body = self._request(
+            "POST",
+            "/rest/v1/rpc/seed_guild_message_log_if_absent",
+            body=payload,
+            extra_headers={"Content-Type": "application/json"},
+        )
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase RPC seed_guild_message_log_if_absent failed with HTTP {status}")
+        rows = json.loads(body) if body.strip() else []
+        return rows[0] if isinstance(rows, list) and rows else None
+
+    def apply_slash_message_log_mutation_atomic(
+        self,
+        guild_id: str,
+        op: str,
+        channel_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        payload = json.dumps(
+            {
+                "p_guild_id": str(guild_id).strip(),
+                "p_op": str(op).strip(),
+                "p_channel_id": str(channel_id or "").strip(),
+            },
+            ensure_ascii=False,
+        )
+        status, body = self._request(
+            "POST",
+            "/rest/v1/rpc/apply_slash_message_log_mutation",
+            body=payload,
+            extra_headers={"Content-Type": "application/json"},
+        )
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase RPC apply_slash_message_log_mutation failed with HTTP {status}")
+        rows = json.loads(body) if body.strip() else []
+        return rows[0] if isinstance(rows, list) and rows else None
+
+    def force_upsert_message_log_row(self, row: Dict[str, Any]) -> None:
+        payload = json.dumps(row, ensure_ascii=False)
+        extra_headers = {
+            "Prefer": "resolution=merge-duplicates,return=minimal",
+            "Content-Type": "application/json",
+        }
+        status, _ = self._request(
+            "POST",
+            "/rest/v1/guild_message_log_settings?on_conflict=guild_id",
+            body=payload,
+            extra_headers=extra_headers,
+        )
+        if status < 200 or status >= 300:
+            raise RuntimeError(
+                f"Supabase force UPSERT guild_message_log_settings {row.get('guild_id')} failed with HTTP {status}"
+            )
+
     def _request(
         self,
         method: str,
@@ -342,6 +445,114 @@ def import_legacy_welcome_json_to_supabase(
             channel_id=str(row_to_write["applied_channel_id"] or ""),
             remove_channel_id=str(row_to_write["member_remove_channel"] or ""),
             welcome_message=str(row_to_write["applied_welcome_message"] or DEFAULT_WELCOME_MESSAGE),
+            version=int(row_to_write["applied_version"] or 1),
+            updated_by="json-import",
+        )
+        imported.append(gid)
+
+    return {"imported": imported, "skipped": skipped}
+
+
+def build_message_log_supabase_row_from_legacy_entry(
+    guild_id: str,
+    entry: Dict[str, Any],
+    updated_by: str = "json-import",
+) -> Dict[str, Any]:
+    edit_ch = str(entry.get("msg_edit_channel_id", "") or "").strip()
+    del_ch = str(entry.get("msg_delete_channel_id", "") or "").strip()
+    raw_ignored = entry.get("non-listening_channel")
+    ignored: List[str] = []
+    seen = set()
+    if isinstance(raw_ignored, list):
+        for item in raw_ignored:
+            val = str(item or "").strip()
+            if val and val not in seen:
+                seen.add(val)
+                ignored.append(val)
+
+    raw_ver = entry.get("applied_version")
+    version = int(raw_ver) if (isinstance(raw_ver, int) and raw_ver >= 1) else 1
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    return {
+        "guild_id": str(guild_id).strip(),
+        "next_version": version + 1,
+        "applied_version": version,
+        "applied_edit_channel_id": edit_ch,
+        "applied_delete_channel_id": del_ch,
+        "applied_ignored_channel_ids": ignored,
+        "applied_updated_at": now_iso,
+        "applied_updated_by": updated_by,
+        "latest_version": version,
+        "latest_edit_channel_id": edit_ch,
+        "latest_delete_channel_id": del_ch,
+        "latest_ignored_channel_ids": ignored,
+        "latest_status": "Applied",
+        "latest_failure_reason": None,
+        "latest_updated_at": now_iso,
+        "latest_updated_by": updated_by,
+        "updated_at": now_iso,
+    }
+
+
+def import_legacy_msg_manage_json_to_supabase(
+    json_path: str,
+    client: SupabaseWelcomeClient,
+    dry_run: bool = False,
+    force: bool = False,
+) -> Dict[str, List[str]]:
+    """
+    Imports legacy `msg_manage_setting.json` into Supabase `public.guild_message_log_settings`.
+    Idempotent & atomic by default (`seed_guild_message_log_if_absent` RPC).
+    """
+    if not os.path.exists(json_path):
+        raise FileNotFoundError(f"JSON file not found: {json_path}")
+
+    with open(json_path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+
+    if not isinstance(raw, dict):
+        raise ValueError("Root of msg_manage_setting.json must be a JSON object mapping guild_id -> settings")
+
+    existing_rows: Dict[str, Dict[str, Any]] = {}
+    if not dry_run and not force:
+        for row in client.fetch_all_message_log_rows():
+            gid = str(row.get("guild_id", "")).strip()
+            if gid:
+                existing_rows[gid] = row
+
+    imported: List[str] = []
+    skipped: List[str] = []
+
+    for guild_id, entry in sorted(raw.items(), key=lambda kv: str(kv[0])):
+        gid = str(guild_id).strip()
+        if not gid.isdigit() or not isinstance(entry, dict):
+            skipped.append(gid)
+            continue
+
+        row_to_write = build_message_log_supabase_row_from_legacy_entry(gid, entry)
+        if dry_run:
+            imported.append(gid)
+            continue
+
+        if force:
+            client.force_upsert_message_log_row(row_to_write)
+            imported.append(gid)
+            continue
+
+        existing = existing_rows.get(gid)
+        already_has_version = existing is not None and (
+            existing.get("applied_version") is not None or existing.get("latest_version") is not None
+        )
+        if already_has_version:
+            skipped.append(gid)
+            continue
+
+        client.seed_guild_message_log_if_absent_atomic(
+            guild_id=gid,
+            edit_channel_id=str(row_to_write["applied_edit_channel_id"] or ""),
+            delete_channel_id=str(row_to_write["applied_delete_channel_id"] or ""),
+            ignored_channel_ids=list(row_to_write["applied_ignored_channel_ids"] or []),
             version=int(row_to_write["applied_version"] or 1),
             updated_by="json-import",
         )

@@ -44,6 +44,11 @@ public interface IDiscordPermissionService
         string guildId,
         string channelId,
         CancellationToken ct = default);
+
+    Task<ChannelValidationResult> ValidateGuildTextChannelBelongsToGuildAsync(
+        string guildId,
+        string channelId,
+        CancellationToken ct = default);
 }
 
 public sealed class DiscordApiPermissionService : IDiscordPermissionService
@@ -266,6 +271,48 @@ public sealed class DiscordApiPermissionService : IDiscordPermissionService
         }
 
         return new ChannelValidationResult(true, null);
+    }
+
+    public async Task<ChannelValidationResult> ValidateGuildTextChannelBelongsToGuildAsync(
+        string guildId,
+        string channelId,
+        CancellationToken ct = default)
+    {
+        if (!IsValidSnowflake(channelId))
+        {
+            return new ChannelValidationResult(false, "排除清單包含格式無效的頻道 ID。");
+        }
+
+        var syncedGuild = await _stateStore.GetSyncedGuildAsync(guildId, ct);
+        if (syncedGuild is not null && syncedGuild.Channels.Count > 0)
+        {
+            var ch = syncedGuild.Channels.FirstOrDefault(c => string.Equals(c.Id, channelId, StringComparison.Ordinal));
+            if (ch is null)
+            {
+                return new ChannelValidationResult(false, $"頻道 ID {channelId} 不屬於此伺服器或不是文字頻道。");
+            }
+
+            return new ChannelValidationResult(true, null);
+        }
+
+        if (!string.IsNullOrWhiteSpace(_options.BotToken))
+        {
+            var liveChannels = await FetchBotSendableChannelsViaApiAsync(guildId, ct);
+            if (liveChannels is null)
+            {
+                return new ChannelValidationResult(false, "無法向 Discord 驗證目標伺服器頻道狀態。");
+            }
+
+            var ch = liveChannels.FirstOrDefault(c => string.Equals(c.Id, channelId, StringComparison.Ordinal));
+            if (ch is null)
+            {
+                return new ChannelValidationResult(false, $"頻道 ID {channelId} 不存在、不屬於此伺服器或非文字頻道。");
+            }
+
+            return new ChannelValidationResult(true, null);
+        }
+
+        return new ChannelValidationResult(false, "目前無法驗證伺服器頻道清單（Bot 尚未同步頻道資訊）。");
     }
 
     private static bool IsValidSnowflake(string? id)

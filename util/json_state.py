@@ -44,11 +44,11 @@ JSON_STATE_INVENTORY: List[JsonStateFileSpec] = [
     ),
     JsonStateFileSpec(
         filename="msg_manage_setting.json",
-        owner_module="cogs/msg_manage.py",
+        owner_module="cogs/msg_manage.py, cogs/portal_sync.py, util/msg_manage_store.py",
         root_type="dict",
-        persistence_mode="local-json",
+        persistence_mode="supabase-with-local-cache",
         mutable_user_state=True,
-        description="訊息編輯／刪除紀錄頻道與忽略頻道設定（仍寫入本機 JSON）。",
+        description="訊息編輯／刪除紀錄頻道與排除清單設定（已由 Supabase PostgreSQL 持久化，本機檔案作為執行期快取）。",
     ),
     JsonStateFileSpec(
         filename="reminder.json",

@@ -20,6 +20,7 @@ class GuildWelcomeConfig:
     remove_channel_id: str
     welcome_message: str
     applied_version: Optional[int]
+    leave_applied_version: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +172,9 @@ class WelcomeStore:
                     existing["member_remove_channel"] = str(row.get("member_remove_channel", "") or "").strip()
                     if isinstance(raw_rem_ver, int) and raw_rem_ver > self._remove_db_version.get(gid, 0):
                         self._remove_db_version[gid] = raw_rem_ver
+                    raw_leave_ver = row.get("leave_applied_version")
+                    if isinstance(raw_leave_ver, int):
+                        existing["leave_applied_version"] = raw_leave_ver
 
                 applied_ver = row.get("applied_version")
                 local_ver = existing.get("applied_version")
@@ -267,6 +271,9 @@ class WelcomeStore:
         raw_ver = entry.get("applied_version")
         applied_ver = int(raw_ver) if isinstance(raw_ver, int) else None
 
+        raw_leave_ver = entry.get("leave_applied_version")
+        leave_applied_ver = int(raw_leave_ver) if isinstance(raw_leave_ver, int) else None
+
         return GuildWelcomeConfig(
             guild_id=key,
             enabled=enabled,
@@ -274,6 +281,7 @@ class WelcomeStore:
             remove_channel_id=remove_ch,
             welcome_message=welcome_msg,
             applied_version=applied_ver,
+            leave_applied_version=leave_applied_ver,
         )
 
     def get_guild_config(self, guild_id: int | str) -> Optional[GuildWelcomeConfig]:
@@ -477,6 +485,26 @@ class WelcomeStore:
                     config=self.get_guild_config(key),
                 )
 
+            if isinstance(db_row, dict) and db_row.get("leave_latest_status") == "Pending":
+                with self._lock:
+                    latest_cache = self._ensure_local_loaded_unlocked()
+                    confirmed_rem = str(db_row.get("member_remove_channel", "") or "").strip()
+                    data = copy.deepcopy(latest_cache)
+                    entry = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
+                    entry["member_remove_channel"] = confirmed_rem
+                    raw_lver = db_row.get("leave_applied_version")
+                    if isinstance(raw_lver, int):
+                        entry["leave_applied_version"] = raw_lver
+                    data[key] = entry
+                    if data != latest_cache:
+                        self._write_atomic_unlocked(data)
+                        self._cache = data
+                    return RemoveChannelUpdateResult(
+                        applied=False,
+                        reason="此次設定未套用：管理頁目前有待套用的離開通知設定版本，已保留原離開通知頻道。",
+                        config=self._parse_guild_entry(key, self._ensure_local_loaded_unlocked().get(key)),
+                    )
+
             db_rem_ver = db_row.get("remove_channel_version") if isinstance(db_row, dict) else None
             if isinstance(db_rem_ver, int):
                 with self._lock:
@@ -493,6 +521,9 @@ class WelcomeStore:
                     data = copy.deepcopy(latest_cache)
                     entry = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
                     entry["member_remove_channel"] = effective_rem
+                    raw_lver = db_row.get("leave_applied_version")
+                    if isinstance(raw_lver, int):
+                        entry["leave_applied_version"] = raw_lver
                     data[key] = entry
                     self._remove_db_version[key] = db_rem_ver
                     self._bump_remove_epoch_unlocked(key)
@@ -547,6 +578,10 @@ class WelcomeStore:
             data = copy.deepcopy(latest_cache)
             entry = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
             entry["member_remove_channel"] = remove_ch
+            if not client.is_configured:
+                prev_lver = entry.get("leave_applied_version")
+                base_lver = int(prev_lver) if isinstance(prev_lver, int) else 0
+                entry["leave_applied_version"] = base_lver + 1
             data[key] = entry
             self._bump_remove_epoch_unlocked(key)
             self._write_atomic_unlocked(data)
@@ -594,6 +629,82 @@ class WelcomeStore:
             self._write_atomic_unlocked(data)
             self._cache = data
             return self._parse_guild_entry(key, self._cache.get(key))  # type: ignore[return-value]
+
+    def apply_portal_leave_directive(
+        self,
+        guild_id: int | str,
+        version: int,
+        enabled: bool,
+        channel_id: str,
+    ) -> GuildWelcomeConfig:
+        """
+        Atomically applies a validated portal leave-notification directive for `guild_id` under `self._lock`
+        without altering other guilds or welcome message settings.
+        """
+        self._ensure_loaded()
+        with self._lock:
+            latest_cache = self._ensure_local_loaded_unlocked()
+            data = copy.deepcopy(latest_cache)
+            key = str(guild_id)
+            existing = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
+
+            normalized_ch = str(channel_id or "").strip() if enabled else ""
+            existing["member_remove_channel"] = normalized_ch
+            existing["leave_applied_version"] = int(version)
+
+            data[key] = existing
+            self._bump_remove_epoch_unlocked(key)
+            self._write_atomic_unlocked(data)
+            self._cache = data
+            return self._parse_guild_entry(key, self._cache.get(key))  # type: ignore[return-value]
+
+    def reconcile_authoritative_leave(
+        self,
+        leave_items: List[Dict[str, Any]],
+        read_started_seq: Optional[int] = None,
+    ) -> None:
+        if not leave_items:
+            return
+
+        self._ensure_loaded()
+        with self._lock:
+            latest_cache = self._ensure_local_loaded_unlocked()
+            data = copy.deepcopy(latest_cache)
+            changed = False
+
+            for item in leave_items:
+                gid = str(item.get("guildId", "") or "").strip()
+                if not gid.isdigit():
+                    continue
+
+                remote_ver = int(item.get("version", 0) or 0)
+                if remote_ver <= 0:
+                    continue
+
+                existing = dict(data.get(gid) or {"member_join_channel": "", "member_remove_channel": ""})
+                local_ver = existing.get("leave_applied_version")
+                remove_mutated_since_read = (
+                    read_started_seq is not None and self._remove_channel_epoch.get(gid, 0) > read_started_seq
+                )
+                if remove_mutated_since_read and (not isinstance(local_ver, int) or local_ver >= remote_ver):
+                    continue
+                if isinstance(local_ver, int) and local_ver >= remote_ver:
+                    continue
+
+                enabled = bool(item.get("enabled", False))
+                ch_id = str(item.get("channelId", "") or "").strip() if enabled else ""
+                existing["member_remove_channel"] = ch_id
+                existing["leave_applied_version"] = remote_ver
+                self._bump_remove_epoch_unlocked(gid)
+                data[gid] = existing
+                changed = True
+
+            if changed:
+                self._cache = data
+                try:
+                    self._write_atomic_unlocked(data)
+                except OSError:
+                    pass
 
     def reconcile_authoritative_applied(
         self,

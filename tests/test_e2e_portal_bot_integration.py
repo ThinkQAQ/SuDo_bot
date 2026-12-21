@@ -16,6 +16,7 @@ from disnake.ext import commands
 
 from cogs.member import Member
 from cogs.portal_sync import PortalSync
+from util.msg_manage_store import set_msg_manage_store
 from util.welcome_store import WelcomeStore, set_welcome_store
 from tests.test_portal_welcome import FakeBot, FakeGuild, FakeTextChannel
 
@@ -72,9 +73,13 @@ class CrossProcessPortalAndCogTests(unittest.IsolatedAsyncioTestCase):
                     json.dump(content, f)
 
             temp_welcome_path = os.path.join(tmp_json_dir, "member_welcome.json")
+            temp_msg_path = os.path.join(tmp_json_dir, "msg_manage_setting.json")
             prev_env = os.environ.get("WELCOME_CONFIG_PATH")
+            prev_msg_env = os.environ.get("MSG_MANAGE_CONFIG_PATH")
             os.environ["WELCOME_CONFIG_PATH"] = temp_welcome_path
+            os.environ["MSG_MANAGE_CONFIG_PATH"] = temp_msg_path
             set_welcome_store(None)
+            set_msg_manage_store(None)
             try:
                 os.chdir(tmp_dir)
                 intents = disnake.Intents.all()
@@ -94,19 +99,37 @@ class CrossProcessPortalAndCogTests(unittest.IsolatedAsyncioTestCase):
                     msg_cog.clean_audit_variable.cancel()
 
                 self.assertIn("cogs.member", loaded_cogs)
+                self.assertIn("cogs.msg_manage", loaded_cogs)
                 self.assertIn("cogs.portal_sync", loaded_cogs)
                 self.assertIsNotNone(bot.get_cog("Member"))
+                self.assertIsNotNone(bot.get_cog("MsgManage"))
                 self.assertIsNotNone(bot.get_cog("PortalSync"))
 
                 slash_names = {cmd.name for cmd in bot.slash_commands}
-                self.assertTrue({"avatar", "set_join_ch", "set_remove_ch"}.issubset(slash_names))
+                self.assertTrue(
+                    {
+                        "avatar",
+                        "set_join_ch",
+                        "set_remove_ch",
+                        "set_msg_edit_ch",
+                        "set_msg_delete_ch",
+                        "set_non_listening_msg_ch",
+                        "remove_non_listening_msg_ch",
+                        "list_msg_manage_setting",
+                    }.issubset(slash_names)
+                )
             finally:
                 os.chdir(repo_root)
                 set_welcome_store(None)
+                set_msg_manage_store(None)
                 if prev_env is None:
                     os.environ.pop("WELCOME_CONFIG_PATH", None)
                 else:
                     os.environ["WELCOME_CONFIG_PATH"] = prev_env
+                if prev_msg_env is None:
+                    os.environ.pop("MSG_MANAGE_CONFIG_PATH", None)
+                else:
+                    os.environ["MSG_MANAGE_CONFIG_PATH"] = prev_msg_env
 
     async def test_live_csharp_portal_and_python_bot_end_to_end_sync(self):
         """

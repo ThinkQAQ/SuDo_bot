@@ -617,7 +617,12 @@ public static class PortalPageRenderer
         string csrfToken,
         string activeTab = "overview")
     {
-        var normalizedTab = activeTab == "welcome" ? "welcome" : "overview";
+        var normalizedTab = activeTab switch
+        {
+            "welcome" or "welcome-leave" => "welcome",
+            "message-logs" => "message-logs",
+            _ => "overview"
+        };
         var sb = new StringBuilder();
         AppendHtmlHeader(sb, "伺服器管理工作區 - SuDo_bot 管理後台", csrfToken);
         AppendTopBar(
@@ -655,7 +660,13 @@ public static class PortalPageRenderer
 
         var overviewHidden = normalizedTab == "overview" ? string.Empty : " hidden";
         var welcomeHidden = normalizedTab == "welcome" ? string.Empty : " hidden";
-        var pageTitle = normalizedTab == "welcome" ? "歡迎設定" : "伺服器總覽";
+        var msgLogsHidden = normalizedTab == "message-logs" ? string.Empty : " hidden";
+        var pageTitle = normalizedTab switch
+        {
+            "welcome" => "歡迎與離開",
+            "message-logs" => "訊息紀錄",
+            _ => "伺服器總覽"
+        };
 
         sb.AppendLine("""
             <div class="erp-shell">
@@ -672,10 +683,14 @@ public static class PortalPageRenderer
                   <div class="sidebar-guild-name" id="sidebar-guild-indicator">尚未選擇伺服器</div>
                 </div>
                 <nav class="sidebar-nav" aria-label="伺服器管理頁面">
+                  <div class="sidebar-group-label">工作區</div>
             """);
 
         AppendServerNavButton(sb, "nav-server-overview", "overview", "總覽", normalizedTab == "overview");
-        AppendServerNavButton(sb, "nav-server-welcome", "welcome", "歡迎設定", normalizedTab == "welcome");
+        sb.AppendLine("""      <div class="sidebar-group-label">社群設定</div>""");
+        AppendServerNavButton(sb, "nav-server-welcome", "welcome", "歡迎與離開", normalizedTab == "welcome");
+        sb.AppendLine("""      <div class="sidebar-group-label">管理工具</div>""");
+        AppendServerNavButton(sb, "nav-server-message-logs", "message-logs", "訊息紀錄", normalizedTab == "message-logs");
 
         sb.AppendLine($"""
                 </nav>
@@ -704,40 +719,56 @@ public static class PortalPageRenderer
 
                 <section id="server-empty-guide" class="erp-card empty-guide-card">
                   <h2>請先選擇要管理的伺服器</h2>
-                  <p class="muted">由頂部「切換伺服器」選單選取目標 Discord 伺服器後，即可檢視生效版本或編輯歡迎訊息設定。</p>
+                  <p class="muted">由頂部「切換伺服器」選單選取目標 Discord 伺服器後，即可查看總覽摘要、設定歡迎與離開通知或管理訊息紀錄。</p>
                 </section>
 
                 <section id="guild-settings-panel" class="hidden">
                   <div id="server-tab-overview" class="erp-view{overviewHidden}" aria-labelledby="nav-server-overview">
                     <div class="grid-two">
                       <section class="erp-card erp-section">
-                        <div class="erp-section-title">目前生效狀態</div>
+                        <div class="erp-section-header side-card-header">
+                          <span class="erp-section-title no-border">歡迎與離開生效狀態</span>
+                          <span id="overview-bot-badge" class="badge badge-neutral">Bot 未知</span>
+                        </div>
                         <p id="overview-applied-text" class="erp-section-body">尚未選擇伺服器</p>
+                        <p id="overview-leave-text" class="muted small overview-sub-line">離開通知：尚未選擇伺服器</p>
                       </section>
                       <section class="erp-card erp-section">
-                        <div class="erp-section-title">最新一次設定結果</div>
+                        <div class="erp-section-title">最新同步與變更結果</div>
                         <p id="overview-latest-text" class="erp-section-body">尚未選擇伺服器</p>
+                        <p id="overview-channel-stats" class="muted small overview-sub-line">頻道資訊：尚未選擇伺服器</p>
                       </section>
                     </div>
-                    <section class="erp-card">
-                      <div class="section-header">
+                    <div class="grid-two">
+                      <section class="erp-card module-entry-card">
                         <div>
-                          <h2>歡迎設定管理</h2>
-                          <p class="muted small">調整歡迎開關、發送頻道與訊息內容；送出後由 Bot 驗證並確認套用。</p>
+                          <div class="card-eyebrow">社群設定</div>
+                          <h2>歡迎與離開</h2>
+                          <p class="muted small section-sub">管理新成員歡迎訊息與成員離開通知頻道；變更送出後經 Bot 確認套用。</p>
                         </div>
                         <div class="actions-inline">
                           <button type="button" class="btn btn-secondary" id="overview-reload-btn">重新讀取</button>
-                          <button type="button" class="btn btn-primary" id="goto-welcome-btn">編輯歡迎設定</button>
+                          <button type="button" class="btn btn-primary" id="goto-welcome-btn">前往歡迎與離開</button>
                         </div>
-                      </div>
-                    </section>
+                      </section>
+                      <section class="erp-card module-entry-card">
+                        <div>
+                          <div class="card-eyebrow">管理工具</div>
+                          <h2>訊息紀錄</h2>
+                          <p id="overview-msglog-summary" class="muted small section-sub">尚未選擇伺服器</p>
+                        </div>
+                        <div class="actions-inline">
+                          <button type="button" class="btn btn-primary" id="goto-msglogs-btn">前往訊息紀錄</button>
+                        </div>
+                      </section>
+                    </div>
                   </div>
 
                   <div id="server-tab-welcome" class="erp-view{welcomeHidden}" aria-labelledby="nav-server-welcome">
                     <div class="welcome-split-grid">
                       <section class="erp-card welcome-main-card">
                         <div class="card-tint-header">
-                          <h2>設定編輯</h2>
+                          <h2>設定編輯（歡迎訊息）</h2>
                           <p class="muted small section-sub">送出後標記「等待套用」，經 Bot 驗證確認後轉為「已套用」。</p>
                         </div>
             """);
@@ -819,6 +850,171 @@ public static class PortalPageRenderer
                         <p class="side-next-step muted small" id="summary-next-step">請先從頂部選取要管理的 Discord 伺服器。</p>
                       </aside>
                     </div>
+
+                    <div id="leave-alert" class="alert hidden section-stack-gap" role="status" aria-live="polite"></div>
+                    <div id="leave-failure-box" class="alert alert-error hidden section-stack-gap" role="alert"></div>
+
+                    <div class="welcome-split-grid section-stack-gap">
+                      <section class="erp-card welcome-main-card">
+                        <div class="card-tint-header">
+                          <h2>離開通知設定</h2>
+                          <p class="muted small section-sub">設定成員離開伺服器時的通知頻道（與 Discord <code>/set_remove_ch</code> 共用設定來源），或選擇停用離開通知。</p>
+                        </div>
+
+                        <form id="leave-form" class="card-body-padded">
+                          <div class="form-group">
+                            <span class="field-label" id="leave-switch-label">離開通知開關</span>
+                            <div class="radio-cards" role="radiogroup" aria-labelledby="leave-switch-label">
+                              <label class="radio-card" for="leave-enabled-true">
+                                <input type="radio" name="leave-enabled" id="leave-enabled-true" value="true">
+                                <span>
+                                  <strong class="radio-card-title">啟用離開通知</strong>
+                                  <small class="radio-card-desc">成員離開時於指定頻道發送通知</small>
+                                </span>
+                              </label>
+                              <label class="radio-card" for="leave-enabled-false">
+                                <input type="radio" name="leave-enabled" id="leave-enabled-false" value="false" checked>
+                                <span>
+                                  <strong class="radio-card-title">停用／不發送</strong>
+                                  <small class="radio-card-desc">成員離開時不發送頻道通知</small>
+                                </span>
+                              </label>
+                            </div>
+                          </div>
+
+                          <div id="leave-fields">
+                            <div class="form-group">
+                              <label class="field-label" for="leave-channel-select">離開通知頻道</label>
+                              <select id="leave-channel-select" class="input"></select>
+                              <div class="field-hint muted small">僅列出 SuDo_bot 具備檢視與發送訊息權限的文字頻道。</div>
+                            </div>
+                          </div>
+
+                          <div class="actions form-actions-bar">
+                            <button type="submit" class="btn btn-primary" id="save-leave-btn" disabled>儲存離開通知</button>
+                            <button type="button" class="btn btn-secondary" id="reload-leave-btn" disabled>重新讀取</button>
+                          </div>
+                        </form>
+                      </section>
+
+                      <aside id="leave-applied-summary" class="erp-card welcome-side-card" aria-label="目前生效離開通知摘要">
+                        <div class="erp-section-header side-card-header">
+                          <h2>離開通知目前生效</h2>
+                          <span id="leave-status-badge" class="badge badge-neutral">尚未選擇</span>
+                        </div>
+
+                        <dl class="meta-list">
+                          <div class="meta-row">
+                            <dt>生效版本</dt>
+                            <dd class="mono" id="leave-applied-version-val">尚無版本</dd>
+                          </div>
+                          <div class="meta-row">
+                            <dt>通知頻道</dt>
+                            <dd id="leave-applied-channel-val">尚未設定</dd>
+                          </div>
+                          <div class="meta-row">
+                            <dt>最新同步</dt>
+                            <dd class="mono small" id="leave-version-label">尚無版本資訊</dd>
+                          </div>
+                        </dl>
+
+                        <div class="side-preview-label">生效設定內容</div>
+                        <div class="summary-box">
+                          <span id="leave-applied-summary-text">尚未設定</span>
+                        </div>
+
+                        <p class="side-next-step muted small" id="leave-next-step">請先從頂部選取要管理的 Discord 伺服器。</p>
+                      </aside>
+                    </div>
+                  </div>
+            """);
+
+        sb.AppendLine($"""
+                  <div id="server-tab-message-logs" class="erp-view{msgLogsHidden}" aria-labelledby="nav-server-message-logs">
+            """);
+
+        sb.AppendLine("""
+                    <div id="msglog-alert" class="alert hidden" role="status" aria-live="polite"></div>
+                    <div id="msglog-failure-box" class="alert alert-error hidden" role="alert"></div>
+
+                    <div class="welcome-split-grid">
+                      <section class="erp-card welcome-main-card">
+                        <div class="card-tint-header">
+                          <h2>訊息紀錄設定</h2>
+                          <p class="muted small section-sub">設定訊息編輯與刪除紀錄的目的頻道及排除清單（與 Discord <code>/set_msg_edit_ch</code>、<code>/set_msg_delete_ch</code>、<code>/set_non_listening_msg_ch</code> 共用設定來源）。</p>
+                        </div>
+
+                        <form id="msglog-form" class="card-body-padded">
+                          <div class="form-group">
+                            <label class="field-label" for="msglog-edit-channel-select">編輯紀錄目的頻道</label>
+                            <select id="msglog-edit-channel-select" class="input"></select>
+                            <div class="field-hint muted small">選擇記錄成員編輯訊息前後差異的目的頻道，或選擇停用。</div>
+                          </div>
+
+                          <div class="form-group">
+                            <label class="field-label" for="msglog-delete-channel-select">刪除紀錄目的頻道</label>
+                            <select id="msglog-delete-channel-select" class="input"></select>
+                            <div class="field-hint muted small">選擇記錄訊息刪除事件的目的頻道，或選擇停用。</div>
+                          </div>
+
+                          <div class="form-group">
+                            <div class="field-label-row">
+                              <span class="field-label" id="msglog-ignored-label">排除清單（不監聽編輯與刪除的頻道）</span>
+                              <div class="actions-inline">
+                                <span class="muted small mono" id="msglog-ignored-count">已選 0 個頻道</span>
+                                <button type="button" class="btn btn-secondary btn-sm" id="msglog-clear-ignored-btn" disabled>清除全部</button>
+                              </div>
+                            </div>
+                            <div id="msglog-ignored-list" class="exclude-checklist" role="group" aria-labelledby="msglog-ignored-label">
+                              <div class="muted small">請先選擇伺服器以載入頻道清單。</div>
+                            </div>
+                            <div class="field-hint muted small">勾選的頻道在發生訊息編輯或刪除時不會寫入紀錄頻道。</div>
+                          </div>
+
+                          <div class="actions form-actions-bar">
+                            <button type="submit" class="btn btn-primary" id="save-msglog-btn" disabled>儲存訊息紀錄</button>
+                            <button type="button" class="btn btn-secondary" id="reload-msglog-btn" disabled>重新讀取</button>
+                          </div>
+                        </form>
+                      </section>
+
+                      <aside id="msglog-applied-summary" class="erp-card welcome-side-card" aria-label="目前生效訊息紀錄摘要">
+                        <div class="erp-section-header side-card-header">
+                          <h2>目前生效</h2>
+                          <span id="msglog-status-badge" class="badge badge-neutral">尚未選擇</span>
+                        </div>
+
+                        <dl class="meta-list">
+                          <div class="meta-row">
+                            <dt>生效版本</dt>
+                            <dd class="mono" id="msglog-applied-version-val">尚無版本</dd>
+                          </div>
+                          <div class="meta-row">
+                            <dt>編輯紀錄頻道</dt>
+                            <dd id="msglog-applied-edit-val">尚未設定</dd>
+                          </div>
+                          <div class="meta-row">
+                            <dt>刪除紀錄頻道</dt>
+                            <dd id="msglog-applied-delete-val">尚未設定</dd>
+                          </div>
+                          <div class="meta-row">
+                            <dt>排除頻道數</dt>
+                            <dd class="mono" id="msglog-applied-ignored-count-val">0</dd>
+                          </div>
+                          <div class="meta-row">
+                            <dt>最新同步</dt>
+                            <dd class="mono small" id="msglog-version-label">尚無版本資訊</dd>
+                          </div>
+                        </dl>
+
+                        <div class="side-preview-label">生效排除清單</div>
+                        <div class="summary-box">
+                          <span id="msglog-applied-ignored-text">尚未設定</span>
+                        </div>
+
+                        <p class="side-next-step muted small" id="msglog-next-step">請先從頂部選取要管理的 Discord 伺服器。</p>
+                      </aside>
+                    </div>
                   </div>
                 </section>
               </main>
@@ -827,7 +1023,7 @@ public static class PortalPageRenderer
             <div id="unsaved-confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="unsaved-modal-title">
               <div class="erp-card modal-card">
                 <h2 id="unsaved-modal-title">尚未儲存的變更提醒</h2>
-                <p id="unsaved-modal-message" class="muted">目前伺服器的歡迎設定尚有未儲存變更，切換伺服器將會捨棄這些變更。確定要切換嗎？</p>
+                <p id="unsaved-modal-message" class="muted">目前伺服器尚有未儲存的表單變更，切換伺服器將會捨棄這些變更。確定要切換嗎？</p>
                 <div class="actions">
                   <button type="button" class="btn btn-secondary" id="cancel-switch-btn">留在此伺服器</button>
                   <button type="button" class="btn btn-danger" id="confirm-switch-btn">捨棄變更並切換</button>
@@ -883,7 +1079,11 @@ public static class PortalPageRenderer
               const uiAlert = document.getElementById('ui-alert');
               const failureBox = document.getElementById('failure-box');
               const overviewAppliedText = document.getElementById('overview-applied-text');
+              const overviewLeaveText = document.getElementById('overview-leave-text');
               const overviewLatestText = document.getElementById('overview-latest-text');
+              const overviewBotBadge = document.getElementById('overview-bot-badge');
+              const overviewChannelStats = document.getElementById('overview-channel-stats');
+              const overviewMsglogSummary = document.getElementById('overview-msglog-summary');
               const appliedSummaryText = document.getElementById('applied-summary-text');
 
               const enabledTrue = document.getElementById('enabled-true');
@@ -897,11 +1097,51 @@ public static class PortalPageRenderer
               const reloadBtn = document.getElementById('reload-guild-btn');
               const overviewReloadBtn = document.getElementById('overview-reload-btn');
               const gotoWelcomeBtn = document.getElementById('goto-welcome-btn');
+              const gotoMsglogsBtn = document.getElementById('goto-msglogs-btn');
+
+              // Leave notification controls
+              const leaveForm = document.getElementById('leave-form');
+              const leaveEnabledTrue = document.getElementById('leave-enabled-true');
+              const leaveEnabledFalse = document.getElementById('leave-enabled-false');
+              const leaveFields = document.getElementById('leave-fields');
+              const leaveChannelSelect = document.getElementById('leave-channel-select');
+              const saveLeaveBtn = document.getElementById('save-leave-btn');
+              const reloadLeaveBtn = document.getElementById('reload-leave-btn');
+              const leaveAlert = document.getElementById('leave-alert');
+              const leaveFailureBox = document.getElementById('leave-failure-box');
+              const leaveStatusBadge = document.getElementById('leave-status-badge');
+              const leaveAppliedVersionVal = document.getElementById('leave-applied-version-val');
+              const leaveAppliedChannelVal = document.getElementById('leave-applied-channel-val');
+              const leaveVersionLabel = document.getElementById('leave-version-label');
+              const leaveAppliedSummaryText = document.getElementById('leave-applied-summary-text');
+              const leaveNextStep = document.getElementById('leave-next-step');
+
+              // Message log controls
+              const msglogForm = document.getElementById('msglog-form');
+              const msglogEditSelect = document.getElementById('msglog-edit-channel-select');
+              const msglogDeleteSelect = document.getElementById('msglog-delete-channel-select');
+              const msglogIgnoredList = document.getElementById('msglog-ignored-list');
+              const msglogIgnoredCount = document.getElementById('msglog-ignored-count');
+              const msglogClearIgnoredBtn = document.getElementById('msglog-clear-ignored-btn');
+              const saveMsglogBtn = document.getElementById('save-msglog-btn');
+              const reloadMsglogBtn = document.getElementById('reload-msglog-btn');
+              const msglogAlert = document.getElementById('msglog-alert');
+              const msglogFailureBox = document.getElementById('msglog-failure-box');
+              const msglogStatusBadge = document.getElementById('msglog-status-badge');
+              const msglogAppliedVersionVal = document.getElementById('msglog-applied-version-val');
+              const msglogAppliedEditVal = document.getElementById('msglog-applied-edit-val');
+              const msglogAppliedDeleteVal = document.getElementById('msglog-applied-delete-val');
+              const msglogAppliedIgnoredCountVal = document.getElementById('msglog-applied-ignored-count-val');
+              const msglogVersionLabel = document.getElementById('msglog-version-label');
+              const msglogAppliedIgnoredText = document.getElementById('msglog-applied-ignored-text');
+              const msglogNextStep = document.getElementById('msglog-next-step');
 
               const navOverview = document.getElementById('nav-server-overview');
               const navWelcome = document.getElementById('nav-server-welcome');
+              const navMsglogs = document.getElementById('nav-server-message-logs');
               const tabOverview = document.getElementById('server-tab-overview');
               const tabWelcome = document.getElementById('server-tab-welcome');
+              const tabMsglogs = document.getElementById('server-tab-message-logs');
 
               const unsavedModal = document.getElementById('unsaved-confirm-modal');
               const cancelSwitchBtn = document.getElementById('cancel-switch-btn');
@@ -910,13 +1150,22 @@ public static class PortalPageRenderer
               let activeTab = document.getElementById('main-content')?.getAttribute('data-initial-tab') || 'overview';
               let currentGuildId = '';
               let loadedGuildId = '';
+              let loadedMsglogGuildId = '';
               let selectionVersion = 0;
               let latestRequestSeq = 0;
+              let latestMsglogReqSeq = 0;
               let isLoadingForm = false;
+              let isLoadingMsglog = false;
               let isSaving = false;
+              let isSavingLeave = false;
+              let isSavingMsglog = false;
               let activeFetchController = null;
+              let activeMsglogController = null;
               let pollTimer = null;
+              let msglogPollTimer = null;
               let baselineState = null;
+              let leaveBaselineState = null;
+              let msglogBaselineState = null;
               let pendingSwitchGuildId = null;
 
               function getSelectedGuildName(guildId) {
@@ -942,7 +1191,27 @@ public static class PortalPageRenderer
                 }
               }
 
-              function computeDirty() {
+              function getCheckedIgnoredChannelIds() {
+                if (!msglogIgnoredList || !Array.isArray(msglogIgnoredList.children)) {
+                  if (msglogIgnoredList && typeof msglogIgnoredList.querySelectorAll === 'function') {
+                    const boxes = msglogIgnoredList.querySelectorAll('input[type="checkbox"]');
+                    const ids = [];
+                    for (const b of boxes) {
+                      if (b && b.checked && b.value) ids.push(String(b.value));
+                    }
+                    return ids.sort();
+                  }
+                  return [];
+                }
+                const ids = [];
+                for (const row of msglogIgnoredList.children) {
+                  const cb = row && row._checkbox ? row._checkbox : (row && typeof row.querySelector === 'function' ? row.querySelector('input[type="checkbox"]') : null);
+                  if (cb && cb.checked && cb.value) ids.push(String(cb.value));
+                }
+                return ids.sort();
+              }
+
+              function computeWelcomeDirty() {
                 if (!baselineState || !currentGuildId || loadedGuildId !== currentGuildId || isLoadingForm) {
                   return false;
                 }
@@ -956,6 +1225,33 @@ public static class PortalPageRenderer
                 );
               }
 
+              function computeLeaveDirty() {
+                if (!leaveForm || !leaveBaselineState || !currentGuildId || loadedGuildId !== currentGuildId || isLoadingForm) {
+                  return false;
+                }
+                const curEnabled = Boolean(leaveEnabledTrue && leaveEnabledTrue.checked);
+                const curCh = String((leaveChannelSelect && leaveChannelSelect.value) || '');
+                return curEnabled !== leaveBaselineState.enabled || curCh !== leaveBaselineState.channelId;
+              }
+
+              function computeMsglogDirty() {
+                if (!msglogForm || !msglogBaselineState || !currentGuildId || loadedMsglogGuildId !== currentGuildId || isLoadingMsglog) {
+                  return false;
+                }
+                const curEdit = String((msglogEditSelect && msglogEditSelect.value) || '');
+                const curDel = String((msglogDeleteSelect && msglogDeleteSelect.value) || '');
+                const curIgnored = getCheckedIgnoredChannelIds().join(',');
+                return (
+                  curEdit !== msglogBaselineState.editChannelId ||
+                  curDel !== msglogBaselineState.deleteChannelId ||
+                  curIgnored !== msglogBaselineState.ignoredKey
+                );
+              }
+
+              function computeDirty() {
+                return computeWelcomeDirty() || computeLeaveDirty() || computeMsglogDirty();
+              }
+
               function updateDirtyIndicator() {
                 const dirty = computeDirty();
                 if (unsavedIndicator) {
@@ -963,6 +1259,14 @@ public static class PortalPageRenderer
                 }
                 if (msgCharCount) {
                   msgCharCount.textContent = `${String(messageInput.value || '').length} / 2000`;
+                }
+                if (msglogIgnoredCount) {
+                  const checkedIds = getCheckedIgnoredChannelIds();
+                  msglogIgnoredCount.textContent = `已選 ${checkedIds.length} 個頻道`;
+                  if (msglogClearIgnoredBtn) {
+                    const readyMsg = Boolean(currentGuildId) && loadedMsglogGuildId === currentGuildId && !isLoadingMsglog && !isSavingMsglog;
+                    msglogClearIgnoredBtn.disabled = !readyMsg || checkedIds.length === 0;
+                  }
                 }
               }
 
@@ -973,6 +1277,13 @@ public static class PortalPageRenderer
                 }
               }
 
+              function stopMsglogPolling() {
+                if (msglogPollTimer) {
+                  clearInterval(msglogPollTimer);
+                  msglogPollTimer = null;
+                }
+              }
+
               function cancelInFlightFetch() {
                 if (activeFetchController) {
                   try { activeFetchController.abort(); } catch (_) {}
@@ -980,33 +1291,54 @@ public static class PortalPageRenderer
                 }
               }
 
-              function showAlert(kind, msg) {
+              function cancelInFlightMsglogFetch() {
+                if (activeMsglogController) {
+                  try { activeMsglogController.abort(); } catch (_) {}
+                  activeMsglogController = null;
+                }
+              }
+
+              function showBoxAlert(el, kind, msg) {
+                if (!el) return;
                 if (!msg) {
-                  uiAlert.className = 'alert hidden';
-                  uiAlert.textContent = '';
+                  el.className = el.id === 'leave-alert' ? 'alert hidden section-stack-gap' : 'alert hidden';
+                  el.textContent = '';
                   return;
                 }
-                uiAlert.className = 'alert ' + (kind === 'error' ? 'alert-error' : 'alert-ok');
-                uiAlert.textContent = msg;
+                const extra = el.id === 'leave-alert' ? ' section-stack-gap' : '';
+                el.className = 'alert ' + (kind === 'error' ? 'alert-error' : 'alert-ok') + extra;
+                el.textContent = msg;
+              }
+
+              function showAlert(kind, msg) {
+                showBoxAlert(uiAlert, kind, msg);
               }
 
               function switchServerTab(tabKey) {
-                activeTab = tabKey === 'welcome' ? 'welcome' : 'overview';
+                activeTab = tabKey === 'welcome' ? 'welcome' : (tabKey === 'message-logs' ? 'message-logs' : 'overview');
                 const isOverview = activeTab === 'overview';
+                const isWelcome = activeTab === 'welcome';
+                const isMsglogs = activeTab === 'message-logs';
                 if (tabOverview) tabOverview.classList.toggle('hidden', !isOverview);
-                if (tabWelcome) tabWelcome.classList.toggle('hidden', isOverview);
+                if (tabWelcome) tabWelcome.classList.toggle('hidden', !isWelcome);
+                if (tabMsglogs) tabMsglogs.classList.toggle('hidden', !isMsglogs);
                 if (navOverview) {
                   navOverview.classList.toggle('active', isOverview);
                   if (isOverview) navOverview.setAttribute('aria-current', 'page');
                   else navOverview.removeAttribute('aria-current');
                 }
                 if (navWelcome) {
-                  navWelcome.classList.toggle('active', !isOverview);
-                  if (!isOverview) navWelcome.setAttribute('aria-current', 'page');
+                  navWelcome.classList.toggle('active', isWelcome);
+                  if (isWelcome) navWelcome.setAttribute('aria-current', 'page');
                   else navWelcome.removeAttribute('aria-current');
                 }
+                if (navMsglogs) {
+                  navMsglogs.classList.toggle('active', isMsglogs);
+                  if (isMsglogs) navMsglogs.setAttribute('aria-current', 'page');
+                  else navMsglogs.removeAttribute('aria-current');
+                }
                 if (serverBreadcrumbCurrent) {
-                  serverBreadcrumbCurrent.textContent = isOverview ? '伺服器總覽' : '歡迎設定';
+                  serverBreadcrumbCurrent.textContent = isOverview ? '伺服器總覽' : (isWelcome ? '歡迎與離開' : '訊息紀錄');
                 }
                 if (typeof globalThis.history?.replaceState === 'function') {
                   try {
@@ -1014,6 +1346,9 @@ public static class PortalPageRenderer
                   } catch (_) {}
                 }
                 setSidebarOpen(false);
+                if (isMsglogs && currentGuildId && msglogForm && loadedMsglogGuildId !== currentGuildId && !isLoadingMsglog) {
+                  loadGuildMessageLogs(currentGuildId, true);
+                }
               }
 
               if (navOverview) {
@@ -1028,16 +1363,25 @@ public static class PortalPageRenderer
                   switchServerTab('welcome');
                 });
               }
+              if (navMsglogs) {
+                navMsglogs.addEventListener('click', (ev) => {
+                  ev.preventDefault();
+                  switchServerTab('message-logs');
+                });
+              }
               if (gotoWelcomeBtn) {
                 gotoWelcomeBtn.addEventListener('click', () => switchServerTab('welcome'));
+              }
+              if (gotoMsglogsBtn) {
+                gotoMsglogsBtn.addEventListener('click', () => switchServerTab('message-logs'));
               }
 
               function updateControlsState() {
                 const readyForEdit = Boolean(currentGuildId) && loadedGuildId === currentGuildId && !isLoadingForm && !isSaving;
                 saveBtn.disabled = !readyForEdit;
-                reloadBtn.disabled = !currentGuildId || isLoadingForm || isSaving;
+                reloadBtn.disabled = !currentGuildId || isLoadingForm || isSaving || isSavingLeave;
                 if (overviewReloadBtn) {
-                  overviewReloadBtn.disabled = !currentGuildId || isLoadingForm || isSaving;
+                  overviewReloadBtn.disabled = !currentGuildId || isLoadingForm || isSaving || isSavingLeave || isLoadingMsglog || isSavingMsglog;
                 }
                 enabledTrue.disabled = !readyForEdit;
                 enabledFalse.disabled = !readyForEdit;
@@ -1045,6 +1389,36 @@ public static class PortalPageRenderer
                 const enabled = enabledTrue.checked;
                 welcomeFields.style.opacity = enabled ? '1' : '0.55';
                 channelSelect.disabled = !readyForEdit || !enabled;
+
+                if (leaveForm) {
+                  const readyLeave = Boolean(currentGuildId) && loadedGuildId === currentGuildId && !isLoadingForm && !isSavingLeave;
+                  if (saveLeaveBtn) saveLeaveBtn.disabled = !readyLeave;
+                  if (reloadLeaveBtn) reloadLeaveBtn.disabled = !currentGuildId || isLoadingForm || isSaving || isSavingLeave;
+                  if (leaveEnabledTrue) leaveEnabledTrue.disabled = !readyLeave;
+                  if (leaveEnabledFalse) leaveEnabledFalse.disabled = !readyLeave;
+                  const leaveOn = Boolean(leaveEnabledTrue && leaveEnabledTrue.checked);
+                  if (leaveFields) leaveFields.style.opacity = leaveOn ? '1' : '0.55';
+                  if (leaveChannelSelect) leaveChannelSelect.disabled = !readyLeave || !leaveOn;
+                }
+
+                if (msglogForm) {
+                  const readyMsg = Boolean(currentGuildId) && loadedMsglogGuildId === currentGuildId && !isLoadingMsglog && !isSavingMsglog;
+                  if (saveMsglogBtn) saveMsglogBtn.disabled = !readyMsg;
+                  if (reloadMsglogBtn) reloadMsglogBtn.disabled = !currentGuildId || isLoadingMsglog || isSavingMsglog;
+                  if (msglogEditSelect) msglogEditSelect.disabled = !readyMsg;
+                  if (msglogDeleteSelect) msglogDeleteSelect.disabled = !readyMsg;
+                  if (msglogIgnoredList && Array.isArray(msglogIgnoredList.children)) {
+                    for (const row of msglogIgnoredList.children) {
+                      const cb = row && row._checkbox ? row._checkbox : (row && typeof row.querySelector === 'function' ? row.querySelector('input[type="checkbox"]') : null);
+                      if (cb) cb.disabled = !readyMsg;
+                    }
+                  } else if (msglogIgnoredList && typeof msglogIgnoredList.querySelectorAll === 'function') {
+                    for (const cb of msglogIgnoredList.querySelectorAll('input[type="checkbox"]')) {
+                      cb.disabled = !readyMsg;
+                    }
+                  }
+                }
+
                 updateDirtyIndicator();
               }
 
@@ -1052,6 +1426,28 @@ public static class PortalPageRenderer
               enabledFalse.addEventListener('change', updateControlsState);
               channelSelect.addEventListener('change', updateDirtyIndicator);
               messageInput.addEventListener('input', updateDirtyIndicator);
+              if (leaveEnabledTrue) leaveEnabledTrue.addEventListener('change', updateControlsState);
+              if (leaveEnabledFalse) leaveEnabledFalse.addEventListener('change', updateControlsState);
+              if (leaveChannelSelect) leaveChannelSelect.addEventListener('change', updateDirtyIndicator);
+              if (msglogEditSelect) msglogEditSelect.addEventListener('change', updateDirtyIndicator);
+              if (msglogDeleteSelect) msglogDeleteSelect.addEventListener('change', updateDirtyIndicator);
+              if (msglogClearIgnoredBtn) {
+                msglogClearIgnoredBtn.addEventListener('click', () => {
+                  if (!msglogIgnoredList) return;
+                  if (Array.isArray(msglogIgnoredList.children)) {
+                    for (const row of msglogIgnoredList.children) {
+                      const cb = row && row._checkbox ? row._checkbox : (row && typeof row.querySelector === 'function' ? row.querySelector('input[type="checkbox"]') : null);
+                      if (cb) cb.checked = false;
+                    }
+                  }
+                  if (typeof msglogIgnoredList.querySelectorAll === 'function') {
+                    for (const cb of msglogIgnoredList.querySelectorAll('input[type="checkbox"]')) {
+                      cb.checked = false;
+                    }
+                  }
+                  updateDirtyIndicator();
+                });
+              }
 
               function setGuildSummaryHeader(guildId, guildName) {
                 if (!guildId) {
@@ -1068,11 +1464,34 @@ public static class PortalPageRenderer
                 if (summaryGuildId) summaryGuildId.textContent = `伺服器 ID：${guildId}`;
               }
 
+              function populateSendableChannelSelect(selectEl, channels, emptyText, placeholderText) {
+                if (!selectEl) return;
+                selectEl.innerHTML = '';
+                const list = Array.isArray(channels) ? channels : [];
+                if (list.length === 0) {
+                  const opt = document.createElement('option');
+                  opt.value = '';
+                  opt.textContent = emptyText;
+                  selectEl.appendChild(opt);
+                } else {
+                  const placeholder = document.createElement('option');
+                  placeholder.value = '';
+                  placeholder.textContent = placeholderText;
+                  selectEl.appendChild(placeholder);
+                  for (const ch of list) {
+                    const opt = document.createElement('option');
+                    opt.value = ch.id;
+                    opt.textContent = `#${ch.name} (${ch.id})`;
+                    selectEl.appendChild(opt);
+                  }
+                }
+              }
+
               function renderLoadingState(guildId) {
                 const gName = getSelectedGuildName(guildId);
                 setGuildSummaryHeader(guildId, gName);
                 panelTitle.textContent = gName ? `${gName} (${guildId})` : `伺服器 ${guildId}`;
-                setServerBanner('neutral', '正在向後端讀取伺服器歡迎設定與頻道清單...');
+                setServerBanner('neutral', '正在向後端讀取伺服器設定與頻道清單...');
                 statusBadge.textContent = '載入中';
                 statusBadge.className = 'badge badge-neutral';
                 versionLabel.textContent = '讀取中...';
@@ -1083,12 +1502,69 @@ public static class PortalPageRenderer
                 failureBox.textContent = '';
                 appliedSummaryText.textContent = '載入中...';
                 if (overviewAppliedText) overviewAppliedText.textContent = '載入中...';
+                if (overviewLeaveText) overviewLeaveText.textContent = '離開通知：載入中...';
                 if (overviewLatestText) overviewLatestText.textContent = '載入中...';
+                if (overviewBotBadge) {
+                  overviewBotBadge.textContent = 'Bot 讀取中';
+                  overviewBotBadge.className = 'badge badge-neutral';
+                }
+                if (overviewChannelStats) overviewChannelStats.textContent = '頻道資訊：載入中...';
                 channelSelect.innerHTML = '';
                 messageInput.value = '';
                 baselineState = null;
+
+                if (leaveForm) {
+                  showBoxAlert(leaveAlert, '', '');
+                  if (leaveFailureBox) {
+                    leaveFailureBox.className = 'alert alert-error hidden section-stack-gap';
+                    leaveFailureBox.textContent = '';
+                  }
+                  if (leaveStatusBadge) {
+                    leaveStatusBadge.textContent = '載入中';
+                    leaveStatusBadge.className = 'badge badge-neutral';
+                  }
+                  if (leaveAppliedVersionVal) leaveAppliedVersionVal.textContent = '載入中...';
+                  if (leaveAppliedChannelVal) leaveAppliedChannelVal.textContent = '載入中...';
+                  if (leaveVersionLabel) leaveVersionLabel.textContent = '讀取中...';
+                  if (leaveAppliedSummaryText) leaveAppliedSummaryText.textContent = '載入中...';
+                  if (leaveNextStep) leaveNextStep.textContent = '正在讀取離開通知設定，載入完成前停用儲存。';
+                  if (leaveChannelSelect) leaveChannelSelect.innerHTML = '';
+                  leaveBaselineState = null;
+                }
+
                 if (emptyGuide) emptyGuide.classList.add('hidden');
                 panel.classList.remove('hidden');
+              }
+
+              function renderMsglogLoadingState() {
+                if (!msglogForm) return;
+                showBoxAlert(msglogAlert, '', '');
+                if (msglogFailureBox) {
+                  msglogFailureBox.className = 'alert alert-error hidden';
+                  msglogFailureBox.textContent = '';
+                }
+                if (msglogStatusBadge) {
+                  msglogStatusBadge.textContent = '載入中';
+                  msglogStatusBadge.className = 'badge badge-neutral';
+                }
+                if (msglogAppliedVersionVal) msglogAppliedVersionVal.textContent = '載入中...';
+                if (msglogAppliedEditVal) msglogAppliedEditVal.textContent = '載入中...';
+                if (msglogAppliedDeleteVal) msglogAppliedDeleteVal.textContent = '載入中...';
+                if (msglogAppliedIgnoredCountVal) msglogAppliedIgnoredCountVal.textContent = '...';
+                if (msglogVersionLabel) msglogVersionLabel.textContent = '讀取中...';
+                if (msglogAppliedIgnoredText) msglogAppliedIgnoredText.textContent = '載入中...';
+                if (msglogNextStep) msglogNextStep.textContent = '正在讀取訊息紀錄設定，載入完成前停用儲存。';
+                if (overviewMsglogSummary) overviewMsglogSummary.textContent = '載入訊息紀錄設定中...';
+                if (msglogEditSelect) msglogEditSelect.innerHTML = '';
+                if (msglogDeleteSelect) msglogDeleteSelect.innerHTML = '';
+                if (msglogIgnoredList) {
+                  msglogIgnoredList.innerHTML = '';
+                  const hint = document.createElement('div');
+                  hint.className = 'muted small';
+                  hint.textContent = '載入頻道清單中...';
+                  msglogIgnoredList.appendChild(hint);
+                }
+                msglogBaselineState = null;
               }
 
               function renderReadFailureState(guildId, alertMessage) {
@@ -1096,6 +1572,7 @@ public static class PortalPageRenderer
                 isLoadingForm = false;
                 loadedGuildId = '';
                 baselineState = null;
+                leaveBaselineState = null;
                 const gName = getSelectedGuildName(guildId);
                 setGuildSummaryHeader(guildId, gName);
                 panelTitle.textContent = gName ? `${gName} (${guildId})` : `伺服器 ${guildId}`;
@@ -1110,12 +1587,150 @@ public static class PortalPageRenderer
                 failureBox.textContent = '';
                 appliedSummaryText.textContent = '無法確認（讀取失敗）';
                 if (overviewAppliedText) overviewAppliedText.textContent = '無法讀取';
+                if (overviewLeaveText) overviewLeaveText.textContent = '離開通知：無法讀取';
                 if (overviewLatestText) overviewLatestText.textContent = alertMessage || '讀取失敗';
+                if (overviewBotBadge) {
+                  overviewBotBadge.textContent = '無法確認';
+                  overviewBotBadge.className = 'badge badge-err';
+                }
+                if (overviewChannelStats) overviewChannelStats.textContent = '頻道資訊：無法讀取';
                 channelSelect.innerHTML = '';
                 messageInput.value = '';
+
+                if (leaveForm) {
+                  if (leaveStatusBadge) {
+                    leaveStatusBadge.textContent = '讀取失敗';
+                    leaveStatusBadge.className = 'badge badge-err';
+                  }
+                  if (leaveAppliedVersionVal) leaveAppliedVersionVal.textContent = '無法確認';
+                  if (leaveAppliedChannelVal) leaveAppliedChannelVal.textContent = '無法確認';
+                  if (leaveVersionLabel) leaveVersionLabel.textContent = '無法確認';
+                  if (leaveAppliedSummaryText) leaveAppliedSummaryText.textContent = '無法確認（讀取失敗）';
+                  if (leaveNextStep) leaveNextStep.textContent = '請點擊「重新讀取」重試；讀取失敗期間不可儲存。';
+                  if (leaveChannelSelect) leaveChannelSelect.innerHTML = '';
+                }
+
                 panel.classList.remove('hidden');
                 updateControlsState();
                 showAlert('error', alertMessage);
+              }
+
+              function renderMsglogReadFailureState(alertMessage) {
+                stopMsglogPolling();
+                isLoadingMsglog = false;
+                loadedMsglogGuildId = '';
+                msglogBaselineState = null;
+                if (msglogStatusBadge) {
+                  msglogStatusBadge.textContent = '讀取失敗';
+                  msglogStatusBadge.className = 'badge badge-err';
+                }
+                if (msglogAppliedVersionVal) msglogAppliedVersionVal.textContent = '無法確認';
+                if (msglogAppliedEditVal) msglogAppliedEditVal.textContent = '無法確認';
+                if (msglogAppliedDeleteVal) msglogAppliedDeleteVal.textContent = '無法確認';
+                if (msglogAppliedIgnoredCountVal) msglogAppliedIgnoredCountVal.textContent = '無法確認';
+                if (msglogVersionLabel) msglogVersionLabel.textContent = '無法確認';
+                if (msglogAppliedIgnoredText) msglogAppliedIgnoredText.textContent = '無法確認（讀取失敗）';
+                if (msglogNextStep) msglogNextStep.textContent = '請點擊「重新讀取」重試；讀取失敗期間不可儲存。';
+                if (overviewMsglogSummary) overviewMsglogSummary.textContent = '無法讀取訊息紀錄設定，請前往頁面重新讀取。';
+                if (msglogEditSelect) msglogEditSelect.innerHTML = '';
+                if (msglogDeleteSelect) msglogDeleteSelect.innerHTML = '';
+                if (msglogIgnoredList) {
+                  msglogIgnoredList.innerHTML = '';
+                  const hint = document.createElement('div');
+                  hint.className = 'muted small';
+                  hint.textContent = '暫時無法讀取頻道清單，請點擊「重新讀取」重試。';
+                  msglogIgnoredList.appendChild(hint);
+                }
+                updateControlsState();
+                showBoxAlert(msglogAlert, 'error', alertMessage);
+              }
+
+              function renderLeaveSection(leaveView, sendableChannels, populateLeaveForm) {
+                if (!leaveForm) return false;
+                const lv = leaveView || {
+                  currentStatusText: '尚未設定',
+                  appliedConfig: null,
+                  latestAttempt: null,
+                  sendableChannels: sendableChannels || []
+                };
+                const lStatus = lv.currentStatusText || '尚未設定';
+                if (leaveStatusBadge) {
+                  leaveStatusBadge.textContent = lStatus;
+                  leaveStatusBadge.className = 'badge ' + (
+                    lStatus === '已套用' ? 'badge-ok' :
+                    lStatus === '等待套用' ? 'badge-warn' :
+                    lStatus === '套用失敗' ? 'badge-err' : 'badge-neutral'
+                  );
+                }
+
+                if (leaveVersionLabel) {
+                  leaveVersionLabel.textContent = lv.latestAttempt
+                    ? `v${lv.latestAttempt.version} · ${lv.latestAttempt.updatedAtDisplay}`
+                    : '尚無變更紀錄';
+                }
+
+                if (leaveNextStep) {
+                  leaveNextStep.textContent = lStatus === '等待套用'
+                    ? '已送出離開通知變更並等待 Bot 確認套用。'
+                    : (lStatus === '套用失敗'
+                      ? '請檢查錯誤原因與頻道權限後重新儲存。'
+                      : (lStatus === '已套用'
+                        ? '離開通知設定已由 Bot 確認生效。'
+                        : '此伺服器尚未設定離開通知頻道（預設不發送）。'));
+                }
+
+                if (leaveFailureBox) {
+                  if (lv.latestAttempt && lv.latestAttempt.status === 'Failed') {
+                    leaveFailureBox.className = 'alert alert-error section-stack-gap';
+                    leaveFailureBox.textContent = `離開通知套用失敗（v${lv.latestAttempt.version}）：${lv.latestAttempt.failureReason || '未知錯誤'}。系統已保留先前生效的設定。`;
+                  } else {
+                    leaveFailureBox.className = 'alert alert-error hidden section-stack-gap';
+                    leaveFailureBox.textContent = '';
+                  }
+                }
+
+                let leaveSummaryLine;
+                if (lv.appliedConfig) {
+                  const lac = lv.appliedConfig;
+                  if (leaveAppliedVersionVal) leaveAppliedVersionVal.textContent = `版本 v${lac.version}`;
+                  if (!lac.enabled || !lac.channelId) {
+                    if (leaveAppliedChannelVal) leaveAppliedChannelVal.textContent = '已停用（不發送）';
+                    leaveSummaryLine = `已停用離開通知（v${lac.version}，生效於 ${lac.updatedAtDisplay}）`;
+                  } else {
+                    const chText = lac.channelName ? `#${lac.channelName} (${lac.channelId})` : lac.channelId;
+                    if (leaveAppliedChannelVal) leaveAppliedChannelVal.textContent = chText;
+                    leaveSummaryLine = `成員離開時發送至 ${chText}（生效於 ${lac.updatedAtDisplay}）`;
+                  }
+                } else {
+                  if (leaveAppliedVersionVal) leaveAppliedVersionVal.textContent = '尚無生效版本';
+                  if (leaveAppliedChannelVal) leaveAppliedChannelVal.textContent = '未啟用（無資料）';
+                  leaveSummaryLine = '尚未設定離開通知（無資料）';
+                }
+                if (leaveAppliedSummaryText) leaveAppliedSummaryText.textContent = leaveSummaryLine;
+                if (overviewLeaveText) overviewLeaveText.textContent = `離開通知：${leaveSummaryLine}`;
+
+                if (populateLeaveForm) {
+                  const chList = lv.sendableChannels || sendableChannels || [];
+                  populateSendableChannelSelect(
+                    leaveChannelSelect,
+                    chList,
+                    '-- 此伺服器目前沒有 Bot 可發送訊息的文字頻道 --',
+                    '-- 請選擇離開通知頻道 --'
+                  );
+                  const src = (lv.latestAttempt && lv.latestAttempt.status === 'Pending')
+                    ? lv.latestAttempt
+                    : (lv.appliedConfig || { enabled: false, channelId: '' });
+                  const isOn = Boolean(src.enabled && src.channelId);
+                  if (leaveEnabledTrue) leaveEnabledTrue.checked = isOn;
+                  if (leaveEnabledFalse) leaveEnabledFalse.checked = !isOn;
+                  if (leaveChannelSelect) leaveChannelSelect.value = isOn ? (src.channelId || '') : '';
+                  leaveBaselineState = {
+                    enabled: Boolean(leaveEnabledTrue && leaveEnabledTrue.checked),
+                    channelId: String((leaveChannelSelect && leaveChannelSelect.value) || '')
+                  };
+                }
+
+                return Boolean(lv.latestAttempt && lv.latestAttempt.status === 'Pending');
               }
 
               function renderGuildData(data, populateForm) {
@@ -1124,7 +1739,21 @@ public static class PortalPageRenderer
 
                 const statusText = data.currentStatusText || '尚未設定';
                 const chCount = Array.isArray(data.sendableChannels) ? data.sendableChannels.length : 0;
-                setServerBanner('sky', `已連線同步頻道清單（共 ${chCount} 個可發送頻道）`);
+                const allChCount = Array.isArray(data.allTextChannels) && data.allTextChannels.length > 0 ? data.allTextChannels.length : chCount;
+                const botSt = data.botConnectionStatus || '未知';
+                if (botSt === '離線') {
+                  setServerBanner('err', `Bot 目前離線（已同步 ${chCount} 個可發送頻道）`);
+                } else {
+                  setServerBanner('sky', `已連線同步頻道清單（共 ${chCount} 個可發送頻道）`);
+                }
+
+                if (overviewBotBadge) {
+                  overviewBotBadge.textContent = `Bot ${botSt}`;
+                  overviewBotBadge.className = 'badge ' + (botSt === '已連線' ? 'badge-ok' : (botSt === '離線' ? 'badge-err' : 'badge-neutral'));
+                }
+                if (overviewChannelStats) {
+                  overviewChannelStats.textContent = `頻道資訊：共 ${allChCount} 個文字頻道（${chCount} 個可發送通知）`;
+                }
 
                 statusBadge.textContent = statusText;
                 statusBadge.className = 'badge ' + (
@@ -1184,30 +1813,17 @@ public static class PortalPageRenderer
                       ? `${la.statusText}（v${la.version}）：${la.failureReason || '未知錯誤'}（${la.updatedAtDisplay}）`
                       : `${la.statusText}（v${la.version}，${la.updatedAtDisplay}）`;
                   } else {
-                    overviewLatestText.textContent = '無設定紀錄（首次設定可前往歡迎設定填寫並儲存）';
+                    overviewLatestText.textContent = '無設定紀錄（首次設定可前往歡迎與離開填寫並儲存）';
                   }
                 }
 
                 if (populateForm) {
-                  channelSelect.innerHTML = '';
-                  const channels = data.sendableChannels || [];
-                  if (channels.length === 0) {
-                    const opt = document.createElement('option');
-                    opt.value = '';
-                    opt.textContent = '-- 此伺服器目前沒有 Bot 可發送訊息的文字頻道 --';
-                    channelSelect.appendChild(opt);
-                  } else {
-                    const placeholder = document.createElement('option');
-                    placeholder.value = '';
-                    placeholder.textContent = '-- 請選擇歡迎頻道 --';
-                    channelSelect.appendChild(placeholder);
-                    for (const ch of channels) {
-                      const opt = document.createElement('option');
-                      opt.value = ch.id;
-                      opt.textContent = `#${ch.name} (${ch.id})`;
-                      channelSelect.appendChild(opt);
-                    }
-                  }
+                  populateSendableChannelSelect(
+                    channelSelect,
+                    data.sendableChannels || [],
+                    '-- 此伺服器目前沒有 Bot 可發送訊息的文字頻道 --',
+                    '-- 請選擇歡迎頻道 --'
+                  );
 
                   const source = (data.latestAttempt && data.latestAttempt.status === 'Pending')
                     ? data.latestAttempt
@@ -1222,15 +1838,249 @@ public static class PortalPageRenderer
                     channelId: String(channelSelect.value || ''),
                     welcomeMessage: String(messageInput.value || '')
                   };
+                }
+
+                const leavePending = renderLeaveSection(data.leave, data.sendableChannels || [], populateForm || !computeLeaveDirty());
+                if (populateForm) {
                   updateControlsState();
                 }
 
-                if (data.latestAttempt && data.latestAttempt.status === 'Pending') {
+                const welcomePending = Boolean(data.latestAttempt && data.latestAttempt.status === 'Pending');
+                if (welcomePending || leavePending) {
                   if (!pollTimer) {
                     pollTimer = setInterval(() => loadGuildWelcome(currentGuildId, false), 3000);
                   }
                 } else {
                   stopPolling();
+                }
+              }
+
+              function renderMsglogData(data, populateForm) {
+                if (!msglogForm) return;
+                const statusText = data.currentStatusText || '尚未設定';
+                if (msglogStatusBadge) {
+                  msglogStatusBadge.textContent = statusText;
+                  msglogStatusBadge.className = 'badge ' + (
+                    statusText === '已套用' ? 'badge-ok' :
+                    statusText === '等待套用' ? 'badge-warn' :
+                    statusText === '套用失敗' ? 'badge-err' : 'badge-neutral'
+                  );
+                }
+
+                if (msglogVersionLabel) {
+                  msglogVersionLabel.textContent = data.latestAttempt
+                    ? `v${data.latestAttempt.version} · ${data.latestAttempt.updatedAtDisplay}`
+                    : '尚無變更紀錄';
+                }
+
+                if (msglogNextStep) {
+                  msglogNextStep.textContent = statusText === '等待套用'
+                    ? '已送出訊息紀錄變更並等待 Bot 確認套用。'
+                    : (statusText === '套用失敗'
+                      ? '請檢查上方錯誤原因與頻道權限後重新儲存。'
+                      : (statusText === '已套用'
+                        ? '訊息紀錄設定已由 Bot 確認生效。'
+                        : '此伺服器尚未設定訊息紀錄頻道，選擇目的頻道並儲存即可啟用。'));
+                }
+
+                if (msglogFailureBox) {
+                  if (data.latestAttempt && data.latestAttempt.status === 'Failed') {
+                    msglogFailureBox.className = 'alert alert-error';
+                    msglogFailureBox.textContent = `訊息紀錄套用失敗（v${data.latestAttempt.version}）：${data.latestAttempt.failureReason || '未知錯誤'}。系統已保留先前生效的設定。`;
+                  } else {
+                    msglogFailureBox.className = 'alert alert-error hidden';
+                    msglogFailureBox.textContent = '';
+                  }
+                }
+
+                let overviewLine;
+                if (data.appliedConfig) {
+                  const ac = data.appliedConfig;
+                  if (msglogAppliedVersionVal) msglogAppliedVersionVal.textContent = `版本 v${ac.version}`;
+                  const editDisp = ac.editChannelId
+                    ? (ac.editChannelName ? `#${ac.editChannelName} (${ac.editChannelId})` : ac.editChannelId)
+                    : '未啟用';
+                  const delDisp = ac.deleteChannelId
+                    ? (ac.deleteChannelName ? `#${ac.deleteChannelName} (${ac.deleteChannelId})` : ac.deleteChannelId)
+                    : '未啟用';
+                  if (msglogAppliedEditVal) msglogAppliedEditVal.textContent = editDisp;
+                  if (msglogAppliedDeleteVal) msglogAppliedDeleteVal.textContent = delDisp;
+
+                  const ignList = Array.isArray(ac.ignoredChannels) ? ac.ignoredChannels : [];
+                  if (msglogAppliedIgnoredCountVal) msglogAppliedIgnoredCountVal.textContent = String(ignList.length);
+                  if (msglogAppliedIgnoredText) {
+                    msglogAppliedIgnoredText.textContent = ignList.length === 0
+                      ? '無排除頻道（監聽所有文字頻道）'
+                      : ignList.map(c => c.name ? `#${c.name} (${c.id})` : c.id).join('、');
+                  }
+                  overviewLine = `編輯紀錄：${editDisp} · 刪除紀錄：${delDisp} · 排除頻道：${ignList.length} 個（${statusText}）`;
+                } else {
+                  if (msglogAppliedVersionVal) msglogAppliedVersionVal.textContent = '尚無生效版本';
+                  if (msglogAppliedEditVal) msglogAppliedEditVal.textContent = '未啟用（無資料）';
+                  if (msglogAppliedDeleteVal) msglogAppliedDeleteVal.textContent = '未啟用（無資料）';
+                  if (msglogAppliedIgnoredCountVal) msglogAppliedIgnoredCountVal.textContent = '0';
+                  if (msglogAppliedIgnoredText) msglogAppliedIgnoredText.textContent = '尚未設定訊息紀錄（無資料）';
+                  overviewLine = `尚未設定編輯與刪除訊息紀錄（狀態：${statusText}）`;
+                }
+                if (overviewMsglogSummary) overviewMsglogSummary.textContent = overviewLine;
+
+                if (populateForm) {
+                  const sendable = data.sendableChannels || [];
+                  populateSendableChannelSelect(
+                    msglogEditSelect,
+                    sendable,
+                    '-- 停用（目前無 Bot 可發送訊息的文字頻道） --',
+                    '-- 停用／不記錄訊息編輯 --'
+                  );
+                  populateSendableChannelSelect(
+                    msglogDeleteSelect,
+                    sendable,
+                    '-- 停用（目前無 Bot 可發送訊息的文字頻道） --',
+                    '-- 停用／不記錄訊息刪除 --'
+                  );
+
+                  const src = (data.latestAttempt && data.latestAttempt.status === 'Pending')
+                    ? data.latestAttempt
+                    : (data.appliedConfig || { editChannelId: '', deleteChannelId: '', ignoredChannelIds: [] });
+
+                  if (msglogEditSelect) msglogEditSelect.value = src.editChannelId || '';
+                  if (msglogDeleteSelect) msglogDeleteSelect.value = src.deleteChannelId || '';
+
+                  const selectedSet = new Set(Array.isArray(src.ignoredChannelIds) ? src.ignoredChannelIds.map(String) : []);
+                  const allChannels = (Array.isArray(data.allTextChannels) && data.allTextChannels.length > 0)
+                    ? data.allTextChannels
+                    : sendable;
+
+                  if (msglogIgnoredList) {
+                    msglogIgnoredList.innerHTML = '';
+                    if (allChannels.length === 0) {
+                      const emptyEl = document.createElement('div');
+                      emptyEl.className = 'muted small';
+                      emptyEl.textContent = '此伺服器目前沒有可選擇的文字頻道。';
+                      msglogIgnoredList.appendChild(emptyEl);
+                    } else {
+                      for (const ch of allChannels) {
+                        const lbl = document.createElement('label');
+                        lbl.className = 'exclude-check-item';
+                        const cb = document.createElement('input');
+                        cb.type = 'checkbox';
+                        cb.value = String(ch.id);
+                        cb.checked = selectedSet.has(String(ch.id));
+                        cb.addEventListener('change', updateDirtyIndicator);
+                        const txt = document.createElement('span');
+                        txt.className = 'exclude-check-text';
+                        txt.textContent = `#${ch.name} (${ch.id})`;
+                        lbl.appendChild(cb);
+                        lbl.appendChild(txt);
+                        lbl._checkbox = cb;
+                        msglogIgnoredList.appendChild(lbl);
+                      }
+                    }
+                  }
+
+                  msglogBaselineState = {
+                    editChannelId: String((msglogEditSelect && msglogEditSelect.value) || ''),
+                    deleteChannelId: String((msglogDeleteSelect && msglogDeleteSelect.value) || ''),
+                    ignoredKey: getCheckedIgnoredChannelIds().join(',')
+                  };
+                  updateControlsState();
+                }
+
+                if (data.latestAttempt && data.latestAttempt.status === 'Pending') {
+                  if (!msglogPollTimer) {
+                    msglogPollTimer = setInterval(() => loadGuildMessageLogs(currentGuildId, false), 3000);
+                  }
+                } else {
+                  stopMsglogPolling();
+                }
+              }
+
+              async function loadGuildMessageLogs(guildId, populateForm) {
+                if (!msglogForm || !guildId || guildId !== currentGuildId) return;
+
+                if (populateForm) {
+                  stopMsglogPolling();
+                  cancelInFlightMsglogFetch();
+                  isLoadingMsglog = true;
+                  loadedMsglogGuildId = '';
+                  msglogBaselineState = null;
+                  renderMsglogLoadingState();
+                  updateControlsState();
+                } else if (isLoadingMsglog || isSavingMsglog || loadedMsglogGuildId !== guildId) {
+                  return;
+                }
+
+                const mySelectionVersion = selectionVersion;
+                const myReqSeq = ++latestMsglogReqSeq;
+                const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                if (controller) {
+                  cancelInFlightMsglogFetch();
+                  activeMsglogController = controller;
+                }
+
+                try {
+                  const fetchOpts = { headers: { 'Accept': 'application/json' } };
+                  if (controller) fetchOpts.signal = controller.signal;
+
+                  const res = await fetch(`/api/guilds/${encodeURIComponent(guildId)}/message-logs`, fetchOpts);
+                  if (mySelectionVersion !== selectionVersion || myReqSeq !== latestMsglogReqSeq || guildId !== currentGuildId) {
+                    return;
+                  }
+
+                  if (!res.ok) {
+                    let serverErr = '';
+                    let traceId = '';
+                    try {
+                      const errData = await res.json();
+                      if (errData && typeof errData.error === 'string') serverErr = errData.error;
+                      if (errData && typeof errData.traceId === 'string') traceId = errData.traceId;
+                    } catch (_) {}
+                    if (mySelectionVersion !== selectionVersion || myReqSeq !== latestMsglogReqSeq || guildId !== currentGuildId) {
+                      return;
+                    }
+                    const traceSuffix = traceId ? `（追蹤碼：${traceId}）` : '';
+                    const errMsg = ((res.status === 401 || res.status === 403) && serverErr)
+                      ? `暫時無法讀取訊息紀錄設定：${serverErr}`
+                      : `暫時無法讀取訊息紀錄設定，請點擊「重新讀取」重試。${traceSuffix}`;
+                    if (populateForm) {
+                      renderMsglogReadFailureState(errMsg);
+                    } else {
+                      stopMsglogPolling();
+                      showBoxAlert(msglogAlert, 'error', errMsg);
+                    }
+                    return;
+                  }
+
+                  const data = await res.json();
+                  if (mySelectionVersion !== selectionVersion || myReqSeq !== latestMsglogReqSeq || guildId !== currentGuildId) {
+                    return;
+                  }
+                  if (data && data.guildId && data.guildId !== currentGuildId) {
+                    return;
+                  }
+
+                  if (populateForm) {
+                    isLoadingMsglog = false;
+                    loadedMsglogGuildId = guildId;
+                  }
+
+                  renderMsglogData(data, populateForm);
+                  updateControlsState();
+                } catch (err) {
+                  if (err && err.name === 'AbortError') return;
+                  if (mySelectionVersion !== selectionVersion || myReqSeq !== latestMsglogReqSeq || guildId !== currentGuildId) {
+                    return;
+                  }
+                  if (populateForm) {
+                    renderMsglogReadFailureState('暫時無法讀取訊息紀錄設定，請點擊「重新讀取」重試。');
+                  } else {
+                    stopMsglogPolling();
+                    showBoxAlert(msglogAlert, 'error', '重新整理訊息紀錄狀態失敗，請重試。');
+                  }
+                } finally {
+                  if (activeMsglogController === controller) {
+                    activeMsglogController = null;
+                  }
                 }
               }
 
@@ -1332,14 +2182,25 @@ public static class PortalPageRenderer
               function proceedSelectGuild(nextGuildId) {
                 selectionVersion++;
                 latestRequestSeq++;
+                latestMsglogReqSeq++;
                 stopPolling();
+                stopMsglogPolling();
                 cancelInFlightFetch();
+                cancelInFlightMsglogFetch();
                 showAlert('', '');
+                showBoxAlert(leaveAlert, '', '');
+                showBoxAlert(msglogAlert, '', '');
                 currentGuildId = nextGuildId || '';
                 loadedGuildId = '';
+                loadedMsglogGuildId = '';
                 isLoadingForm = false;
+                isLoadingMsglog = false;
                 isSaving = false;
+                isSavingLeave = false;
+                isSavingMsglog = false;
                 baselineState = null;
+                leaveBaselineState = null;
+                msglogBaselineState = null;
 
                 if (!currentGuildId) {
                   setGuildSummaryHeader('', '');
@@ -1355,9 +2216,26 @@ public static class PortalPageRenderer
                   failureBox.textContent = '';
                   appliedSummaryText.textContent = '尚未設定';
                   if (overviewAppliedText) overviewAppliedText.textContent = '尚未選擇伺服器';
+                  if (overviewLeaveText) overviewLeaveText.textContent = '離開通知：尚未選擇伺服器';
                   if (overviewLatestText) overviewLatestText.textContent = '尚未選擇伺服器';
+                  if (overviewBotBadge) {
+                    overviewBotBadge.textContent = 'Bot 未知';
+                    overviewBotBadge.className = 'badge badge-neutral';
+                  }
+                  if (overviewChannelStats) overviewChannelStats.textContent = '頻道資訊：尚未選擇伺服器';
+                  if (overviewMsglogSummary) overviewMsglogSummary.textContent = '尚未選擇伺服器';
                   channelSelect.innerHTML = '';
                   messageInput.value = '';
+                  if (leaveChannelSelect) leaveChannelSelect.innerHTML = '';
+                  if (msglogEditSelect) msglogEditSelect.innerHTML = '';
+                  if (msglogDeleteSelect) msglogDeleteSelect.innerHTML = '';
+                  if (msglogIgnoredList) {
+                    msglogIgnoredList.innerHTML = '';
+                    const hint = document.createElement('div');
+                    hint.className = 'muted small';
+                    hint.textContent = '請先選擇伺服器以載入頻道清單。';
+                    msglogIgnoredList.appendChild(hint);
+                  }
                   panel.classList.add('hidden');
                   if (emptyGuide) emptyGuide.classList.remove('hidden');
                   updateControlsState();
@@ -1366,6 +2244,9 @@ public static class PortalPageRenderer
 
                 renderLoadingState(currentGuildId);
                 loadGuildWelcome(currentGuildId, true);
+                if (msglogForm) {
+                  loadGuildMessageLogs(currentGuildId, true);
+                }
               }
 
               function closeUnsavedModal() {
@@ -1417,15 +2298,156 @@ public static class PortalPageRenderer
 
               function handleReloadClick() {
                 showAlert('', '');
-                if (currentGuildId && !isSaving) {
+                showBoxAlert(leaveAlert, '', '');
+                if (currentGuildId && !isSaving && !isSavingLeave) {
                   renderLoadingState(currentGuildId);
                   loadGuildWelcome(currentGuildId, true);
+                  if (msglogForm && !isSavingMsglog) {
+                    loadGuildMessageLogs(currentGuildId, true);
+                  }
                 }
               }
 
               reloadBtn.addEventListener('click', handleReloadClick);
+              if (reloadLeaveBtn) {
+                reloadLeaveBtn.addEventListener('click', handleReloadClick);
+              }
+              if (reloadMsglogBtn) {
+                reloadMsglogBtn.addEventListener('click', () => {
+                  showBoxAlert(msglogAlert, '', '');
+                  if (currentGuildId && !isSavingMsglog) {
+                    loadGuildMessageLogs(currentGuildId, true);
+                  }
+                });
+              }
               if (overviewReloadBtn) {
                 overviewReloadBtn.addEventListener('click', handleReloadClick);
+              }
+
+              if (leaveForm) {
+                leaveForm.addEventListener('submit', async (ev) => {
+                  ev.preventDefault();
+                  if (!currentGuildId || loadedGuildId !== currentGuildId || isLoadingForm || isSavingLeave) {
+                    return;
+                  }
+
+                  const targetGuildId = currentGuildId;
+                  const mySelectionVersion = selectionVersion;
+                  stopPolling();
+                  showBoxAlert(leaveAlert, '', '');
+                  isSavingLeave = true;
+                  updateControlsState();
+
+                  try {
+                    const payload = {
+                      enabled: Boolean(leaveEnabledTrue && leaveEnabledTrue.checked),
+                      channelId: (leaveChannelSelect && leaveChannelSelect.value) || ''
+                    };
+                    const res = await fetch(`/api/guilds/${encodeURIComponent(targetGuildId)}/leave`, {
+                      method: 'PUT',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json',
+                        'RequestVerificationToken': csrfToken
+                      },
+                      body: JSON.stringify(payload)
+                    });
+                    const body = await res.json().catch(() => ({}));
+                    if (mySelectionVersion !== selectionVersion || targetGuildId !== currentGuildId) {
+                      return;
+                    }
+
+                    isSavingLeave = false;
+                    if (!res.ok) {
+                      showBoxAlert(leaveAlert, 'error', body.error || `儲存離開通知失敗（HTTP ${res.status}）`);
+                      updateControlsState();
+                      await loadGuildWelcome(targetGuildId, false);
+                      return;
+                    }
+
+                    leaveBaselineState = {
+                      enabled: Boolean(payload.enabled),
+                      channelId: String(payload.enabled ? (payload.channelId || '') : '')
+                    };
+                    showBoxAlert(leaveAlert, 'ok', '離開通知設定已送出，狀態為「等待套用」，正等待 Bot 確認套用。');
+                    const isPending = renderLeaveSection(body, body.sendableChannels || [], false);
+                    updateControlsState();
+                    if (isPending && !pollTimer) {
+                      pollTimer = setInterval(() => loadGuildWelcome(currentGuildId, false), 3000);
+                    }
+                  } catch (_) {
+                    if (mySelectionVersion !== selectionVersion || targetGuildId !== currentGuildId) {
+                      return;
+                    }
+                    isSavingLeave = false;
+                    updateControlsState();
+                    showBoxAlert(leaveAlert, 'error', '儲存離開通知失敗，請重試。');
+                  }
+                });
+              }
+
+              if (msglogForm) {
+                msglogForm.addEventListener('submit', async (ev) => {
+                  ev.preventDefault();
+                  if (!currentGuildId || loadedMsglogGuildId !== currentGuildId || isLoadingMsglog || isSavingMsglog) {
+                    return;
+                  }
+
+                  const targetGuildId = currentGuildId;
+                  const mySelectionVersion = selectionVersion;
+                  latestMsglogReqSeq++;
+                  stopMsglogPolling();
+                  cancelInFlightMsglogFetch();
+                  showBoxAlert(msglogAlert, '', '');
+                  isSavingMsglog = true;
+                  updateControlsState();
+
+                  try {
+                    const checkedIds = getCheckedIgnoredChannelIds();
+                    const payload = {
+                      editChannelId: (msglogEditSelect && msglogEditSelect.value) || '',
+                      deleteChannelId: (msglogDeleteSelect && msglogDeleteSelect.value) || '',
+                      ignoredChannelIds: checkedIds
+                    };
+                    const res = await fetch(`/api/guilds/${encodeURIComponent(targetGuildId)}/message-logs`, {
+                      method: 'PUT',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json',
+                        'RequestVerificationToken': csrfToken
+                      },
+                      body: JSON.stringify(payload)
+                    });
+                    const body = await res.json().catch(() => ({}));
+                    if (mySelectionVersion !== selectionVersion || targetGuildId !== currentGuildId) {
+                      return;
+                    }
+
+                    isSavingMsglog = false;
+                    if (!res.ok) {
+                      showBoxAlert(msglogAlert, 'error', body.error || `儲存訊息紀錄失敗（HTTP ${res.status}）`);
+                      updateControlsState();
+                      await loadGuildMessageLogs(targetGuildId, false);
+                      return;
+                    }
+
+                    msglogBaselineState = {
+                      editChannelId: String(payload.editChannelId || ''),
+                      deleteChannelId: String(payload.deleteChannelId || ''),
+                      ignoredKey: checkedIds.join(',')
+                    };
+                    showBoxAlert(msglogAlert, 'ok', '訊息紀錄設定已送出，狀態為「等待套用」，正等待 Bot 確認套用。');
+                    renderMsglogData(body, false);
+                    updateControlsState();
+                  } catch (_) {
+                    if (mySelectionVersion !== selectionVersion || targetGuildId !== currentGuildId) {
+                      return;
+                    }
+                    isSavingMsglog = false;
+                    updateControlsState();
+                    showBoxAlert(msglogAlert, 'error', '儲存訊息紀錄失敗，請重試。');
+                  }
+                });
               }
 
               form.addEventListener('submit', async (ev) => {
@@ -1896,7 +2918,73 @@ public static class PortalPageRenderer
                 .sidebar-nav {
                   display: flex;
                   flex-direction: column;
-                  gap: 0.3rem;
+                  gap: 0.28rem;
+                }
+                .sidebar-group-label {
+                  font-size: 0.74rem;
+                  font-weight: 800;
+                  color: var(--sidebar-muted);
+                  letter-spacing: 0.04em;
+                  padding: 0.55rem 0.75rem 0.15rem 0.75rem;
+                }
+                .sidebar-group-label:first-child {
+                  padding-top: 0.15rem;
+                }
+                .section-stack-gap {
+                  margin-top: 1.15rem;
+                }
+                .no-border {
+                  border-bottom: none !important;
+                  padding-bottom: 0 !important;
+                  margin-bottom: 0 !important;
+                }
+                .overview-sub-line {
+                  margin: 0.48rem 0 0 0;
+                }
+                .module-entry-card {
+                  display: flex;
+                  flex-direction: column;
+                  justify-content: space-between;
+                  gap: 0.85rem;
+                }
+                .exclude-checklist {
+                  display: flex;
+                  flex-direction: column;
+                  gap: 0.38rem;
+                  max-height: 220px;
+                  overflow-y: auto;
+                  padding: 0.62rem 0.72rem;
+                  background: var(--surface);
+                  border: 1.5px solid var(--border-strong);
+                  border-radius: 0.52rem;
+                  min-width: 0;
+                  max-width: 100%;
+                }
+                .exclude-check-item {
+                  display: flex;
+                  align-items: center;
+                  gap: 0.52rem;
+                  padding: 0.34rem 0.48rem;
+                  border-radius: 0.4rem;
+                  cursor: pointer;
+                  font-size: 0.88rem;
+                  font-weight: 600;
+                  color: var(--text);
+                  min-width: 0;
+                }
+                .exclude-check-item:hover {
+                  background: var(--surface-tint);
+                }
+                .exclude-check-item input[type="checkbox"] {
+                  width: 1rem;
+                  height: 1rem;
+                  accent-color: var(--primary);
+                  flex-shrink: 0;
+                }
+                .exclude-check-text {
+                  min-width: 0;
+                  overflow-wrap: anywhere;
+                  word-break: break-word;
                 }
                 .nav-item {
                   position: relative;

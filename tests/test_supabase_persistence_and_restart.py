@@ -29,6 +29,7 @@ class _MockSupabaseState:
         self.expected_key = expected_key
         self.lock = threading.Lock()
         self.welcome_rows: dict[str, dict] = {}
+        self.message_log_rows: dict[str, dict] = {}
         self.failure_rows: list[dict] = []
         self.raw_welcome_table_post_count = 0
         self.rpc_pre_hook = None
@@ -63,10 +64,60 @@ def _ensure_row_locked(state: _MockSupabaseState, gid: str) -> dict:
             "latest_failure_reason": None,
             "latest_updated_at": None,
             "latest_updated_by": None,
+            "leave_next_version": 1,
+            "leave_applied_version": None,
+            "leave_applied_enabled": None,
+            "leave_applied_channel_id": None,
+            "leave_applied_updated_at": None,
+            "leave_applied_updated_by": None,
+            "leave_latest_version": None,
+            "leave_latest_enabled": None,
+            "leave_latest_channel_id": None,
+            "leave_latest_status": None,
+            "leave_latest_failure_reason": None,
+            "leave_latest_updated_at": None,
+            "leave_latest_updated_by": None,
             "updated_at": _now_iso(),
         }
         state.welcome_rows[gid] = row
     return row
+
+
+def _ensure_msg_log_row_locked(state: _MockSupabaseState, gid: str) -> dict:
+    row = state.message_log_rows.get(gid)
+    if row is None:
+        row = {
+            "guild_id": gid,
+            "next_version": 1,
+            "applied_version": None,
+            "applied_edit_channel_id": "",
+            "applied_delete_channel_id": "",
+            "applied_ignored_channel_ids": [],
+            "applied_updated_at": None,
+            "applied_updated_by": None,
+            "latest_version": None,
+            "latest_edit_channel_id": None,
+            "latest_delete_channel_id": None,
+            "latest_ignored_channel_ids": None,
+            "latest_status": None,
+            "latest_failure_reason": None,
+            "latest_updated_at": None,
+            "latest_updated_by": None,
+            "updated_at": _now_iso(),
+        }
+        state.message_log_rows[gid] = row
+    return row
+
+
+def _dedupe_str_list(items) -> list[str]:
+    out: list[str] = []
+    seen = set()
+    for x in items or []:
+        s = str(x or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
 
 
 def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer, _MockSupabaseState, str]:
@@ -130,6 +181,19 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                 self._send_json(200, rows)
                 return
 
+            if parsed.path == "/rest/v1/guild_message_log_settings":
+                with state.lock:
+                    if "guild_id" in qs:
+                        expr = qs["guild_id"][0]
+                        m = re.match(r"^eq\.(.+)$", expr)
+                        gid = unquote(m.group(1)) if m else ""
+                        row = state.message_log_rows.get(gid)
+                        snapshot = [dict(row)] if row is not None else []
+                    else:
+                        snapshot = [dict(r) for r in state.message_log_rows.values()]
+                self._send_json(200, snapshot)
+                return
+
             self.send_response(404)
             self.end_headers()
 
@@ -179,6 +243,16 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                 self.end_headers()
                 return
 
+            if parsed.path == "/rest/v1/guild_message_log_settings":
+                items = body if isinstance(body, list) else [body]
+                with state.lock:
+                    for item in items:
+                        gid = str(item["guild_id"])
+                        state.message_log_rows[gid] = dict(item)
+                self.send_response(201)
+                self.end_headers()
+                return
+
             self.send_response(404)
             self.end_headers()
 
@@ -189,11 +263,205 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                 gid = str(args["p_guild_id"]).strip()
                 rem_ch = str(args.get("p_remove_channel_id") or "").strip()
                 row = _ensure_row_locked(state, gid)
+                if row.get("leave_latest_status") == "Pending":
+                    return 200, [dict(row)]
+                lver = max(
+                    int(row.get("leave_next_version") or 1),
+                    int(row.get("leave_latest_version") or 0) + 1,
+                    int(row.get("leave_applied_version") or 0) + 1,
+                )
+                enabled = bool(rem_ch)
                 row["member_remove_channel"] = rem_ch
                 row["remove_channel_version"] = int(row.get("remove_channel_version") or 0) + 1
+                row["leave_next_version"] = lver + 1
+                row["leave_applied_version"] = lver
+                row["leave_applied_enabled"] = enabled
+                row["leave_applied_channel_id"] = rem_ch
+                row["leave_applied_updated_at"] = now_iso
+                row["leave_applied_updated_by"] = "discord-slash"
+                row["leave_latest_version"] = lver
+                row["leave_latest_enabled"] = enabled
+                row["leave_latest_channel_id"] = rem_ch
+                row["leave_latest_status"] = "Applied"
+                row["leave_latest_failure_reason"] = None
+                row["leave_latest_updated_at"] = now_iso
+                row["leave_latest_updated_by"] = "discord-slash"
                 row["updated_at"] = now_iso
                 if state.legacy_remove_rpc_204:
                     return 204, None
+                return 200, [dict(row)]
+
+            if fn_name == "save_pending_leave_setting":
+                gid = str(args["p_guild_id"]).strip()
+                enabled = bool(args.get("p_enabled", False))
+                ch = str(args.get("p_channel_id") or "").strip() if enabled else ""
+                updated_by = str(args.get("p_updated_by") or "")
+                row = _ensure_row_locked(state, gid)
+                lver = max(
+                    int(row.get("leave_next_version") or 1),
+                    int(row.get("leave_latest_version") or 0) + 1,
+                    int(row.get("leave_applied_version") or 0) + 1,
+                )
+                row["leave_next_version"] = lver + 1
+                row["leave_latest_version"] = lver
+                row["leave_latest_enabled"] = enabled
+                row["leave_latest_channel_id"] = ch
+                row["leave_latest_status"] = "Pending"
+                row["leave_latest_failure_reason"] = None
+                row["leave_latest_updated_at"] = now_iso
+                row["leave_latest_updated_by"] = updated_by
+                row["updated_at"] = now_iso
+                return 200, [dict(row)]
+
+            if fn_name == "ack_leave_setting_version":
+                gid = str(args["p_guild_id"]).strip()
+                ver = int(args["p_version"])
+                ok = bool(args.get("p_success", False))
+                reason = str(args.get("p_reason") or "").strip()
+                row = state.welcome_rows.get(gid)
+                if row is None or row.get("leave_latest_version") != ver or row.get("leave_latest_status") != "Pending":
+                    return 200, False
+                if ok:
+                    active_ch = (
+                        str(row.get("leave_latest_channel_id") or "").strip()
+                        if row.get("leave_latest_enabled")
+                        else ""
+                    )
+                    row["leave_latest_status"] = "Applied"
+                    row["leave_latest_failure_reason"] = None
+                    row["leave_latest_updated_at"] = now_iso
+                    row["leave_applied_version"] = row["leave_latest_version"]
+                    row["leave_applied_enabled"] = bool(row.get("leave_latest_enabled"))
+                    row["leave_applied_channel_id"] = active_ch
+                    row["leave_applied_updated_at"] = now_iso
+                    row["leave_applied_updated_by"] = row["leave_latest_updated_by"]
+                    row["member_remove_channel"] = active_ch
+                    row["remove_channel_version"] = int(row.get("remove_channel_version") or 0) + 1
+                    row["updated_at"] = now_iso
+                else:
+                    row["leave_latest_status"] = "Failed"
+                    row["leave_latest_failure_reason"] = reason or "Bot 套用離開通知設定時回報未知錯誤"
+                    row["leave_latest_updated_at"] = now_iso
+                    row["updated_at"] = now_iso
+                return 200, True
+
+            if fn_name == "seed_guild_message_log_if_absent":
+                gid = str(args["p_guild_id"]).strip()
+                edit_ch = str(args.get("p_edit_channel_id") or "").strip()
+                del_ch = str(args.get("p_delete_channel_id") or "").strip()
+                ign = _dedupe_str_list(args.get("p_ignored_channel_ids"))
+                ver = max(1, int(args.get("p_version") or 1))
+                updated_by = str(args.get("p_updated_by") or "bot-seed")
+                row = _ensure_msg_log_row_locked(state, gid)
+                if row.get("applied_version") is None and row.get("latest_version") is None:
+                    row["next_version"] = max(int(row.get("next_version") or 1), ver + 1)
+                    row["applied_version"] = ver
+                    row["applied_edit_channel_id"] = edit_ch
+                    row["applied_delete_channel_id"] = del_ch
+                    row["applied_ignored_channel_ids"] = list(ign)
+                    row["applied_updated_at"] = now_iso
+                    row["applied_updated_by"] = updated_by
+                    row["latest_version"] = ver
+                    row["latest_edit_channel_id"] = edit_ch
+                    row["latest_delete_channel_id"] = del_ch
+                    row["latest_ignored_channel_ids"] = list(ign)
+                    row["latest_status"] = "Applied"
+                    row["latest_failure_reason"] = None
+                    row["latest_updated_at"] = now_iso
+                    row["latest_updated_by"] = updated_by
+                    row["updated_at"] = now_iso
+                return 200, [dict(row)]
+
+            if fn_name == "save_pending_message_log_setting":
+                gid = str(args["p_guild_id"]).strip()
+                edit_ch = str(args.get("p_edit_channel_id") or "").strip()
+                del_ch = str(args.get("p_delete_channel_id") or "").strip()
+                ign = _dedupe_str_list(args.get("p_ignored_channel_ids"))
+                updated_by = str(args.get("p_updated_by") or "")
+                row = _ensure_msg_log_row_locked(state, gid)
+                ver = max(
+                    int(row.get("next_version") or 1),
+                    int(row.get("latest_version") or 0) + 1,
+                    int(row.get("applied_version") or 0) + 1,
+                )
+                row["next_version"] = ver + 1
+                row["latest_version"] = ver
+                row["latest_edit_channel_id"] = edit_ch
+                row["latest_delete_channel_id"] = del_ch
+                row["latest_ignored_channel_ids"] = list(ign)
+                row["latest_status"] = "Pending"
+                row["latest_failure_reason"] = None
+                row["latest_updated_at"] = now_iso
+                row["latest_updated_by"] = updated_by
+                row["updated_at"] = now_iso
+                return 200, [dict(row)]
+
+            if fn_name == "ack_message_log_setting_version":
+                gid = str(args["p_guild_id"]).strip()
+                ver = int(args["p_version"])
+                ok = bool(args.get("p_success", False))
+                reason = str(args.get("p_reason") or "").strip()
+                row = state.message_log_rows.get(gid)
+                if row is None or row.get("latest_version") != ver or row.get("latest_status") != "Pending":
+                    return 200, False
+                if ok:
+                    row["latest_status"] = "Applied"
+                    row["latest_failure_reason"] = None
+                    row["latest_updated_at"] = now_iso
+                    row["applied_version"] = row["latest_version"]
+                    row["applied_edit_channel_id"] = str(row.get("latest_edit_channel_id") or "")
+                    row["applied_delete_channel_id"] = str(row.get("latest_delete_channel_id") or "")
+                    row["applied_ignored_channel_ids"] = _dedupe_str_list(row.get("latest_ignored_channel_ids"))
+                    row["applied_updated_at"] = now_iso
+                    row["applied_updated_by"] = row["latest_updated_by"]
+                    row["updated_at"] = now_iso
+                else:
+                    row["latest_status"] = "Failed"
+                    row["latest_failure_reason"] = reason or "Bot 套用訊息紀錄設定時回報未知錯誤"
+                    row["latest_updated_at"] = now_iso
+                    row["updated_at"] = now_iso
+                return 200, True
+
+            if fn_name == "apply_slash_message_log_mutation":
+                gid = str(args["p_guild_id"]).strip()
+                op = str(args.get("p_op") or "").strip().lower()
+                ch = str(args.get("p_channel_id") or "").strip()
+                row = _ensure_msg_log_row_locked(state, gid)
+                if row.get("latest_status") == "Pending":
+                    return 200, [dict(row)]
+                edit_ch = str(row.get("applied_edit_channel_id") or "")
+                del_ch = str(row.get("applied_delete_channel_id") or "")
+                ign = _dedupe_str_list(row.get("applied_ignored_channel_ids"))
+                if op == "set_edit":
+                    edit_ch = ch
+                elif op == "set_delete":
+                    del_ch = ch
+                elif op == "add_ignored":
+                    if ch and ch not in ign:
+                        ign.append(ch)
+                elif op == "remove_ignored":
+                    ign = [x for x in ign if x != ch]
+                ver = max(
+                    int(row.get("next_version") or 1),
+                    int(row.get("latest_version") or 0) + 1,
+                    int(row.get("applied_version") or 0) + 1,
+                )
+                row["next_version"] = ver + 1
+                row["applied_version"] = ver
+                row["applied_edit_channel_id"] = edit_ch
+                row["applied_delete_channel_id"] = del_ch
+                row["applied_ignored_channel_ids"] = list(ign)
+                row["applied_updated_at"] = now_iso
+                row["applied_updated_by"] = "discord-slash"
+                row["latest_version"] = ver
+                row["latest_edit_channel_id"] = edit_ch
+                row["latest_delete_channel_id"] = del_ch
+                row["latest_ignored_channel_ids"] = list(ign)
+                row["latest_status"] = "Applied"
+                row["latest_failure_reason"] = None
+                row["latest_updated_at"] = now_iso
+                row["latest_updated_by"] = "discord-slash"
+                row["updated_at"] = now_iso
                 return 200, [dict(row)]
 
             if fn_name == "save_pending_welcome_setting":

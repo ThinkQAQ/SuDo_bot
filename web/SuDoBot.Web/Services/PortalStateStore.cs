@@ -70,7 +70,8 @@ public sealed class PortalStateStore
                         seed.Enabled ||
                         !string.IsNullOrWhiteSpace(seed.ChannelId) ||
                         !string.IsNullOrWhiteSpace(seed.RemoveChannelId) ||
-                        seed.AppliedVersion.HasValue;
+                        seed.AppliedVersion.HasValue ||
+                        seed.LeaveAppliedVersion.HasValue;
 
                     if (!welcomeStates.TryGetValue(guild.Id, out var existing) ||
                         (existing.AppliedConfig is null && existing.LatestAttempt is null))
@@ -78,11 +79,14 @@ public sealed class PortalStateStore
                         if (hasSeedData)
                         {
                             welcomeStates[guild.Id] = await _backend.SeedGuildIfAbsentAsync(guild.Id, seed, now, ct);
+                            existing = welcomeStates[guild.Id];
                         }
                     }
                     else
                     {
                         if (string.IsNullOrWhiteSpace(existing.MemberRemoveChannel) &&
+                            existing.AppliedLeaveConfig is null &&
+                            existing.LatestLeaveAttempt is null &&
                             !string.IsNullOrWhiteSpace(seed.RemoveChannelId))
                         {
                             welcomeStates[guild.Id] = await _backend.SeedGuildIfAbsentAsync(guild.Id, seed, now, ct);
@@ -101,6 +105,24 @@ public sealed class PortalStateStore
                             if (adopted is not null)
                             {
                                 welcomeStates[guild.Id] = adopted;
+                                existing = adopted;
+                            }
+                        }
+                    }
+
+                    if (existing is not null &&
+                        existing.LatestLeaveAttempt is not { Status: ApplyStatus.Pending } &&
+                        seed.LeaveAppliedVersion.HasValue)
+                    {
+                        var currentLeaveHighest = Math.Max(
+                            existing.AppliedLeaveConfig?.Version ?? 0L,
+                            existing.LatestLeaveAttempt?.Version ?? 0L);
+                        if (seed.LeaveAppliedVersion.Value > currentLeaveHighest)
+                        {
+                            var adoptedLeave = await _backend.AdoptNewerBotLeaveVersionAsync(guild.Id, seed, now, ct);
+                            if (adoptedLeave is not null)
+                            {
+                                welcomeStates[guild.Id] = adoptedLeave;
                             }
                         }
                     }
@@ -112,6 +134,8 @@ public sealed class PortalStateStore
 
             var directives = new List<PendingWelcomeDirective>();
             var authoritativeApplied = new List<AuthoritativeAppliedWelcomeDto>();
+            var pendingLeaveDirectives = new List<PendingLeaveDirective>();
+            var authoritativeLeave = new List<AuthoritativeAppliedLeaveDto>();
 
             foreach (var (guildId, welcomeState) in welcomeStates)
             {
@@ -144,13 +168,114 @@ public sealed class PortalStateStore
                         WelcomeMessage = applied.WelcomeMessage
                     });
                 }
+
+                if (welcomeState.LatestLeaveAttempt is { Status: ApplyStatus.Pending } pendingLeave)
+                {
+                    pendingLeaveDirectives.Add(new PendingLeaveDirective
+                    {
+                        GuildId = guildId,
+                        Version = pendingLeave.Version,
+                        Enabled = pendingLeave.Enabled,
+                        ChannelId = pendingLeave.ChannelId
+                    });
+                }
+
+                if (welcomeState.AppliedLeaveConfig is { } appliedLeave)
+                {
+                    authoritativeLeave.Add(new AuthoritativeAppliedLeaveDto
+                    {
+                        GuildId = guildId,
+                        Version = appliedLeave.Version,
+                        Enabled = appliedLeave.Enabled,
+                        ChannelId = appliedLeave.ChannelId
+                    });
+                }
+            }
+
+            var pendingMsgDirectives = new List<PendingMessageLogDirective>();
+            var authoritativeMsgLogs = new List<AuthoritativeAppliedMessageLogDto>();
+            var msgStates = await TryGetAllMessageLogStatesForSyncAsync(ct);
+            if (msgStates is not null)
+            {
+                foreach (var guild in updatedGuilds.Values)
+                {
+                    if (guild.ActiveMessageLog is { } msgSeed)
+                    {
+                        var hasMsgSeed =
+                            !string.IsNullOrWhiteSpace(msgSeed.EditChannelId) ||
+                            !string.IsNullOrWhiteSpace(msgSeed.DeleteChannelId) ||
+                            msgSeed.IgnoredChannelIds.Count > 0 ||
+                            msgSeed.AppliedVersion.HasValue;
+
+                        if (!msgStates.TryGetValue(guild.Id, out var existingMsg) ||
+                            (existingMsg.AppliedConfig is null && existingMsg.LatestAttempt is null))
+                        {
+                            if (hasMsgSeed)
+                            {
+                                msgStates[guild.Id] = await _backend.SeedMessageLogIfAbsentAsync(guild.Id, msgSeed, now, ct);
+                            }
+                        }
+                        else if (existingMsg.LatestAttempt is not { Status: ApplyStatus.Pending } &&
+                                 msgSeed.AppliedVersion.HasValue)
+                        {
+                            var currentMsgHighest = Math.Max(
+                                existingMsg.AppliedConfig?.Version ?? 0L,
+                                existingMsg.LatestAttempt?.Version ?? 0L);
+                            if (msgSeed.AppliedVersion.Value > currentMsgHighest)
+                            {
+                                var adoptedMsg = await _backend.AdoptNewerBotMessageLogVersionAsync(guild.Id, msgSeed, now, ct);
+                                if (adoptedMsg is not null)
+                                {
+                                    msgStates[guild.Id] = adoptedMsg;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                msgStates = await TryGetAllMessageLogStatesForSyncAsync(ct) ?? msgStates;
+                foreach (var (guildId, msgState) in msgStates)
+                {
+                    if (!updatedGuilds.ContainsKey(guildId))
+                    {
+                        continue;
+                    }
+
+                    if (msgState.LatestAttempt is { Status: ApplyStatus.Pending } pendingMsg)
+                    {
+                        pendingMsgDirectives.Add(new PendingMessageLogDirective
+                        {
+                            GuildId = guildId,
+                            Version = pendingMsg.Version,
+                            EditChannelId = pendingMsg.EditChannelId,
+                            DeleteChannelId = pendingMsg.DeleteChannelId,
+                            IgnoredChannelIds = [..pendingMsg.IgnoredChannelIds]
+                        });
+                    }
+
+                    if (msgState.AppliedConfig is { } appliedMsg)
+                    {
+                        authoritativeMsgLogs.Add(new AuthoritativeAppliedMessageLogDto
+                        {
+                            GuildId = guildId,
+                            Version = appliedMsg.Version,
+                            EditChannelId = appliedMsg.EditChannelId,
+                            DeleteChannelId = appliedMsg.DeleteChannelId,
+                            IgnoredChannelIds = [..appliedMsg.IgnoredChannelIds]
+                        });
+                    }
+                }
             }
 
             return new BotSyncResponse
             {
                 ServerTimeUtc = now,
                 PendingDirectives = directives,
-                AuthoritativeApplied = authoritativeApplied
+                AuthoritativeApplied = authoritativeApplied,
+                PendingLeaveDirectives = pendingLeaveDirectives,
+                AuthoritativeLeave = authoritativeLeave,
+                PendingMessageLogDirectives = pendingMsgDirectives,
+                AuthoritativeMessageLogs = authoritativeMsgLogs
             };
         }
         finally
@@ -165,17 +290,41 @@ public sealed class PortalStateStore
         try
         {
             var now = _timeProvider.GetUtcNow();
+            var kind = (ack.Kind ?? "welcome").Trim().ToLowerInvariant();
+            var defaultReason = kind switch
+            {
+                "leave" => "Bot 套用離開通知設定時回報未知錯誤",
+                "message_logs" => "Bot 套用訊息紀錄設定時回報未知錯誤",
+                _ => "Bot 套用設定時回報未知錯誤"
+            };
             var reason = string.IsNullOrWhiteSpace(ack.Reason)
-                ? "Bot 套用設定時回報未知錯誤"
+                ? defaultReason
                 : ack.Reason.Trim();
 
-            var transitioned = await _backend.AckWelcomeVersionAtomicAsync(
-                ack.GuildId,
-                ack.Version,
-                ack.Success,
-                ack.Success ? null : reason,
-                now,
-                ct);
+            var transitioned = kind switch
+            {
+                "leave" => await _backend.AckLeaveVersionAtomicAsync(
+                    ack.GuildId,
+                    ack.Version,
+                    ack.Success,
+                    ack.Success ? null : reason,
+                    now,
+                    ct),
+                "message_logs" => await _backend.AckMessageLogVersionAtomicAsync(
+                    ack.GuildId,
+                    ack.Version,
+                    ack.Success,
+                    ack.Success ? null : reason,
+                    now,
+                    ct),
+                _ => await _backend.AckWelcomeVersionAtomicAsync(
+                    ack.GuildId,
+                    ack.Version,
+                    ack.Success,
+                    ack.Success ? null : reason,
+                    now,
+                    ct)
+            };
 
             if (!transitioned)
             {
@@ -186,6 +335,12 @@ public sealed class PortalStateStore
             {
                 var metadata = await SafeReadMetadataAsync(ct);
                 var guildName = metadata.Guilds.TryGetValue(ack.GuildId, out var g) ? g.Name : ack.GuildId;
+                var labeledReason = kind switch
+                {
+                    "leave" => $"[離開通知] {reason}",
+                    "message_logs" => $"[訊息紀錄] {reason}",
+                    _ => reason
+                };
                 await _backend.AppendFailureAsync(
                     new ApplyFailureEntry
                     {
@@ -193,7 +348,7 @@ public sealed class PortalStateStore
                         GuildId = ack.GuildId,
                         GuildName = guildName,
                         Version = ack.Version,
-                        Reason = reason
+                        Reason = labeledReason
                     },
                     _options.MaxFailureRecords,
                     ct);
@@ -229,7 +384,69 @@ public sealed class PortalStateStore
 
             var metadata = await SafeReadMetadataAsync(ct);
             metadata.Guilds.TryGetValue(guildId, out var guildSnapshot);
-            return MapGuildWelcomeView(guildSnapshot, updatedState, guildId, fallbackGuildName);
+            var botStatus = ResolveBotConnectionStatus(metadata, now);
+            return MapGuildWelcomeView(guildSnapshot, updatedState, guildId, fallbackGuildName, botStatus);
+        }
+        finally
+        {
+            _mutex.Release();
+        }
+    }
+
+    public async Task<GuildLeaveViewDto> SavePendingLeaveAsync(
+        string guildId,
+        string fallbackGuildName,
+        SaveLeaveSettingRequest request,
+        string userId,
+        CancellationToken ct = default)
+    {
+        await _mutex.WaitAsync(ct);
+        try
+        {
+            var now = _timeProvider.GetUtcNow();
+            var updatedState = await _backend.SavePendingLeaveAtomicAsync(
+                guildId,
+                request.Enabled,
+                request.ChannelId,
+                userId,
+                now,
+                ct);
+
+            var metadata = await SafeReadMetadataAsync(ct);
+            metadata.Guilds.TryGetValue(guildId, out var guildSnapshot);
+            var botStatus = ResolveBotConnectionStatus(metadata, now);
+            return MapGuildLeaveView(guildSnapshot, updatedState, guildId, fallbackGuildName, botStatus);
+        }
+        finally
+        {
+            _mutex.Release();
+        }
+    }
+
+    public async Task<GuildMessageLogViewDto> SavePendingMessageLogAsync(
+        string guildId,
+        string fallbackGuildName,
+        SaveMessageLogSettingRequest request,
+        string userId,
+        CancellationToken ct = default)
+    {
+        await _mutex.WaitAsync(ct);
+        try
+        {
+            var now = _timeProvider.GetUtcNow();
+            var updatedState = await _backend.SavePendingMessageLogAtomicAsync(
+                guildId,
+                request.EditChannelId,
+                request.DeleteChannelId,
+                ChannelListNormalizer.Normalize(request.IgnoredChannelIds),
+                userId,
+                now,
+                ct);
+
+            var metadata = await SafeReadMetadataAsync(ct);
+            metadata.Guilds.TryGetValue(guildId, out var guildSnapshot);
+            var botStatus = ResolveBotConnectionStatus(metadata, now);
+            return MapGuildMessageLogView(guildSnapshot, updatedState, guildId, fallbackGuildName, botStatus);
         }
         finally
         {
@@ -279,10 +496,56 @@ public sealed class PortalStateStore
         await _mutex.WaitAsync(ct);
         try
         {
+            var now = _timeProvider.GetUtcNow();
             var metadata = await SafeReadMetadataAsync(ct);
             metadata.Guilds.TryGetValue(guildId, out var guildSnapshot);
+            var botStatus = ResolveBotConnectionStatus(metadata, now);
             var welcomeState = await _backend.GetGuildStateAsync(guildId, ct);
-            return MapGuildWelcomeView(guildSnapshot, welcomeState, guildId, fallbackGuildName, liveChannelsOverride);
+            return MapGuildWelcomeView(guildSnapshot, welcomeState, guildId, fallbackGuildName, botStatus, liveChannelsOverride);
+        }
+        finally
+        {
+            _mutex.Release();
+        }
+    }
+
+    public async Task<GuildLeaveViewDto> GetGuildLeaveViewAsync(
+        string guildId,
+        string fallbackGuildName,
+        IReadOnlyList<GuildChannelInfo>? liveChannelsOverride = null,
+        CancellationToken ct = default)
+    {
+        await _mutex.WaitAsync(ct);
+        try
+        {
+            var now = _timeProvider.GetUtcNow();
+            var metadata = await SafeReadMetadataAsync(ct);
+            metadata.Guilds.TryGetValue(guildId, out var guildSnapshot);
+            var botStatus = ResolveBotConnectionStatus(metadata, now);
+            var welcomeState = await _backend.GetGuildStateAsync(guildId, ct);
+            return MapGuildLeaveView(guildSnapshot, welcomeState, guildId, fallbackGuildName, botStatus, liveChannelsOverride);
+        }
+        finally
+        {
+            _mutex.Release();
+        }
+    }
+
+    public async Task<GuildMessageLogViewDto> GetGuildMessageLogViewAsync(
+        string guildId,
+        string fallbackGuildName,
+        IReadOnlyList<GuildChannelInfo>? liveChannelsOverride = null,
+        CancellationToken ct = default)
+    {
+        await _mutex.WaitAsync(ct);
+        try
+        {
+            var now = _timeProvider.GetUtcNow();
+            var metadata = await SafeReadMetadataAsync(ct);
+            metadata.Guilds.TryGetValue(guildId, out var guildSnapshot);
+            var botStatus = ResolveBotConnectionStatus(metadata, now);
+            var msgState = await _backend.GetMessageLogStateAsync(guildId, ct);
+            return MapGuildMessageLogView(guildSnapshot, msgState, guildId, fallbackGuildName, botStatus, liveChannelsOverride);
         }
         finally
         {
@@ -346,33 +609,10 @@ public sealed class PortalStateStore
             }
 
             var now = _timeProvider.GetUtcNow();
-            string connectionStatus;
-            string heartbeatDisplay;
-
-            if (metadata.LastHeartbeatUtc is null)
-            {
-                connectionStatus = "未知";
-                heartbeatDisplay = "尚未回報";
-            }
-            else
-            {
-                heartbeatDisplay = FormatTimestamp(metadata.LastHeartbeatUtc.Value);
-                var timeout = TimeSpan.FromSeconds(Math.Max(5, _options.HeartbeatTimeoutSeconds));
-                var elapsed = now - metadata.LastHeartbeatUtc.Value;
-
-                if (elapsed > timeout || metadata.BotIsConnected is null)
-                {
-                    connectionStatus = "未知";
-                }
-                else if (metadata.BotIsConnected.Value)
-                {
-                    connectionStatus = "已連線";
-                }
-                else
-                {
-                    connectionStatus = "離線";
-                }
-            }
+            var connectionStatus = ResolveBotConnectionStatus(metadata, now);
+            var heartbeatDisplay = metadata.LastHeartbeatUtc is null
+                ? "尚未回報"
+                : FormatTimestamp(metadata.LastHeartbeatUtc.Value);
 
             var guilds = metadata.Guilds.Values
                 .OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
@@ -420,6 +660,37 @@ public sealed class PortalStateStore
         }
     }
 
+    private string ResolveBotConnectionStatus(PortalRuntimeMetadata metadata, DateTimeOffset nowUtc)
+    {
+        if (metadata.LastHeartbeatUtc is null || metadata.BotIsConnected is null)
+        {
+            return "未知";
+        }
+
+        var timeout = TimeSpan.FromSeconds(Math.Max(5, _options.HeartbeatTimeoutSeconds));
+        if (nowUtc - metadata.LastHeartbeatUtc.Value > timeout)
+        {
+            return "未知";
+        }
+
+        return metadata.BotIsConnected.Value ? "已連線" : "離線";
+    }
+
+    private async Task<Dictionary<string, GuildMessageLogState>?> TryGetAllMessageLogStatesForSyncAsync(CancellationToken ct)
+    {
+        try
+        {
+            return await _backend.GetAllMessageLogStatesAsync(ct);
+        }
+        catch (SupabaseUpstreamException ex) when (ex.UpstreamStatusCode == 404)
+        {
+            _logger.LogWarning(
+                "Message log table not yet available during bot sync (UpstreamStatus=404, UpstreamCode={Code}). Continuing welcome/leave sync.",
+                ex.UpstreamErrorCode ?? "-");
+            return null;
+        }
+    }
+
     private async Task<PortalRuntimeMetadata> SafeReadMetadataAsync(CancellationToken ct)
     {
         try
@@ -438,18 +709,19 @@ public sealed class PortalStateStore
         GuildWelcomeState? welcomeState,
         string guildId,
         string fallbackGuildName,
+        string botConnectionStatus,
         IReadOnlyList<GuildChannelInfo>? liveChannelsOverride = null)
     {
         var sourceChannels = liveChannelsOverride ?? (IReadOnlyList<GuildChannelInfo>?)guildSnapshot?.Channels ?? [];
         var channelLookup = sourceChannels.ToDictionary(c => c.Id, c => c.Name, StringComparer.Ordinal);
 
+        var allTextChannels = sourceChannels
+            .Select(c => new GuildChannelOptionDto { Id = c.Id, Name = c.Name })
+            .ToList();
+
         var sendableChannels = sourceChannels
             .Where(c => c.CanSendWelcomeMessage)
-            .Select(c => new GuildChannelOptionDto
-            {
-                Id = c.Id,
-                Name = c.Name
-            })
+            .Select(c => new GuildChannelOptionDto { Id = c.Id, Name = c.Name })
             .ToList();
 
         WelcomeConfigDto? appliedDto = null;
@@ -489,11 +761,179 @@ public sealed class PortalStateStore
             currentStatusText = ApplyStatusFormatter.ToDisplayText(ApplyStatus.Applied);
         }
 
+        var leaveView = MapGuildLeaveView(
+            guildSnapshot,
+            welcomeState,
+            guildId,
+            fallbackGuildName,
+            botConnectionStatus,
+            liveChannelsOverride);
+
         return new GuildWelcomeViewDto
         {
             GuildId = guildId,
             GuildName = guildSnapshot?.Name ?? fallbackGuildName,
+            BotConnectionStatus = botConnectionStatus,
             SendableChannels = sendableChannels,
+            AllTextChannels = allTextChannels,
+            AppliedConfig = appliedDto,
+            LatestAttempt = attemptDto,
+            CurrentStatusText = currentStatusText,
+            Leave = leaveView
+        };
+    }
+
+    private static GuildLeaveViewDto MapGuildLeaveView(
+        BotGuildSnapshot? guildSnapshot,
+        GuildWelcomeState? welcomeState,
+        string guildId,
+        string fallbackGuildName,
+        string botConnectionStatus,
+        IReadOnlyList<GuildChannelInfo>? liveChannelsOverride = null)
+    {
+        var sourceChannels = liveChannelsOverride ?? (IReadOnlyList<GuildChannelInfo>?)guildSnapshot?.Channels ?? [];
+        var channelLookup = sourceChannels.ToDictionary(c => c.Id, c => c.Name, StringComparer.Ordinal);
+        var sendableChannels = sourceChannels
+            .Where(c => c.CanSendWelcomeMessage)
+            .Select(c => new GuildChannelOptionDto { Id = c.Id, Name = c.Name })
+            .ToList();
+
+        LeaveConfigDto? appliedDto = null;
+        if (welcomeState?.AppliedLeaveConfig is { } appliedLeave)
+        {
+            channelLookup.TryGetValue(appliedLeave.ChannelId, out var chName);
+            appliedDto = new LeaveConfigDto
+            {
+                Version = appliedLeave.Version,
+                Enabled = appliedLeave.Enabled,
+                ChannelId = appliedLeave.Enabled ? appliedLeave.ChannelId : string.Empty,
+                ChannelName = chName ?? string.Empty,
+                UpdatedAtDisplay = FormatTimestamp(appliedLeave.UpdatedAtUtc)
+            };
+        }
+        else if (!string.IsNullOrWhiteSpace(welcomeState?.MemberRemoveChannel))
+        {
+            var remId = welcomeState!.MemberRemoveChannel.Trim();
+            channelLookup.TryGetValue(remId, out var chName);
+            appliedDto = new LeaveConfigDto
+            {
+                Version = 1,
+                Enabled = true,
+                ChannelId = remId,
+                ChannelName = chName ?? string.Empty,
+                UpdatedAtDisplay = "既有設定"
+            };
+        }
+
+        LeaveAttemptDto? attemptDto = null;
+        var currentStatusText = "尚未設定";
+        if (welcomeState?.LatestLeaveAttempt is { } leaveAttempt)
+        {
+            currentStatusText = ApplyStatusFormatter.ToDisplayText(leaveAttempt.Status);
+            attemptDto = new LeaveAttemptDto
+            {
+                Version = leaveAttempt.Version,
+                Enabled = leaveAttempt.Enabled,
+                ChannelId = leaveAttempt.Enabled ? leaveAttempt.ChannelId : string.Empty,
+                Status = leaveAttempt.Status.ToString(),
+                StatusText = currentStatusText,
+                FailureReason = leaveAttempt.FailureReason,
+                UpdatedAtDisplay = FormatTimestamp(leaveAttempt.UpdatedAtUtc)
+            };
+        }
+        else if (appliedDto is not null)
+        {
+            currentStatusText = ApplyStatusFormatter.ToDisplayText(ApplyStatus.Applied);
+        }
+
+        return new GuildLeaveViewDto
+        {
+            GuildId = guildId,
+            GuildName = guildSnapshot?.Name ?? fallbackGuildName,
+            BotConnectionStatus = botConnectionStatus,
+            SendableChannels = sendableChannels,
+            AppliedConfig = appliedDto,
+            LatestAttempt = attemptDto,
+            CurrentStatusText = currentStatusText
+        };
+    }
+
+    private static GuildMessageLogViewDto MapGuildMessageLogView(
+        BotGuildSnapshot? guildSnapshot,
+        GuildMessageLogState? msgState,
+        string guildId,
+        string fallbackGuildName,
+        string botConnectionStatus,
+        IReadOnlyList<GuildChannelInfo>? liveChannelsOverride = null)
+    {
+        var sourceChannels = liveChannelsOverride ?? (IReadOnlyList<GuildChannelInfo>?)guildSnapshot?.Channels ?? [];
+        var channelLookup = sourceChannels.ToDictionary(c => c.Id, c => c.Name, StringComparer.Ordinal);
+
+        var allTextChannels = sourceChannels
+            .Select(c => new GuildChannelOptionDto { Id = c.Id, Name = c.Name })
+            .ToList();
+
+        var sendableChannels = sourceChannels
+            .Where(c => c.CanSendWelcomeMessage)
+            .Select(c => new GuildChannelOptionDto { Id = c.Id, Name = c.Name })
+            .ToList();
+
+        MessageLogConfigDto? appliedDto = null;
+        if (msgState?.AppliedConfig is { } applied)
+        {
+            channelLookup.TryGetValue(applied.EditChannelId, out var editName);
+            channelLookup.TryGetValue(applied.DeleteChannelId, out var delName);
+            var normalizedIgnored = ChannelListNormalizer.Normalize(applied.IgnoredChannelIds);
+            var ignoredOptions = normalizedIgnored
+                .Select(id => new GuildChannelOptionDto
+                {
+                    Id = id,
+                    Name = channelLookup.TryGetValue(id, out var nm) ? nm : string.Empty
+                })
+                .ToList();
+
+            appliedDto = new MessageLogConfigDto
+            {
+                Version = applied.Version,
+                EditChannelId = applied.EditChannelId,
+                EditChannelName = editName ?? string.Empty,
+                DeleteChannelId = applied.DeleteChannelId,
+                DeleteChannelName = delName ?? string.Empty,
+                IgnoredChannelIds = normalizedIgnored,
+                IgnoredChannels = ignoredOptions,
+                UpdatedAtDisplay = FormatTimestamp(applied.UpdatedAtUtc)
+            };
+        }
+
+        MessageLogAttemptDto? attemptDto = null;
+        var currentStatusText = "尚未設定";
+        if (msgState?.LatestAttempt is { } attempt)
+        {
+            currentStatusText = ApplyStatusFormatter.ToDisplayText(attempt.Status);
+            attemptDto = new MessageLogAttemptDto
+            {
+                Version = attempt.Version,
+                EditChannelId = attempt.EditChannelId,
+                DeleteChannelId = attempt.DeleteChannelId,
+                IgnoredChannelIds = ChannelListNormalizer.Normalize(attempt.IgnoredChannelIds),
+                Status = attempt.Status.ToString(),
+                StatusText = currentStatusText,
+                FailureReason = attempt.FailureReason,
+                UpdatedAtDisplay = FormatTimestamp(attempt.UpdatedAtUtc)
+            };
+        }
+        else if (appliedDto is not null)
+        {
+            currentStatusText = ApplyStatusFormatter.ToDisplayText(ApplyStatus.Applied);
+        }
+
+        return new GuildMessageLogViewDto
+        {
+            GuildId = guildId,
+            GuildName = guildSnapshot?.Name ?? fallbackGuildName,
+            BotConnectionStatus = botConnectionStatus,
+            SendableChannels = sendableChannels,
+            AllTextChannels = allTextChannels,
             AppliedConfig = appliedDto,
             LatestAttempt = attemptDto,
             CurrentStatusText = currentStatusText

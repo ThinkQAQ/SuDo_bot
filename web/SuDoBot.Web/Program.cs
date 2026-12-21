@@ -293,7 +293,12 @@ namespace SuDoBot.Web
                         "text/html; charset=utf-8");
                 }
 
-                var serverTab = activeTab == "welcome" ? "welcome" : "overview";
+                var serverTab = activeTab switch
+                {
+                    "welcome" or "welcome-leave" => "welcome",
+                    "message-logs" => "message-logs",
+                    _ => "overview"
+                };
                 return Results.Content(
                     PortalPageRenderer.RenderServerPortalPage(
                         userCtx.Username,
@@ -593,6 +598,393 @@ namespace SuDoBot.Web
                         new
                         {
                             error = "暫時無法儲存設定，請稍後再試。",
+                            traceId = httpContext.TraceIdentifier
+                        },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+            });
+
+            app.MapGet("/api/guilds/{guildId}/leave", async (
+                string guildId,
+                HttpContext httpContext,
+                IDiscordPermissionService permissionService,
+                PortalStateStore stateStore,
+                IOptions<DiscordOptions> discordOptions,
+                IOptions<SupabaseOptions> supabaseOptions,
+                IOptions<PortalRuntimeOptions> portalOptions,
+                ILoggerFactory loggerFactory,
+                CancellationToken ct) =>
+            {
+                var userCtx = await ExtractUserContextAsync(httpContext);
+                if (!userCtx.IsAuthenticated)
+                {
+                    return Results.Json(new { error = "尚未登入" }, statusCode: StatusCodes.Status401Unauthorized);
+                }
+
+                var access = await permissionService.CheckGuildManageAccessAsync(userCtx, guildId, ct);
+                if (!access.Allowed)
+                {
+                    return Results.Json(
+                        new { error = access.DenialReason ?? "無權存取此伺服器設定" },
+                        statusCode: StatusCodes.Status403Forbidden);
+                }
+
+                try
+                {
+                    var liveChannels = await permissionService.TryGetLiveGuildChannelsAsync(guildId, ct);
+                    var view = await stateStore.GetGuildLeaveViewAsync(guildId, access.GuildName, liveChannels, ct);
+                    return Results.Ok(view);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    LogRedactedPersistenceFailure(
+                        loggerFactory.CreateLogger("SuDoBot.Web.LeaveApi"),
+                        ex,
+                        operation: "GET /api/guilds/{guildId}/leave",
+                        guildId: guildId,
+                        traceId: httpContext.TraceIdentifier,
+                        discordOptions.Value,
+                        supabaseOptions.Value,
+                        portalOptions.Value);
+
+                    return Results.Json(
+                        new
+                        {
+                            error = "暫時無法讀取離開通知設定",
+                            traceId = httpContext.TraceIdentifier
+                        },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+            });
+
+            app.MapPut("/api/guilds/{guildId}/leave", async (
+                string guildId,
+                SaveLeaveSettingRequest request,
+                HttpContext httpContext,
+                IAntiforgery antiforgery,
+                IDiscordPermissionService permissionService,
+                PortalStateStore stateStore,
+                IOptions<DiscordOptions> discordOptions,
+                IOptions<SupabaseOptions> supabaseOptions,
+                IOptions<PortalRuntimeOptions> portalOptions,
+                ILoggerFactory loggerFactory,
+                CancellationToken ct) =>
+            {
+                var userCtx = await ExtractUserContextAsync(httpContext);
+                if (!userCtx.IsAuthenticated)
+                {
+                    return Results.Json(new { error = "尚未登入" }, statusCode: StatusCodes.Status401Unauthorized);
+                }
+
+                try
+                {
+                    await antiforgery.ValidateRequestAsync(httpContext);
+                }
+                catch (AntiforgeryValidationException)
+                {
+                    return Results.Json(
+                        new { error = "CSRF 驗證失敗，請重新整理頁面後再試。" },
+                        statusCode: StatusCodes.Status400BadRequest);
+                }
+
+                var access = await permissionService.CheckGuildManageAccessAsync(userCtx, guildId, ct);
+                if (!access.Allowed)
+                {
+                    return Results.Json(
+                        new { error = access.DenialReason ?? "無權修改此伺服器設定" },
+                        statusCode: StatusCodes.Status403Forbidden);
+                }
+
+                if (request.Enabled)
+                {
+                    var trimmedChannel = request.ChannelId?.Trim() ?? string.Empty;
+                    if (trimmedChannel.Length == 0)
+                    {
+                        return Results.Json(
+                            new { error = "啟用離開通知時，必須選擇有效的離開通知頻道。" },
+                            statusCode: StatusCodes.Status400BadRequest);
+                    }
+
+                    var channelCheck = await permissionService.ValidateWelcomeChannelAsync(guildId, trimmedChannel, ct);
+                    if (!channelCheck.Valid)
+                    {
+                        var reason = channelCheck.ErrorMessage ?? "指定的離開通知頻道無效或 Bot 無權發送訊息。";
+                        try
+                        {
+                            await stateStore.RecordValidationFailureAsync(
+                                guildId,
+                                access.GuildName,
+                                $"[離開通知] 儲存驗證失敗（頻道 {trimmedChannel}）：{reason}",
+                                ct);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            LogRedactedPersistenceFailure(
+                                loggerFactory.CreateLogger("SuDoBot.Web.LeaveApi"),
+                                ex,
+                                operation: "RecordLeaveValidationFailure",
+                                guildId: guildId,
+                                traceId: httpContext.TraceIdentifier,
+                                discordOptions.Value,
+                                supabaseOptions.Value,
+                                portalOptions.Value);
+                        }
+                        return Results.Json(new { error = reason }, statusCode: StatusCodes.Status400BadRequest);
+                    }
+                }
+
+                try
+                {
+                    var updated = await stateStore.SavePendingLeaveAsync(
+                        guildId,
+                        access.GuildName,
+                        request,
+                        userCtx.UserId,
+                        ct);
+                    return Results.Ok(updated);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    LogRedactedPersistenceFailure(
+                        loggerFactory.CreateLogger("SuDoBot.Web.LeaveApi"),
+                        ex,
+                        operation: "PUT /api/guilds/{guildId}/leave",
+                        guildId: guildId,
+                        traceId: httpContext.TraceIdentifier,
+                        discordOptions.Value,
+                        supabaseOptions.Value,
+                        portalOptions.Value);
+
+                    return Results.Json(
+                        new
+                        {
+                            error = "暫時無法儲存離開通知設定，請稍後再試。",
+                            traceId = httpContext.TraceIdentifier
+                        },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+            });
+
+            app.MapGet("/api/guilds/{guildId}/message-logs", async (
+                string guildId,
+                HttpContext httpContext,
+                IDiscordPermissionService permissionService,
+                PortalStateStore stateStore,
+                IOptions<DiscordOptions> discordOptions,
+                IOptions<SupabaseOptions> supabaseOptions,
+                IOptions<PortalRuntimeOptions> portalOptions,
+                ILoggerFactory loggerFactory,
+                CancellationToken ct) =>
+            {
+                var userCtx = await ExtractUserContextAsync(httpContext);
+                if (!userCtx.IsAuthenticated)
+                {
+                    return Results.Json(new { error = "尚未登入" }, statusCode: StatusCodes.Status401Unauthorized);
+                }
+
+                var access = await permissionService.CheckGuildManageAccessAsync(userCtx, guildId, ct);
+                if (!access.Allowed)
+                {
+                    return Results.Json(
+                        new { error = access.DenialReason ?? "無權存取此伺服器設定" },
+                        statusCode: StatusCodes.Status403Forbidden);
+                }
+
+                try
+                {
+                    var liveChannels = await permissionService.TryGetLiveGuildChannelsAsync(guildId, ct);
+                    var view = await stateStore.GetGuildMessageLogViewAsync(guildId, access.GuildName, liveChannels, ct);
+                    return Results.Ok(view);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    LogRedactedPersistenceFailure(
+                        loggerFactory.CreateLogger("SuDoBot.Web.MessageLogsApi"),
+                        ex,
+                        operation: "GET /api/guilds/{guildId}/message-logs",
+                        guildId: guildId,
+                        traceId: httpContext.TraceIdentifier,
+                        discordOptions.Value,
+                        supabaseOptions.Value,
+                        portalOptions.Value);
+
+                    return Results.Json(
+                        new
+                        {
+                            error = "暫時無法讀取訊息紀錄設定",
+                            traceId = httpContext.TraceIdentifier
+                        },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+            });
+
+            app.MapPut("/api/guilds/{guildId}/message-logs", async (
+                string guildId,
+                SaveMessageLogSettingRequest request,
+                HttpContext httpContext,
+                IAntiforgery antiforgery,
+                IDiscordPermissionService permissionService,
+                PortalStateStore stateStore,
+                IOptions<DiscordOptions> discordOptions,
+                IOptions<SupabaseOptions> supabaseOptions,
+                IOptions<PortalRuntimeOptions> portalOptions,
+                ILoggerFactory loggerFactory,
+                CancellationToken ct) =>
+            {
+                var userCtx = await ExtractUserContextAsync(httpContext);
+                if (!userCtx.IsAuthenticated)
+                {
+                    return Results.Json(new { error = "尚未登入" }, statusCode: StatusCodes.Status401Unauthorized);
+                }
+
+                try
+                {
+                    await antiforgery.ValidateRequestAsync(httpContext);
+                }
+                catch (AntiforgeryValidationException)
+                {
+                    return Results.Json(
+                        new { error = "CSRF 驗證失敗，請重新整理頁面後再試。" },
+                        statusCode: StatusCodes.Status400BadRequest);
+                }
+
+                var access = await permissionService.CheckGuildManageAccessAsync(userCtx, guildId, ct);
+                if (!access.Allowed)
+                {
+                    return Results.Json(
+                        new { error = access.DenialReason ?? "無權修改此伺服器設定" },
+                        statusCode: StatusCodes.Status403Forbidden);
+                }
+
+                var trimmedEdit = request.EditChannelId?.Trim() ?? string.Empty;
+                var trimmedDelete = request.DeleteChannelId?.Trim() ?? string.Empty;
+                var normalizedIgnored = ChannelListNormalizer.Normalize(request.IgnoredChannelIds);
+
+                if (normalizedIgnored.Count > 200)
+                {
+                    return Results.Json(
+                        new { error = "排除頻道數量不可超過 200 個。" },
+                        statusCode: StatusCodes.Status400BadRequest);
+                }
+
+                if (trimmedEdit.Length > 0)
+                {
+                    var editCheck = await permissionService.ValidateWelcomeChannelAsync(guildId, trimmedEdit, ct);
+                    if (!editCheck.Valid)
+                    {
+                        var reason = editCheck.ErrorMessage ?? "指定的訊息編輯紀錄頻道無效或 Bot 無權發送訊息。";
+                        try
+                        {
+                            await stateStore.RecordValidationFailureAsync(
+                                guildId,
+                                access.GuildName,
+                                $"[訊息紀錄] 編輯紀錄頻道驗證失敗（{trimmedEdit}）：{reason}",
+                                ct);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            LogRedactedPersistenceFailure(
+                                loggerFactory.CreateLogger("SuDoBot.Web.MessageLogsApi"),
+                                ex,
+                                operation: "RecordMessageLogValidationFailure",
+                                guildId: guildId,
+                                traceId: httpContext.TraceIdentifier,
+                                discordOptions.Value,
+                                supabaseOptions.Value,
+                                portalOptions.Value);
+                        }
+                        return Results.Json(new { error = reason }, statusCode: StatusCodes.Status400BadRequest);
+                    }
+                }
+
+                if (trimmedDelete.Length > 0)
+                {
+                    var deleteCheck = await permissionService.ValidateWelcomeChannelAsync(guildId, trimmedDelete, ct);
+                    if (!deleteCheck.Valid)
+                    {
+                        var reason = deleteCheck.ErrorMessage ?? "指定的訊息刪除紀錄頻道無效或 Bot 無權發送訊息。";
+                        try
+                        {
+                            await stateStore.RecordValidationFailureAsync(
+                                guildId,
+                                access.GuildName,
+                                $"[訊息紀錄] 刪除紀錄頻道驗證失敗（{trimmedDelete}）：{reason}",
+                                ct);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            LogRedactedPersistenceFailure(
+                                loggerFactory.CreateLogger("SuDoBot.Web.MessageLogsApi"),
+                                ex,
+                                operation: "RecordMessageLogValidationFailure",
+                                guildId: guildId,
+                                traceId: httpContext.TraceIdentifier,
+                                discordOptions.Value,
+                                supabaseOptions.Value,
+                                portalOptions.Value);
+                        }
+                        return Results.Json(new { error = reason }, statusCode: StatusCodes.Status400BadRequest);
+                    }
+                }
+
+                foreach (var ignoredId in normalizedIgnored)
+                {
+                    var belongCheck = await permissionService.ValidateGuildTextChannelBelongsToGuildAsync(guildId, ignoredId, ct);
+                    if (!belongCheck.Valid)
+                    {
+                        return Results.Json(
+                            new { error = belongCheck.ErrorMessage ?? $"排除頻道 {ignoredId} 不屬於此伺服器。" },
+                            statusCode: StatusCodes.Status400BadRequest);
+                    }
+                }
+
+                try
+                {
+                    var updated = await stateStore.SavePendingMessageLogAsync(
+                        guildId,
+                        access.GuildName,
+                        new SaveMessageLogSettingRequest
+                        {
+                            EditChannelId = trimmedEdit,
+                            DeleteChannelId = trimmedDelete,
+                            IgnoredChannelIds = normalizedIgnored
+                        },
+                        userCtx.UserId,
+                        ct);
+                    return Results.Ok(updated);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    LogRedactedPersistenceFailure(
+                        loggerFactory.CreateLogger("SuDoBot.Web.MessageLogsApi"),
+                        ex,
+                        operation: "PUT /api/guilds/{guildId}/message-logs",
+                        guildId: guildId,
+                        traceId: httpContext.TraceIdentifier,
+                        discordOptions.Value,
+                        supabaseOptions.Value,
+                        portalOptions.Value);
+
+                    return Results.Json(
+                        new
+                        {
+                            error = "暫時無法儲存訊息紀錄設定，請稍後再試。",
                             traceId = httpContext.TraceIdentifier
                         },
                         statusCode: StatusCodes.Status503ServiceUnavailable);
