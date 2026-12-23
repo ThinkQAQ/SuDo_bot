@@ -3093,6 +3093,90 @@ internal sealed class PortalTestSuite
         var untouchedB = await store2.GetGuildMessageLogViewAsync("2002", "Beta");
         Assert(untouchedB.CurrentStatusText == "尚未設定" && untouchedB.AppliedConfig is null, "Guild B remains isolated and unconfigured after Guild A changes");
 
+        // Verify stale/unconfirmed Bot versions reported on `/internal/bot/sync` NEVER overwrite Supabase
+        // AND `BotSyncResponse` returns complete `AuthoritativeLeave` & `AuthoritativeMessageLogs` (including `HasAppliedConfig=false` for unconfigured Guild B)
+        var syncConvergence = await store2.ProcessBotSyncAsync(new BotSyncRequest
+        {
+            IsConnected = true,
+            BotTag = "SuDo_bot#0001",
+            Guilds =
+            [
+                new BotGuildSnapshot
+                {
+                    Id = "1001",
+                    Name = "Alpha",
+                    Channels = h.Perms.InstalledGuilds["1001"].Channels,
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = false,
+                        RemoveChannelId = "1101",
+                        LeaveAppliedVersion = 99
+                    },
+                    ActiveMessageLog = new InitialMessageLogSeed
+                    {
+                        EditChannelId = "1102",
+                        DeleteChannelId = "1101",
+                        IgnoredChannelIds = [],
+                        AppliedVersion = 99
+                    }
+                },
+                new BotGuildSnapshot
+                {
+                    Id = "2002",
+                    Name = "Beta",
+                    Channels = h.Perms.InstalledGuilds["2002"].Channels,
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = false,
+                        RemoveChannelId = "2201",
+                        LeaveAppliedVersion = 50
+                    },
+                    ActiveMessageLog = new InitialMessageLogSeed
+                    {
+                        EditChannelId = "2201",
+                        AppliedVersion = 50
+                    }
+                }
+            ]
+        });
+
+        var authLeaveA = syncConvergence.AuthoritativeLeave.Single(x => x.GuildId == "1001");
+        Assert(authLeaveA.HasAppliedConfig && authLeaveA.Version == 1 && authLeaveA.ChannelId == "1102",
+            "AuthoritativeLeave for Guild A must preserve DB v1 (1102) and reject unconfirmed Bot v99");
+        var authLeaveB = syncConvergence.AuthoritativeLeave.Single(x => x.GuildId == "2002");
+        Assert(!authLeaveB.HasAppliedConfig && authLeaveB.Version == 0 && authLeaveB.ChannelId == "",
+            "AuthoritativeLeave for unconfigured Guild B must report HasAppliedConfig=false so Bot clears any stale local cache");
+
+        var authMsgA = syncConvergence.AuthoritativeMessageLogs.Single(x => x.GuildId == "1001");
+        Assert(authMsgA.HasAppliedConfig && authMsgA.Version == 1 && authMsgA.EditChannelId == "1101" && authMsgA.DeleteChannelId == "1102",
+            "AuthoritativeMessageLogs for Guild A must preserve DB v1 (1101/1102) and reject unconfirmed Bot v99");
+        var authMsgB = syncConvergence.AuthoritativeMessageLogs.Single(x => x.GuildId == "2002");
+        Assert(!authMsgB.HasAppliedConfig && authMsgB.Version == 0 && authMsgB.EditChannelId == "",
+            "AuthoritativeMessageLogs for unconfigured Guild B must report HasAppliedConfig=false");
+
+        // Also verify Portal UI view DTOs keep showing DB v1 destinations while v2 is Pending or superseded,
+        // and reject superseded ACK (`updated == false`) without changing AppliedConfig
+        await store2.SavePendingLeaveAsync("1001", "Alpha", new SaveLeaveSettingRequest { Enabled = true, ChannelId = "1101" }, adminA);
+        await store2.SavePendingMessageLogAsync("1001", "Alpha", new SaveMessageLogSettingRequest { EditChannelId = "1102", DeleteChannelId = "1101", IgnoredChannelIds = [] }, adminA);
+        var pendingLeaveView = await store2.GetGuildLeaveViewAsync("1001", "Alpha");
+        var pendingMsgView = await store2.GetGuildMessageLogViewAsync("1001", "Alpha");
+        Assert(pendingLeaveView.CurrentStatusText == "等待套用" && pendingLeaveView.AppliedConfig?.ChannelId == "1102",
+            "While Leave v2 is Pending (before DB accepts ACK), Portal view still displays Applied v1 channel 1102");
+        Assert(pendingMsgView.CurrentStatusText == "等待套用" && pendingMsgView.AppliedConfig?.EditChannelId == "1101" && pendingMsgView.AppliedConfig.DeleteChannelId == "1102",
+            "While MessageLog v2 is Pending (before DB accepts ACK), Portal view still displays Applied v1 channels 1101/1102");
+
+        // Supersede v2 with v3 before ACK(v2) arrives -> ProcessBotAckAsync(v2) must return false and keep Applied v1!
+        await store2.SavePendingLeaveAsync("1001", "Alpha", new SaveLeaveSettingRequest { Enabled = true, ChannelId = "1101" }, adminA);
+        await store2.SavePendingMessageLogAsync("1001", "Alpha", new SaveMessageLogSettingRequest { EditChannelId = "1102", DeleteChannelId = "1101", IgnoredChannelIds = [] }, adminA);
+        Assert(!await store2.ProcessBotAckAsync(new BotAckRequest { Kind = "leave", GuildId = "1001", Version = 2, Success = true }),
+            "Superseded Leave v2 ACK must be rejected by DB (return false)");
+        Assert(!await store2.ProcessBotAckAsync(new BotAckRequest { Kind = "message_logs", GuildId = "1001", Version = 2, Success = true }),
+            "Superseded MessageLog v2 ACK must be rejected by DB (return false)");
+        Assert((await store2.GetGuildLeaveViewAsync("1001", "Alpha")).AppliedConfig?.ChannelId == "1102",
+            "After superseded Leave v2 ACK is rejected, Portal view AppliedConfig remains 1102");
+        Assert((await store2.GetGuildMessageLogViewAsync("1001", "Alpha")).AppliedConfig?.EditChannelId == "1101",
+            "After superseded MessageLog v2 ACK is rejected, Portal view AppliedConfig remains 1101");
+
         // 7. Frontend JS race test: Select A -> rapidly switch to B while A's /message-logs is still in flight ->
         //    A arrives LAST -> UI and PUT /api/guilds/2002/message-logs MUST strictly correspond to Guild B!
         var scriptMatch = Regex.Match(msgLogPageHtml, "<script>([\\s\\S]*?)</script>", RegexOptions.IgnoreCase);
@@ -3202,8 +3286,8 @@ internal sealed class PortalTestSuite
                       guildId: '2002', guildName: 'Beta Server', currentStatusText: '等待套用',
                       sendableChannels: [{ id: '2201', name: 'lobby' }],
                       allTextChannels: [{ id: '2201', name: 'lobby' }],
-                      appliedConfig: null,
-                      latestAttempt: { version: 1, editChannelId: parsed.editChannelId, deleteChannelId: parsed.deleteChannelId, ignoredChannelIds: parsed.ignoredChannelIds, status: 'Pending', statusText: '等待套用', updatedAtDisplay: 'now' }
+                      appliedConfig: { version: 1, editChannelId: '2201', editChannelName: 'lobby', deleteChannelId: '', deleteChannelName: '', ignoredChannelIds: [], ignoredChannels: [], updatedAtDisplay: 'prev' },
+                      latestAttempt: { version: 2, editChannelId: parsed.editChannelId, deleteChannelId: parsed.deleteChannelId, ignoredChannelIds: parsed.ignoredChannelIds, status: 'Pending', statusText: '等待套用', updatedAtDisplay: 'now' }
                     };
                   }
                 };
@@ -3293,6 +3377,7 @@ internal sealed class PortalTestSuite
             assert(putLog.length === 1 && putLog[0].url === '/api/guilds/2002/message-logs', 'PUT sent to Guild B 2002');
             assert(putLog[0].body.editChannelId === '2201' && putLog[0].body.ignoredChannelIds[0] === '2201', 'PUT payload matches Guild B selections');
             assert(elements.get('msglog-status-badge').textContent === '等待套用', 'After save shows 等待套用');
+            assert(elements.get('msglog-applied-edit-val').textContent.includes('2201'), 'Portal UI displays active AppliedConfig destination channel while new version is 等待套用');
 
             console.log('BATCH1_GUILD_SETTINGS_OK');
             process.exit(0);

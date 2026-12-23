@@ -66,28 +66,45 @@ public sealed class PortalStateStore
             {
                 if (guild.ActiveWelcome is { } seed)
                 {
-                    var hasSeedData =
+                    var hasWelcomeSeed =
                         seed.Enabled ||
                         !string.IsNullOrWhiteSpace(seed.ChannelId) ||
-                        !string.IsNullOrWhiteSpace(seed.RemoveChannelId) ||
-                        seed.AppliedVersion.HasValue ||
-                        seed.LeaveAppliedVersion.HasValue;
+                        seed.AppliedVersion.HasValue;
+                    var isOfflineSlashLeave = string.Equals(seed.LeaveUpdatedBy, "discord-slash", StringComparison.Ordinal);
+                    var hasLegacyLeaveSeed =
+                        !string.IsNullOrWhiteSpace(seed.RemoveChannelId) &&
+                        (!seed.LeaveAppliedVersion.HasValue || isOfflineSlashLeave);
 
-                    if (!welcomeStates.TryGetValue(guild.Id, out var existing) ||
-                        (existing.AppliedConfig is null && existing.LatestAttempt is null))
+                    if (!welcomeStates.TryGetValue(guild.Id, out var existing))
                     {
-                        if (hasSeedData)
+                        if (hasWelcomeSeed || hasLegacyLeaveSeed)
                         {
                             welcomeStates[guild.Id] = await _backend.SeedGuildIfAbsentAsync(guild.Id, seed, now, ct);
                             existing = welcomeStates[guild.Id];
                         }
+                        else if (isOfflineSlashLeave && seed.LeaveAppliedVersion.HasValue)
+                        {
+                            var adoptedInitialLeave = await _backend.AdoptNewerBotLeaveVersionAsync(guild.Id, seed, now, ct);
+                            if (adoptedInitialLeave is not null)
+                            {
+                                welcomeStates[guild.Id] = adoptedInitialLeave;
+                                existing = adoptedInitialLeave;
+                            }
+                        }
                     }
                     else
                     {
-                        if (string.IsNullOrWhiteSpace(existing.MemberRemoveChannel) &&
-                            existing.AppliedLeaveConfig is null &&
-                            existing.LatestLeaveAttempt is null &&
-                            !string.IsNullOrWhiteSpace(seed.RemoveChannelId))
+                        if (existing.AppliedConfig is null &&
+                            existing.LatestAttempt is null &&
+                            hasWelcomeSeed)
+                        {
+                            welcomeStates[guild.Id] = await _backend.SeedGuildIfAbsentAsync(guild.Id, seed, now, ct);
+                            existing = welcomeStates[guild.Id];
+                        }
+                        else if (string.IsNullOrWhiteSpace(existing.MemberRemoveChannel) &&
+                                 existing.AppliedLeaveConfig is null &&
+                                 existing.LatestLeaveAttempt is null &&
+                                 hasLegacyLeaveSeed)
                         {
                             welcomeStates[guild.Id] = await _backend.SeedGuildIfAbsentAsync(guild.Id, seed, now, ct);
                             existing = welcomeStates[guild.Id];
@@ -111,6 +128,7 @@ public sealed class PortalStateStore
                     }
 
                     if (existing is not null &&
+                        isOfflineSlashLeave &&
                         existing.LatestLeaveAttempt is not { Status: ApplyStatus.Pending } &&
                         seed.LeaveAppliedVersion.HasValue)
                     {
@@ -137,57 +155,90 @@ public sealed class PortalStateStore
             var pendingLeaveDirectives = new List<PendingLeaveDirective>();
             var authoritativeLeave = new List<AuthoritativeAppliedLeaveDto>();
 
-            foreach (var (guildId, welcomeState) in welcomeStates)
+            foreach (var guildId in updatedGuilds.Keys)
             {
-                if (!updatedGuilds.ContainsKey(guildId))
+                if (welcomeStates.TryGetValue(guildId, out var welcomeState))
                 {
-                    continue;
-                }
-
-                if (welcomeState.LatestAttempt is { Status: ApplyStatus.Pending } pending)
-                {
-                    directives.Add(new PendingWelcomeDirective
+                    if (welcomeState.LatestAttempt is { Status: ApplyStatus.Pending } pending)
                     {
-                        GuildId = guildId,
-                        Version = pending.Version,
-                        Enabled = pending.Enabled,
-                        ChannelId = pending.ChannelId,
-                        WelcomeMessage = pending.WelcomeMessage
-                    });
-                }
+                        directives.Add(new PendingWelcomeDirective
+                        {
+                            GuildId = guildId,
+                            Version = pending.Version,
+                            Enabled = pending.Enabled,
+                            ChannelId = pending.ChannelId,
+                            WelcomeMessage = pending.WelcomeMessage
+                        });
+                    }
 
-                if (welcomeState.AppliedConfig is { } applied)
-                {
-                    authoritativeApplied.Add(new AuthoritativeAppliedWelcomeDto
+                    if (welcomeState.AppliedConfig is { } applied)
                     {
-                        GuildId = guildId,
-                        Version = applied.Version,
-                        Enabled = applied.Enabled,
-                        ChannelId = applied.ChannelId,
-                        RemoveChannelId = welcomeState.MemberRemoveChannel,
-                        WelcomeMessage = applied.WelcomeMessage
-                    });
-                }
+                        authoritativeApplied.Add(new AuthoritativeAppliedWelcomeDto
+                        {
+                            GuildId = guildId,
+                            Version = applied.Version,
+                            Enabled = applied.Enabled,
+                            ChannelId = applied.ChannelId,
+                            RemoveChannelId = welcomeState.MemberRemoveChannel,
+                            WelcomeMessage = applied.WelcomeMessage
+                        });
+                    }
 
-                if (welcomeState.LatestLeaveAttempt is { Status: ApplyStatus.Pending } pendingLeave)
-                {
-                    pendingLeaveDirectives.Add(new PendingLeaveDirective
+                    if (welcomeState.LatestLeaveAttempt is { Status: ApplyStatus.Pending } pendingLeave)
                     {
-                        GuildId = guildId,
-                        Version = pendingLeave.Version,
-                        Enabled = pendingLeave.Enabled,
-                        ChannelId = pendingLeave.ChannelId
-                    });
-                }
+                        pendingLeaveDirectives.Add(new PendingLeaveDirective
+                        {
+                            GuildId = guildId,
+                            Version = pendingLeave.Version,
+                            Enabled = pendingLeave.Enabled,
+                            ChannelId = pendingLeave.ChannelId
+                        });
+                    }
 
-                if (welcomeState.AppliedLeaveConfig is { } appliedLeave)
+                    if (welcomeState.AppliedLeaveConfig is { } appliedLeave)
+                    {
+                        authoritativeLeave.Add(new AuthoritativeAppliedLeaveDto
+                        {
+                            GuildId = guildId,
+                            HasAppliedConfig = true,
+                            Version = appliedLeave.Version,
+                            Enabled = appliedLeave.Enabled,
+                            ChannelId = appliedLeave.Enabled ? appliedLeave.ChannelId : string.Empty
+                        });
+                    }
+                    else if (!string.IsNullOrWhiteSpace(welcomeState.MemberRemoveChannel))
+                    {
+                        var legacyCh = welcomeState.MemberRemoveChannel.Trim();
+                        authoritativeLeave.Add(new AuthoritativeAppliedLeaveDto
+                        {
+                            GuildId = guildId,
+                            HasAppliedConfig = true,
+                            Version = 1,
+                            Enabled = true,
+                            ChannelId = legacyCh
+                        });
+                    }
+                    else
+                    {
+                        authoritativeLeave.Add(new AuthoritativeAppliedLeaveDto
+                        {
+                            GuildId = guildId,
+                            HasAppliedConfig = false,
+                            Version = 0,
+                            Enabled = false,
+                            ChannelId = string.Empty
+                        });
+                    }
+                }
+                else
                 {
                     authoritativeLeave.Add(new AuthoritativeAppliedLeaveDto
                     {
                         GuildId = guildId,
-                        Version = appliedLeave.Version,
-                        Enabled = appliedLeave.Enabled,
-                        ChannelId = appliedLeave.ChannelId
+                        HasAppliedConfig = false,
+                        Version = 0,
+                        Enabled = false,
+                        ChannelId = string.Empty
                     });
                 }
             }
@@ -201,21 +252,24 @@ public sealed class PortalStateStore
                 {
                     if (guild.ActiveMessageLog is { } msgSeed)
                     {
-                        var hasMsgSeed =
-                            !string.IsNullOrWhiteSpace(msgSeed.EditChannelId) ||
-                            !string.IsNullOrWhiteSpace(msgSeed.DeleteChannelId) ||
-                            msgSeed.IgnoredChannelIds.Count > 0 ||
-                            msgSeed.AppliedVersion.HasValue;
+                        var isOfflineSlashMsg = string.Equals(msgSeed.UpdatedBy, "discord-slash", StringComparison.Ordinal);
+                        var hasLegacyOrSlashMsgSeed =
+                            (!string.IsNullOrWhiteSpace(msgSeed.EditChannelId) ||
+                             !string.IsNullOrWhiteSpace(msgSeed.DeleteChannelId) ||
+                             msgSeed.IgnoredChannelIds.Count > 0 ||
+                             isOfflineSlashMsg) &&
+                            (!msgSeed.AppliedVersion.HasValue || isOfflineSlashMsg);
 
                         if (!msgStates.TryGetValue(guild.Id, out var existingMsg) ||
                             (existingMsg.AppliedConfig is null && existingMsg.LatestAttempt is null))
                         {
-                            if (hasMsgSeed)
+                            if (hasLegacyOrSlashMsgSeed)
                             {
                                 msgStates[guild.Id] = await _backend.SeedMessageLogIfAbsentAsync(guild.Id, msgSeed, now, ct);
                             }
                         }
-                        else if (existingMsg.LatestAttempt is not { Status: ApplyStatus.Pending } &&
+                        else if (isOfflineSlashMsg &&
+                                 existingMsg.LatestAttempt is not { Status: ApplyStatus.Pending } &&
                                  msgSeed.AppliedVersion.HasValue)
                         {
                             var currentMsgHighest = Math.Max(
@@ -234,34 +288,57 @@ public sealed class PortalStateStore
                 }
 
                 msgStates = await TryGetAllMessageLogStatesForSyncAsync(ct) ?? msgStates;
-                foreach (var (guildId, msgState) in msgStates)
+                foreach (var guildId in updatedGuilds.Keys)
                 {
-                    if (!updatedGuilds.ContainsKey(guildId))
+                    if (msgStates.TryGetValue(guildId, out var msgState))
                     {
-                        continue;
-                    }
-
-                    if (msgState.LatestAttempt is { Status: ApplyStatus.Pending } pendingMsg)
-                    {
-                        pendingMsgDirectives.Add(new PendingMessageLogDirective
+                        if (msgState.LatestAttempt is { Status: ApplyStatus.Pending } pendingMsg)
                         {
-                            GuildId = guildId,
-                            Version = pendingMsg.Version,
-                            EditChannelId = pendingMsg.EditChannelId,
-                            DeleteChannelId = pendingMsg.DeleteChannelId,
-                            IgnoredChannelIds = [..pendingMsg.IgnoredChannelIds]
-                        });
-                    }
+                            pendingMsgDirectives.Add(new PendingMessageLogDirective
+                            {
+                                GuildId = guildId,
+                                Version = pendingMsg.Version,
+                                EditChannelId = pendingMsg.EditChannelId,
+                                DeleteChannelId = pendingMsg.DeleteChannelId,
+                                IgnoredChannelIds = [..pendingMsg.IgnoredChannelIds]
+                            });
+                        }
 
-                    if (msgState.AppliedConfig is { } appliedMsg)
+                        if (msgState.AppliedConfig is { } appliedMsg)
+                        {
+                            authoritativeMsgLogs.Add(new AuthoritativeAppliedMessageLogDto
+                            {
+                                GuildId = guildId,
+                                HasAppliedConfig = true,
+                                Version = appliedMsg.Version,
+                                EditChannelId = appliedMsg.EditChannelId,
+                                DeleteChannelId = appliedMsg.DeleteChannelId,
+                                IgnoredChannelIds = [..appliedMsg.IgnoredChannelIds]
+                            });
+                        }
+                        else
+                        {
+                            authoritativeMsgLogs.Add(new AuthoritativeAppliedMessageLogDto
+                            {
+                                GuildId = guildId,
+                                HasAppliedConfig = false,
+                                Version = 0,
+                                EditChannelId = string.Empty,
+                                DeleteChannelId = string.Empty,
+                                IgnoredChannelIds = []
+                            });
+                        }
+                    }
+                    else
                     {
                         authoritativeMsgLogs.Add(new AuthoritativeAppliedMessageLogDto
                         {
                             GuildId = guildId,
-                            Version = appliedMsg.Version,
-                            EditChannelId = appliedMsg.EditChannelId,
-                            DeleteChannelId = appliedMsg.DeleteChannelId,
-                            IgnoredChannelIds = [..appliedMsg.IgnoredChannelIds]
+                            HasAppliedConfig = false,
+                            Version = 0,
+                            EditChannelId = string.Empty,
+                            DeleteChannelId = string.Empty,
+                            IgnoredChannelIds = []
                         });
                     }
                 }

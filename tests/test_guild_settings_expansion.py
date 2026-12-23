@@ -1,3 +1,4 @@
+import aiohttp
 import http.client
 import json
 import os
@@ -454,6 +455,491 @@ class GuildSettingsExpansionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 proc2.terminate()
                 proc2.wait(timeout=5)
+
+    async def test_leave_and_message_log_ack_ordering_and_next_round_convergence(self):
+        """
+        Regression test verifying Leave Notification & Message Logs apply-confirmation invariants
+        against the live compiled C# `SuDoBot.Web.dll` + Supabase persistence + Python Bot event handlers:
+        1) Before DB accepts confirmation (`/internal/bot/ack` in flight), `on_member_remove`,
+           `on_raw_message_edit`, and `on_raw_message_delete` continue using the previously active channels.
+        2) When confirmation fails (HTTP 503 before DB accepts), Bot keeps the previously active channels
+           and converges cleanly on the next sync round.
+        3) When confirmation commits in DB and the HTTP response is lost (`ClientConnectionError`),
+           Bot converges to the DB's newly applied version on the next sync round.
+        4) When a pending version is superseded before Bot's ACK reaches DB (`updated: false`), Bot
+           never applies the superseded version — whether the superseding version subsequently fails
+           validation (preserving prior active config) or succeeds (converging directly to the newest version),
+           and even a stale/divergent local cache converges back to DB's actual active config (including empty).
+        """
+        repo_root = os.path.abspath(os.getcwd())
+        dll_path = _find_portal_dll(repo_root)
+        self.assertTrue(dll_path and os.path.exists(dll_path), "Compiled SuDoBot.Web.dll not found.")
+        dotnet_bin = shutil.which("dotnet") or "dotnet"
+        shared_key = "aaaaaaaaaaaa"
+        sb_client = SupabaseWelcomeClient(self.supabase_url, self.supabase_key)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            port = _find_free_port()
+            env = os.environ.copy()
+            env.pop("ASPNETCORE_URLS", None)
+            env["PORT"] = str(port)
+            env["SUPABASE_URL"] = self.supabase_url
+            env["SUPABASE_SERVICE_ROLE_KEY"] = self.supabase_key
+            env["PORTAL_SHARED_SECRET"] = shared_key
+            env["PORTAL_STATE_FILE"] = os.path.join(tmp_dir, "portal_ack_conv.json")
+            env["Discord__OwnerId"] = "900000000000000001"
+            env["Discord__ClientId"] = "000000000000"
+            env["Discord__ClientSecret"] = "bbbbbbbbbbbb"
+            env["Discord__BotToken"] = ""
+            env["Logging__LogLevel__Default"] = "Warning"
+
+            proc = subprocess.Popen(
+                [dotnet_bin, dll_path],
+                cwd=os.path.join(repo_root, "web", "SuDoBot.Web"),
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.time() + 12.0
+                ready = False
+                while time.time() < deadline:
+                    conn = None
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+                        conn.request("GET", "/")
+                        r = conn.getresponse()
+                        r.read()
+                        if r.status == 200:
+                            ready = True
+                            break
+                    except Exception:
+                        time.sleep(0.2)
+                    finally:
+                        if conn is not None:
+                            conn.close()
+                self.assertTrue(ready, "C# Portal did not start in time")
+
+                w_store = WelcomeStore(os.path.join(tmp_dir, "welcome.json"), supabase_client=sb_client)
+                m_store = MsgManageStore(os.path.join(tmp_dir, "msg.json"), supabase_client=sb_client)
+
+                ch_chat = _FetchableTextChannel(1101, "general", can_send=True)
+                ch_locked = _FetchableTextChannel(1102, "locked-room", can_send=False)
+                ch_v1_edit_leave = _FetchableTextChannel(1103, "dest-v1-a", can_send=True)
+                ch_v1_del = _FetchableTextChannel(1104, "dest-v1-b", can_send=True)
+                ch_v2_dest = _FetchableTextChannel(1105, "dest-v2-a", can_send=True)
+                ch_v3_dest = _FetchableTextChannel(1106, "dest-v3-a", can_send=True)
+                all_dests = [ch_v1_edit_leave, ch_v1_del, ch_v2_dest, ch_v3_dest]
+
+                guild_a = FakeGuild(
+                    1001,
+                    "Alpha",
+                    [ch_chat, ch_locked, ch_v1_edit_leave, ch_v1_del, ch_v2_dest, ch_v3_dest],
+                )
+                guild_empty = FakeGuild(3003, "GammaEmpty", [_FetchableTextChannel(3301, "gamma", can_send=True)])
+                bot = FakeBot([guild_a, guild_empty])
+                member_cog = Member(bot, store=w_store)
+                msg_cog = MsgManage(bot, store=m_store, start_background_tasks=False)
+                sync_cog = PortalSync(
+                    bot,
+                    store=w_store,
+                    msg_store=m_store,
+                    portal_api_url=f"http://127.0.0.1:{port}",
+                    shared_secret=shared_key,
+                )
+
+                msg_seq = 10000
+                user_x = SimpleNamespace(id=701, __str__=lambda self: "Tester")
+
+                def save_pending_leave(enabled: bool, ch_id: str):
+                    st, _ = sb_client._request(
+                        "POST",
+                        "/rest/v1/rpc/save_pending_leave_setting",
+                        body=json.dumps(
+                            {
+                                "p_guild_id": "1001",
+                                "p_enabled": enabled,
+                                "p_channel_id": ch_id,
+                                "p_updated_by": "adminA",
+                            }
+                        ),
+                        extra_headers={"Content-Type": "application/json"},
+                    )
+                    self.assertEqual(st, 200)
+
+                def save_pending_msglog(edit_ch: str, del_ch: str, ignored: list[str]):
+                    st, _ = sb_client._request(
+                        "POST",
+                        "/rest/v1/rpc/save_pending_message_log_setting",
+                        body=json.dumps(
+                            {
+                                "p_guild_id": "1001",
+                                "p_edit_channel_id": edit_ch,
+                                "p_delete_channel_id": del_ch,
+                                "p_ignored_channel_ids": ignored,
+                                "p_updated_by": "adminA",
+                            }
+                        ),
+                        extra_headers={"Content-Type": "application/json"},
+                    )
+                    self.assertEqual(st, 200)
+
+                def portal_displayed_destinations() -> tuple[str, str, str]:
+                    """
+                    Queries BOTH the live C# `SuDoBot.Web.dll` Portal HTTP API (`/internal/bot/sync`
+                    authoritative projection from `PortalStateStore`) AND Supabase to verify the exact
+                    active destination channels displayed by the Web Portal.
+                    """
+                    w_row = sb_client.fetch_guild_row("1001") or {}
+                    m_row = sb_client.fetch_message_log_row("1001") or {}
+                    db_leave = (
+                        str(w_row.get("leave_applied_channel_id") or "").strip()
+                        if w_row.get("leave_applied_version") is not None and w_row.get("leave_applied_enabled")
+                        else ""
+                    )
+                    db_edit = (
+                        str(m_row.get("applied_edit_channel_id") or "").strip()
+                        if m_row.get("applied_version") is not None
+                        else ""
+                    )
+                    db_del = (
+                        str(m_row.get("applied_delete_channel_id") or "").strip()
+                        if m_row.get("applied_version") is not None
+                        else ""
+                    )
+
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                    try:
+                        probe_body = json.dumps(
+                            {
+                                "isConnected": True,
+                                "botTag": "SuDo_bot#0001",
+                                "guilds": [
+                                    {
+                                        "id": "1001",
+                                        "name": "Alpha",
+                                        "memberCount": 15,
+                                        "channels": [
+                                            {"id": str(c.id), "name": c.name, "canSendWelcomeMessage": True}
+                                            for c in all_dests
+                                        ],
+                                        "activeWelcome": None,
+                                        "activeMessageLog": None,
+                                    }
+                                ],
+                            }
+                        )
+                        conn.request(
+                            "POST",
+                            "/internal/bot/sync",
+                            body=probe_body.encode("utf-8"),
+                            headers={
+                                "X-Bot-Shared-Secret": shared_key,
+                                "Content-Type": "application/json",
+                            },
+                        )
+                        resp = conn.getresponse()
+                        raw = resp.read().decode("utf-8")
+                        self.assertEqual(resp.status, 200)
+                        portal_sync_view = json.loads(raw)
+                    finally:
+                        conn.close()
+
+                    p_leave_items = [
+                        x for x in (portal_sync_view.get("authoritativeLeave") or []) if x.get("guildId") == "1001"
+                    ]
+                    p_msg_items = [
+                        x
+                        for x in (portal_sync_view.get("authoritativeMessageLogs") or [])
+                        if x.get("guildId") == "1001"
+                    ]
+                    self.assertEqual(len(p_leave_items), 1)
+                    self.assertEqual(len(p_msg_items), 1)
+                    portal_leave = (
+                        str(p_leave_items[0].get("channelId") or "").strip()
+                        if p_leave_items[0].get("hasAppliedConfig") and p_leave_items[0].get("enabled")
+                        else ""
+                    )
+                    portal_edit = (
+                        str(p_msg_items[0].get("editChannelId") or "").strip()
+                        if p_msg_items[0].get("hasAppliedConfig")
+                        else ""
+                    )
+                    portal_del = (
+                        str(p_msg_items[0].get("deleteChannelId") or "").strip()
+                        if p_msg_items[0].get("hasAppliedConfig")
+                        else ""
+                    )
+                    self.assertEqual((portal_leave, portal_edit, portal_del), (db_leave, db_edit, db_del))
+                    return portal_leave, portal_edit, portal_del
+
+                async def fire_events_and_check_destinations(
+                    expected_leave_ch: str,
+                    expected_edit_ch: str,
+                    expected_del_ch: str,
+                ):
+                    nonlocal msg_seq
+                    portal_leave, portal_edit, portal_del = portal_displayed_destinations()
+                    self.assertEqual(
+                        (portal_leave, portal_edit, portal_del),
+                        (expected_leave_ch, expected_edit_ch, expected_del_ch),
+                        "Portal active destination channels must match expected authoritative state",
+                    )
+
+                    before_counts = {str(c.id): len(c.sent_messages) for c in all_dests}
+
+                    # Fire leave event
+                    await member_cog.on_member_remove(SimpleNamespace(id=900 + (msg_seq % 90), guild=guild_a))
+                    for c in all_dests:
+                        cid = str(c.id)
+                        delta = len(c.sent_messages) - before_counts[cid]
+                        if cid == expected_leave_ch:
+                            self.assertEqual(delta, 1, f"Leave event must go to {expected_leave_ch}")
+                        else:
+                            self.assertEqual(delta, 0, f"Leave event must NOT go to {cid}")
+
+                    # Fire edit event
+                    before_counts = {str(c.id): len(c.sent_messages) for c in all_dests}
+                    msg_seq += 1
+                    edit_mid = msg_seq
+                    ch_chat.live_messages[edit_mid] = SimpleNamespace(
+                        id=edit_mid, author=user_x, content=f"after-{edit_mid}"
+                    )
+                    await msg_cog.msg_edit(
+                        SimpleNamespace(
+                            guild_id=1001,
+                            channel_id=1101,
+                            message_id=edit_mid,
+                            cached_message=SimpleNamespace(author=user_x, content=f"before-{edit_mid}"),
+                        )
+                    )
+                    for c in all_dests:
+                        cid = str(c.id)
+                        delta = len(c.sent_messages) - before_counts[cid]
+                        if cid == expected_edit_ch:
+                            self.assertEqual(delta, 1, f"Edit log must go to {expected_edit_ch}")
+                        else:
+                            self.assertEqual(delta, 0, f"Edit log must NOT go to {cid}")
+
+                    # Fire delete event
+                    before_counts = {str(c.id): len(c.sent_messages) for c in all_dests}
+                    msg_seq += 1
+                    del_mid = msg_seq
+                    await msg_cog.msg_delete(
+                        SimpleNamespace(
+                            guild_id=1001,
+                            channel_id=1101,
+                            message_id=del_mid,
+                            cached_message=SimpleNamespace(
+                                author=user_x, content=f"deleted-{del_mid}", attachments=[]
+                            ),
+                        )
+                    )
+                    for c in all_dests:
+                        cid = str(c.id)
+                        delta = len(c.sent_messages) - before_counts[cid]
+                        if cid == expected_del_ch:
+                            self.assertEqual(delta, 1, f"Delete log must go to {expected_del_ch}")
+                        else:
+                            self.assertEqual(delta, 0, f"Delete log must NOT go to {cid}")
+
+                try:
+                    # 0. Establish initial Applied v1: Leave -> 1103, Edit -> 1103, Delete -> 1104
+                    save_pending_leave(True, "1103")
+                    save_pending_msglog("1103", "1104", ["1102"])
+                    acks_v1 = await sync_cog.sync_once()
+                    self.assertTrue(all(a["success"] and a["accepted"] for a in acks_v1))
+                    await fire_events_and_check_destinations("1103", "1103", "1104")
+
+                    session = await sync_cog._get_session()
+                    real_post = session.post
+
+                    # 1 & 2. Before DB accepts ACK + Confirmation failure (HTTP 503):
+                    #        Queue Pending v2 (Leave -> 1105, Edit -> 1105, Delete -> 1106).
+                    #        Intercept `/internal/bot/ack` BEFORE forwarding to DB: fire Bot events right inside
+                    #        that pre-DB-confirmation window, then fail ACK with HTTP 503!
+                    save_pending_leave(True, "1105")
+                    save_pending_msglog("1105", "1106", [])
+
+                    pre_ack_checked_kinds: list[str] = []
+
+                    class _Fake503Resp:
+                        status = 503
+
+                        async def __aenter__(self):
+                            return self
+
+                        async def __aexit__(self, exc_type, exc, tb):
+                            return False
+
+                        async def json(self):
+                            return {"error": "Simulated DB unavailable during ACK"}
+
+                    def intercept_pre_ack_and_fail_503(url, *args, **kwargs):
+                        if str(url).endswith("/internal/bot/ack"):
+                            payload = kwargs.get("json") or {}
+                            pre_ack_checked_kinds.append(str(payload.get("kind")))
+
+                            class _PreAckCheck503(_Fake503Resp):
+                                async def __aenter__(self_inner):
+                                    # Right BEFORE DB receives/accepts ACK, Bot MUST still use v1 (1103 / 1103, 1104)!
+                                    await fire_events_and_check_destinations("1103", "1103", "1104")
+                                    return self_inner
+
+                            return _PreAckCheck503()
+                        return real_post(url, *args, **kwargs)
+
+                    session.post = intercept_pre_ack_and_fail_503
+                    try:
+                        acks_v2_fail = await sync_cog.sync_once()
+                    finally:
+                        session.post = real_post
+
+                    self.assertEqual(set(pre_ack_checked_kinds), {"leave", "message_logs"})
+                    self.assertTrue(all(a["success"] and not a["accepted"] for a in acks_v2_fail))
+                    # After ACK 503 failure, DB still has Applied v1 (v2 still Pending), and Bot STILL uses v1!
+                    await fire_events_and_check_destinations("1103", "1103", "1104")
+
+                    # Next sync round after DB recovers -> v2 is retried, DB accepts v2, both Portal and Bot move to v2!
+                    acks_v2_ok = await sync_cog.sync_once()
+                    self.assertTrue(all(a["success"] and a["accepted"] for a in acks_v2_ok))
+                    await fire_events_and_check_destinations("1105", "1105", "1106")
+
+                    # 3. Lost ACK HTTP response (`回應遺失`):
+                    #    Queue Pending v3 (Leave -> 1106, Edit -> 1106, Delete -> 1105).
+                    #    Forward `/internal/bot/ack` to C# Portal so DB actually commits v3 as Applied,
+                    #    then drop the HTTP response with `aiohttp.ClientConnectionError`!
+                    save_pending_leave(True, "1106")
+                    save_pending_msglog("1106", "1105", ["1102"])
+
+                    def intercept_commit_then_drop_response(url, *args, **kwargs):
+                        if str(url).endswith("/internal/bot/ack"):
+
+                            class _CommitThenDrop:
+                                async def __aenter__(self_inner):
+                                    async with real_post(url, *args, **kwargs) as real_r:
+                                        body = await real_r.json()
+                                        self.assertTrue(body.get("updated") is True)
+                                    raise aiohttp.ClientConnectionError("Simulated lost ACK HTTP response")
+
+                                async def __aexit__(self_inner, exc_type, exc, tb):
+                                    return False
+
+                            return _CommitThenDrop()
+                        return real_post(url, *args, **kwargs)
+
+                    session.post = intercept_commit_then_drop_response
+                    try:
+                        acks_v3_lost = await sync_cog.sync_once()
+                    finally:
+                        session.post = real_post
+
+                    self.assertTrue(all(not a["accepted"] for a in acks_v3_lost))
+                    # DB already committed v3 (1106 / 1106, 1105), while Bot did not get the ACK response yet (still v2: 1105)
+                    self.assertEqual(portal_displayed_destinations(), ("1106", "1106", "1105"))
+                    self.assertEqual(w_store.get_guild_config(1001).remove_channel_id, "1105")
+                    self.assertEqual(m_store.get_guild_config(1001).edit_channel_id, "1105")
+
+                    # Next sync round (`下一輪同步`) -> Bot converges to DB's authoritative Applied v3!
+                    acks_v3_converge = await sync_cog.sync_once()
+                    self.assertEqual(acks_v3_converge, [])
+                    await fire_events_and_check_destinations("1106", "1106", "1105")
+
+                    # 4A. Version Superseded (`版本已被取代`) where superseding v5 FAILS validation:
+                    #     Queue Pending v4 (1103 / 1103, 1104). After Bot reads v4 from `/internal/bot/sync`
+                    #     and BEFORE `ack(v4)` reaches Portal/DB, supersede in DB with Pending v5 pointing to
+                    #     unsendable channel `1102` (fails Bot permission check)!
+                    save_pending_leave(True, "1103")
+                    save_pending_msglog("1103", "1104", [])
+
+                    superseded_leave = False
+                    superseded_msg = False
+
+                    def intercept_supersede_with_failing_v5(url, *args, **kwargs):
+                        nonlocal superseded_leave, superseded_msg
+                        if str(url).endswith("/internal/bot/ack"):
+                            payload = kwargs.get("json") or {}
+                            if payload.get("kind") == "leave" and not superseded_leave:
+                                superseded_leave = True
+                                save_pending_leave(True, "1102")  # v5: unsendable channel -> will fail Bot check
+                            elif payload.get("kind") == "message_logs" and not superseded_msg:
+                                superseded_msg = True
+                                save_pending_msglog("1102", "1102", [])  # v5: unsendable channels -> will fail
+                        return real_post(url, *args, **kwargs)
+
+                    session.post = intercept_supersede_with_failing_v5
+                    try:
+                        acks_v4_superseded = await sync_cog.sync_once()
+                    finally:
+                        session.post = real_post
+
+                    # DB rejected `ack(v4)` (`updated: false`), so Bot NEVER applied v4 (1103/1104)!
+                    self.assertTrue(all(a["success"] and not a["accepted"] for a in acks_v4_superseded))
+                    await fire_events_and_check_destinations("1106", "1106", "1105")
+
+                    # Next sync round: Bot validates v5 -> False -> sends `ack(v5, success=False)` ->
+                    # DB marks v5 Failed and preserves Applied v3 (1106 / 1106, 1105). Both Portal & Bot match on v3!
+                    acks_v5_failed = await sync_cog.sync_once()
+                    self.assertTrue(all(not a["success"] and a["accepted"] for a in acks_v5_failed))
+                    self.assertEqual(sb_client.fetch_guild_row("1001")["leave_latest_status"], "Failed")
+                    self.assertEqual(sb_client.fetch_message_log_row("1001")["latest_status"], "Failed")
+                    await fire_events_and_check_destinations("1106", "1106", "1105")
+
+                    # Even if Bot's local cache were somehow poisoned with a stale higher version (e.g. v99 -> 1103)
+                    # or on unconfigured Guild 3003, the next sync round converges Bot back to DB truth!
+                    w_store.apply_portal_leave_directive("1001", 99, True, "1103")
+                    m_store.apply_portal_directive("1001", 99, "1103", "1104", [])
+                    w_store.apply_portal_leave_directive("3003", 99, True, "3301")
+                    m_store.apply_portal_directive("3003", 99, "3301", "3301", [])
+
+                    await sync_cog.sync_once()
+                    await fire_events_and_check_destinations("1106", "1106", "1105")
+                    self.assertEqual(w_store.get_guild_config(3003).remove_channel_id, "")
+                    self.assertIsNone(w_store.get_guild_config(3003).leave_applied_version)
+                    self.assertEqual(m_store.get_guild_config(3003).edit_channel_id, "")
+                    self.assertIsNone(m_store.get_guild_config(3003).applied_version)
+
+                    # 4B. Version Superseded (`版本已被取代`) where superseding v7 SUCCEEDS:
+                    #     Queue Pending v6 (1103 / 1103, 1104). Before `ack(v6)` reaches DB, supersede with
+                    #     valid Pending v7 (Leave -> 1104, Edit -> 1104, Delete -> 1103).
+                    save_pending_leave(True, "1103")
+                    save_pending_msglog("1103", "1104", [])
+
+                    superseded_v6_leave = False
+                    superseded_v6_msg = False
+
+                    def intercept_supersede_with_valid_v7(url, *args, **kwargs):
+                        nonlocal superseded_v6_leave, superseded_v6_msg
+                        if str(url).endswith("/internal/bot/ack"):
+                            payload = kwargs.get("json") or {}
+                            if payload.get("kind") == "leave" and not superseded_v6_leave:
+                                superseded_v6_leave = True
+                                save_pending_leave(True, "1104")
+                            elif payload.get("kind") == "message_logs" and not superseded_v6_msg:
+                                superseded_v6_msg = True
+                                save_pending_msglog("1104", "1103", [])
+                        return real_post(url, *args, **kwargs)
+
+                    session.post = intercept_supersede_with_valid_v7
+                    try:
+                        acks_v6 = await sync_cog.sync_once()
+                    finally:
+                        session.post = real_post
+
+                    self.assertTrue(all(a["success"] and not a["accepted"] for a in acks_v6))
+                    # During Round 1 (before v7 is confirmed), both Portal AppliedConfig and Bot remain at v3!
+                    await fire_events_and_check_destinations("1106", "1106", "1105")
+
+                    # Next sync round: Bot receives & confirms v7 -> both Portal and Bot converge to v7 (1104 / 1104, 1103)!
+                    acks_v7 = await sync_cog.sync_once()
+                    self.assertTrue(all(a["success"] and a["accepted"] for a in acks_v7))
+                    await fire_events_and_check_destinations("1104", "1104", "1103")
+                finally:
+                    if sync_cog._session and not sync_cog._session.closed:
+                        await sync_cog._session.close()
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

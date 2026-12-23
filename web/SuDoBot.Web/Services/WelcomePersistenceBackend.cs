@@ -324,25 +324,14 @@ public sealed class SupabaseWelcomePersistenceBackend : IWelcomePersistenceBacke
         return MapRowToDomain(row);
     }
 
-    public async Task<GuildWelcomeState?> AdoptNewerBotLeaveVersionAsync(
+    public Task<GuildWelcomeState?> AdoptNewerBotLeaveVersionAsync(
         string guildId,
         InitialWelcomeSeed seed,
         DateTimeOffset nowUtc,
         CancellationToken ct = default)
     {
-        if (!seed.LeaveAppliedVersion.HasValue || seed.LeaveAppliedVersion.Value <= 0)
-        {
-            return null;
-        }
-
-        var args = new
-        {
-            p_guild_id = guildId,
-            p_remove_channel_id = seed.RemoveChannelId?.Trim() ?? string.Empty
-        };
-
-        var row = await InvokeSingleRowRpcAsync<SupabaseWelcomeRow>("set_guild_remove_channel", args, ct);
-        return MapRowToDomain(row);
+        // When Supabase is configured, Python WelcomeStore already committed `/set_remove_ch` directly to Supabase.
+        return GetGuildStateAsync(guildId, ct);
     }
 
     public async Task<GuildWelcomeState> SavePendingWelcomeAtomicAsync(

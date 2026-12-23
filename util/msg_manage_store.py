@@ -16,6 +16,7 @@ class GuildMessageLogConfig:
     delete_channel_id: str
     ignored_channel_ids: tuple[str, ...]
     applied_version: Optional[int]
+    updated_by: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -120,14 +121,12 @@ class MsgManageStore:
             merged = copy.deepcopy(current)
             changed = False
 
+            seen_gids = set()
             for row in rows:
                 gid = str(row.get("guild_id", "") or "").strip()
                 if not gid:
                     continue
-
-                applied_ver = row.get("applied_version")
-                if not isinstance(applied_ver, int):
-                    continue
+                seen_gids.add(gid)
 
                 existing = dict(
                     merged.get(gid)
@@ -139,20 +138,45 @@ class MsgManageStore:
                 )
                 local_ver = existing.get("applied_version")
                 mutated_since_read = self._guild_epoch.get(gid, 0) > read_started_seq
-                should_apply = (
-                    not mutated_since_read and (not isinstance(local_ver, int) or applied_ver >= local_ver)
-                ) or (mutated_since_read and isinstance(local_ver, int) and applied_ver > local_ver)
+                applied_ver = row.get("applied_version")
 
-                if should_apply:
-                    existing["msg_edit_channel_id"] = str(row.get("applied_edit_channel_id", "") or "").strip()
-                    existing["msg_delete_channel_id"] = str(row.get("applied_delete_channel_id", "") or "").strip()
-                    existing["non-listening_channel"] = _normalize_channel_list(
-                        row.get("applied_ignored_channel_ids")
+                if isinstance(applied_ver, int):
+                    should_apply = (not mutated_since_read) or (
+                        isinstance(local_ver, int) and applied_ver > local_ver
                     )
-                    existing["applied_version"] = applied_ver
+                    if should_apply:
+                        existing["msg_edit_channel_id"] = str(row.get("applied_edit_channel_id", "") or "").strip()
+                        existing["msg_delete_channel_id"] = str(row.get("applied_delete_channel_id", "") or "").strip()
+                        existing["non-listening_channel"] = _normalize_channel_list(
+                            row.get("applied_ignored_channel_ids")
+                        )
+                        existing["applied_version"] = applied_ver
+                        existing.pop("updated_by", None)
+                elif not mutated_since_read:
+                    existing["msg_edit_channel_id"] = ""
+                    existing["msg_delete_channel_id"] = ""
+                    existing["non-listening_channel"] = []
+                    existing.pop("applied_version", None)
+                    existing.pop("updated_by", None)
 
                 if merged.get(gid) != existing:
                     merged[gid] = existing
+                    changed = True
+
+            for gid, raw_entry in list(merged.items()):
+                if gid in seen_gids or not isinstance(raw_entry, dict):
+                    continue
+                if (
+                    self._guild_epoch.get(gid, 0) <= read_started_seq
+                    and "applied_version" in raw_entry
+                    and raw_entry.get("updated_by") != "discord-slash"
+                ):
+                    cleaned = {
+                        "msg_edit_channel_id": "",
+                        "msg_delete_channel_id": "",
+                        "non-listening_channel": [],
+                    }
+                    merged[gid] = cleaned
                     changed = True
 
             self._cache = merged
@@ -211,6 +235,8 @@ class MsgManageStore:
         ignored = tuple(_normalize_channel_list(entry.get("non-listening_channel")))
         raw_ver = entry.get("applied_version")
         applied_ver = int(raw_ver) if isinstance(raw_ver, int) else None
+        raw_by = entry.get("updated_by")
+        updated_by = str(raw_by).strip() if isinstance(raw_by, str) and raw_by.strip() else None
 
         return GuildMessageLogConfig(
             guild_id=key,
@@ -218,6 +244,7 @@ class MsgManageStore:
             delete_channel_id=del_ch,
             ignored_channel_ids=ignored,
             applied_version=applied_ver,
+            updated_by=updated_by,
         )
 
     def get_guild_config(self, guild_id: int | str) -> Optional[GuildMessageLogConfig]:
@@ -393,6 +420,7 @@ class MsgManageStore:
             if changed:
                 entry["non-listening_channel"] = _normalize_channel_list(entry.get("non-listening_channel"))
                 entry["applied_version"] = local_base + 1
+                entry["updated_by"] = "discord-slash"
                 data[key] = entry
                 self._bump_epoch_unlocked(key)
                 self._write_atomic_unlocked(data)
@@ -424,12 +452,23 @@ class MsgManageStore:
         edit_channel_id: str,
         delete_channel_id: str,
         ignored_channel_ids: List[str],
+        ack_started_seq: Optional[int] = None,
     ) -> GuildMessageLogConfig:
         self._ensure_loaded()
         with self._lock:
             latest_cache = self._ensure_local_loaded_unlocked()
             data = copy.deepcopy(latest_cache)
             key = str(guild_id)
+            existing = data.get(key) or {}
+            current_ver = existing.get("applied_version")
+            if (
+                ack_started_seq is not None
+                and self._guild_epoch.get(key, 0) > ack_started_seq
+                and isinstance(current_ver, int)
+                and current_ver > int(version)
+            ):
+                return self._parse_guild_entry(key, existing)  # type: ignore[return-value]
+
             entry = {
                 "msg_edit_channel_id": str(edit_channel_id or "").strip(),
                 "msg_delete_channel_id": str(delete_channel_id or "").strip(),
@@ -438,8 +477,15 @@ class MsgManageStore:
             }
             data[key] = entry
             self._bump_epoch_unlocked(key)
-            self._write_atomic_unlocked(data)
-            self._cache = data
+            if ack_started_seq is not None:
+                self._cache = data
+                try:
+                    self._write_atomic_unlocked(data)
+                except OSError:
+                    pass
+            else:
+                self._write_atomic_unlocked(data)
+                self._cache = data
             return self._parse_guild_entry(key, self._cache.get(key))  # type: ignore[return-value]
 
     def reconcile_authoritative_applied(
@@ -461,9 +507,10 @@ class MsgManageStore:
                 if not gid.isdigit():
                     continue
 
+                has_applied = item.get("hasAppliedConfig")
                 remote_ver = int(item.get("version", 0) or 0)
-                if remote_ver <= 0:
-                    continue
+                if has_applied is None:
+                    has_applied = remote_ver > 0
 
                 existing = dict(
                     data.get(gid)
@@ -477,15 +524,51 @@ class MsgManageStore:
                 mutated_since_read = (
                     read_started_seq is not None and self._guild_epoch.get(gid, 0) > read_started_seq
                 )
-                if mutated_since_read and (not isinstance(local_ver, int) or local_ver >= remote_ver):
-                    continue
-                if isinstance(local_ver, int) and local_ver >= remote_ver:
+
+                if not has_applied:
+                    if mutated_since_read:
+                        continue
+                    cur_edit = str(existing.get("msg_edit_channel_id", "") or "").strip()
+                    cur_del = str(existing.get("msg_delete_channel_id", "") or "").strip()
+                    cur_ign = _normalize_channel_list(existing.get("non-listening_channel"))
+                    if cur_edit or cur_del or cur_ign or "applied_version" in existing or "updated_by" in existing:
+                        existing["msg_edit_channel_id"] = ""
+                        existing["msg_delete_channel_id"] = ""
+                        existing["non-listening_channel"] = []
+                        existing.pop("applied_version", None)
+                        existing.pop("updated_by", None)
+                        self._bump_epoch_unlocked(gid)
+                        data[gid] = existing
+                        changed = True
                     continue
 
-                existing["msg_edit_channel_id"] = str(item.get("editChannelId", "") or "").strip()
-                existing["msg_delete_channel_id"] = str(item.get("deleteChannelId", "") or "").strip()
-                existing["non-listening_channel"] = _normalize_channel_list(item.get("ignoredChannelIds"))
+                if remote_ver <= 0:
+                    continue
+
+                if mutated_since_read and isinstance(local_ver, int) and local_ver >= remote_ver:
+                    continue
+
+                new_edit = str(item.get("editChannelId", "") or "").strip()
+                new_del = str(item.get("deleteChannelId", "") or "").strip()
+                new_ign = _normalize_channel_list(item.get("ignoredChannelIds"))
+
+                cur_edit = str(existing.get("msg_edit_channel_id", "") or "").strip()
+                cur_del = str(existing.get("msg_delete_channel_id", "") or "").strip()
+                cur_ign = _normalize_channel_list(existing.get("non-listening_channel"))
+                if (
+                    cur_edit == new_edit
+                    and cur_del == new_del
+                    and cur_ign == new_ign
+                    and local_ver == remote_ver
+                    and existing.get("updated_by") is None
+                ):
+                    continue
+
+                existing["msg_edit_channel_id"] = new_edit
+                existing["msg_delete_channel_id"] = new_del
+                existing["non-listening_channel"] = new_ign
                 existing["applied_version"] = remote_ver
+                existing.pop("updated_by", None)
                 self._bump_epoch_unlocked(gid)
                 data[gid] = existing
                 changed = True

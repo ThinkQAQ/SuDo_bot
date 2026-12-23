@@ -36,6 +36,7 @@ public sealed class InitialWelcomeSeed
     public string WelcomeMessage { get; set; } = "Welcome {user}!";
     public long? AppliedVersion { get; set; }
     public long? LeaveAppliedVersion { get; set; }
+    public string? LeaveUpdatedBy { get; set; }
 }
 
 public sealed class InitialMessageLogSeed
@@ -44,6 +45,7 @@ public sealed class InitialMessageLogSeed
     public string DeleteChannelId { get; set; } = string.Empty;
     public List<string> IgnoredChannelIds { get; set; } = [];
     public long? AppliedVersion { get; set; }
+    public string? UpdatedBy { get; set; }
 }
 
 public sealed class BotGuildSnapshot
@@ -200,6 +202,7 @@ public sealed class PendingLeaveDirective
 public sealed class AuthoritativeAppliedLeaveDto
 {
     public string GuildId { get; set; } = string.Empty;
+    public bool HasAppliedConfig { get; set; } = true;
     public long Version { get; set; }
     public bool Enabled { get; set; }
     public string ChannelId { get; set; } = string.Empty;
@@ -217,6 +220,7 @@ public sealed class PendingMessageLogDirective
 public sealed class AuthoritativeAppliedMessageLogDto
 {
     public string GuildId { get; set; } = string.Empty;
+    public bool HasAppliedConfig { get; set; } = true;
     public long Version { get; set; }
     public string EditChannelId { get; set; } = string.Empty;
     public string DeleteChannelId { get; set; } = string.Empty;

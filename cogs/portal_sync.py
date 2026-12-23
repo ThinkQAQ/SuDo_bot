@@ -109,10 +109,15 @@ class PortalSync(CogExtension):
             "Accept": "application/json",
         }
 
-        async with session.post(f"{self._portal_api_url}/internal/bot/sync", json=payload, headers=headers) as resp:
-            if resp.status != 200:
-                return []
-            body = await resp.json()
+        try:
+            async with session.post(f"{self._portal_api_url}/internal/bot/sync", json=payload, headers=headers) as resp:
+                if resp.status != 200:
+                    await self._fallback_hydrate_from_supabase_if_configured()
+                    return []
+                body = await resp.json()
+        except Exception:
+            await self._fallback_hydrate_from_supabase_if_configured()
+            raise
 
         authoritative = body.get("authoritativeApplied") or []
         if authoritative:
@@ -129,21 +134,66 @@ class PortalSync(CogExtension):
         results: List[Dict[str, Any]] = []
 
         for directive in body.get("pendingDirectives") or []:
-            ack_payload = self.apply_directive_locally(directive)
-            results.append(ack_payload)
-            await session.post(f"{self._portal_api_url}/internal/bot/ack", json=ack_payload, headers=headers)
+            ack_payload = self.validate_welcome_directive(directive)
+            ack_started_seq = self.store.get_mutation_seq()
+            ack_accepted = await self._post_ack(session, headers, ack_payload)
+            if ack_payload["success"] and ack_accepted:
+                self._commit_confirmed_welcome_directive(directive, ack_started_seq=ack_started_seq)
+            result_entry = dict(ack_payload)
+            result_entry["accepted"] = ack_accepted
+            results.append(result_entry)
 
         for leave_dir in body.get("pendingLeaveDirectives") or []:
-            ack_payload = self.apply_leave_directive_locally(leave_dir)
-            results.append(ack_payload)
-            await session.post(f"{self._portal_api_url}/internal/bot/ack", json=ack_payload, headers=headers)
+            ack_payload = self.validate_leave_directive(leave_dir)
+            ack_started_seq = self.store.get_mutation_seq()
+            ack_accepted = await self._post_ack(session, headers, ack_payload)
+            if ack_payload["success"] and ack_accepted:
+                self._commit_confirmed_leave_directive(leave_dir, ack_started_seq=ack_started_seq)
+            result_entry = dict(ack_payload)
+            result_entry["accepted"] = ack_accepted
+            results.append(result_entry)
 
         for msg_dir in body.get("pendingMessageLogDirectives") or []:
-            ack_payload = self.apply_message_log_directive_locally(msg_dir)
-            results.append(ack_payload)
-            await session.post(f"{self._portal_api_url}/internal/bot/ack", json=ack_payload, headers=headers)
+            ack_payload = self.validate_message_log_directive(msg_dir)
+            ack_started_seq = self.msg_store.get_mutation_seq()
+            ack_accepted = await self._post_ack(session, headers, ack_payload)
+            if ack_payload["success"] and ack_accepted:
+                self._commit_confirmed_message_log_directive(msg_dir, ack_started_seq=ack_started_seq)
+            result_entry = dict(ack_payload)
+            result_entry["accepted"] = ack_accepted
+            results.append(result_entry)
 
         return results
+
+    async def _post_ack(
+        self,
+        session: aiohttp.ClientSession,
+        headers: Dict[str, str],
+        ack_payload: Dict[str, Any],
+    ) -> bool:
+        """
+        Sends `/internal/bot/ack` to the Portal and returns `True` ONLY when the database atomically
+        accepted the confirmation (`HTTP 200` with `{"updated": true}`). Any HTTP failure, timeout,
+        lost response, or superseded-version rejection (`updated: false`) returns `False` so the Bot
+        never switches its live event handling away from the previously active configuration prematurely.
+        """
+        try:
+            async with session.post(f"{self._portal_api_url}/internal/bot/ack", json=ack_payload, headers=headers) as resp:
+                if resp.status != 200:
+                    return False
+                body = await resp.json()
+                return bool(isinstance(body, dict) and body.get("updated") is True)
+        except Exception:
+            return False
+
+    async def _fallback_hydrate_from_supabase_if_configured(self) -> None:
+        tasks_to_run = []
+        if self.store.supabase_client.is_configured:
+            tasks_to_run.append(asyncio.to_thread(self.store.hydrate_from_supabase))
+        if self.msg_store.supabase_client.is_configured:
+            tasks_to_run.append(asyncio.to_thread(self.msg_store.hydrate_from_supabase))
+        if tasks_to_run:
+            await asyncio.gather(*tasks_to_run, return_exceptions=True)
 
     def build_sync_payload(self, override_connected: Optional[bool] = None) -> Dict[str, Any]:
         is_connected = (
@@ -180,6 +230,7 @@ class PortalSync(CogExtension):
                     "welcomeMessage": cfg.welcome_message,
                     "appliedVersion": cfg.applied_version,
                     "leaveAppliedVersion": cfg.leave_applied_version,
+                    "leaveUpdatedBy": cfg.leave_updated_by,
                 }
 
             msg_cfg = self.msg_store.get_guild_config(guild.id)
@@ -190,6 +241,7 @@ class PortalSync(CogExtension):
                     "deleteChannelId": msg_cfg.delete_channel_id,
                     "ignoredChannelIds": list(msg_cfg.ignored_channel_ids),
                     "appliedVersion": msg_cfg.applied_version,
+                    "updatedBy": msg_cfg.updated_by,
                 }
 
             member_count = getattr(guild, "member_count", None)
@@ -213,7 +265,7 @@ class PortalSync(CogExtension):
             "guilds": guilds_payload,
         }
 
-    def apply_directive_locally(self, directive: Dict[str, Any]) -> Dict[str, Any]:
+    def validate_welcome_directive(self, directive: Dict[str, Any]) -> Dict[str, Any]:
         guild_id_str = str(directive.get("guildId", "")).strip()
         version = int(directive.get("version", 0))
         enabled = bool(directive.get("enabled", False))
@@ -226,41 +278,52 @@ class PortalSync(CogExtension):
             channel_id_str=channel_id_str,
             welcome_message=welcome_message,
         )
-        if not ok:
-            return {
-                "kind": "welcome",
-                "guildId": guild_id_str,
-                "version": version,
-                "success": False,
-                "reason": error_reason,
-            }
-
-        try:
-            self.store.apply_portal_directive(
-                guild_id=guild_id_str,
-                version=version,
-                enabled=enabled,
-                channel_id=channel_id_str,
-                welcome_message=welcome_message if welcome_message.strip() else DEFAULT_WELCOME_MESSAGE,
-            )
-        except Exception as exc:
-            return {
-                "kind": "welcome",
-                "guildId": guild_id_str,
-                "version": version,
-                "success": False,
-                "reason": f"Bot 寫入歡迎設定檔失敗：{type(exc).__name__}",
-            }
-
         return {
             "kind": "welcome",
             "guildId": guild_id_str,
             "version": version,
-            "success": True,
-            "reason": None,
+            "success": ok,
+            "reason": None if ok else error_reason,
         }
 
-    def apply_leave_directive_locally(self, directive: Dict[str, Any]) -> Dict[str, Any]:
+    def _commit_confirmed_welcome_directive(
+        self,
+        directive: Dict[str, Any],
+        ack_started_seq: Optional[int] = None,
+    ) -> None:
+        guild_id_str = str(directive.get("guildId", "")).strip()
+        version = int(directive.get("version", 0))
+        enabled = bool(directive.get("enabled", False))
+        channel_id_str = str(directive.get("channelId", "") or "").strip()
+        welcome_message = str(directive.get("welcomeMessage", "") or "")
+        self.store.apply_portal_directive(
+            guild_id=guild_id_str,
+            version=version,
+            enabled=enabled,
+            channel_id=channel_id_str,
+            welcome_message=welcome_message if welcome_message.strip() else DEFAULT_WELCOME_MESSAGE,
+            ack_started_seq=ack_started_seq,
+        )
+
+    def apply_directive_locally(self, directive: Dict[str, Any]) -> Dict[str, Any]:
+        ack_payload = self.validate_welcome_directive(directive)
+        if not ack_payload["success"]:
+            return ack_payload
+
+        try:
+            self._commit_confirmed_welcome_directive(directive)
+        except Exception as exc:
+            return {
+                "kind": "welcome",
+                "guildId": ack_payload["guildId"],
+                "version": ack_payload["version"],
+                "success": False,
+                "reason": f"Bot 寫入歡迎設定檔失敗：{type(exc).__name__}",
+            }
+
+        return ack_payload
+
+    def validate_leave_directive(self, directive: Dict[str, Any]) -> Dict[str, Any]:
         guild_id_str = str(directive.get("guildId", "")).strip()
         version = int(directive.get("version", 0))
         enabled = bool(directive.get("enabled", False))
@@ -272,40 +335,50 @@ class PortalSync(CogExtension):
             channel_id_str=channel_id_str,
             feature_label="離開通知",
         )
-        if not ok:
-            return {
-                "kind": "leave",
-                "guildId": guild_id_str,
-                "version": version,
-                "success": False,
-                "reason": error_reason,
-            }
-
-        try:
-            self.store.apply_portal_leave_directive(
-                guild_id=guild_id_str,
-                version=version,
-                enabled=enabled,
-                channel_id=channel_id_str,
-            )
-        except Exception as exc:
-            return {
-                "kind": "leave",
-                "guildId": guild_id_str,
-                "version": version,
-                "success": False,
-                "reason": f"Bot 寫入離開通知設定檔失敗：{type(exc).__name__}",
-            }
-
         return {
             "kind": "leave",
             "guildId": guild_id_str,
             "version": version,
-            "success": True,
-            "reason": None,
+            "success": ok,
+            "reason": None if ok else error_reason,
         }
 
-    def apply_message_log_directive_locally(self, directive: Dict[str, Any]) -> Dict[str, Any]:
+    def _commit_confirmed_leave_directive(
+        self,
+        directive: Dict[str, Any],
+        ack_started_seq: Optional[int] = None,
+    ) -> None:
+        guild_id_str = str(directive.get("guildId", "")).strip()
+        version = int(directive.get("version", 0))
+        enabled = bool(directive.get("enabled", False))
+        channel_id_str = str(directive.get("channelId", "") or "").strip()
+        self.store.apply_portal_leave_directive(
+            guild_id=guild_id_str,
+            version=version,
+            enabled=enabled,
+            channel_id=channel_id_str,
+            ack_started_seq=ack_started_seq,
+        )
+
+    def apply_leave_directive_locally(self, directive: Dict[str, Any]) -> Dict[str, Any]:
+        ack_payload = self.validate_leave_directive(directive)
+        if not ack_payload["success"]:
+            return ack_payload
+
+        try:
+            self._commit_confirmed_leave_directive(directive)
+        except Exception as exc:
+            return {
+                "kind": "leave",
+                "guildId": ack_payload["guildId"],
+                "version": ack_payload["version"],
+                "success": False,
+                "reason": f"Bot 寫入離開通知設定檔失敗：{type(exc).__name__}",
+            }
+
+        return ack_payload
+
+    def validate_message_log_directive(self, directive: Dict[str, Any]) -> Dict[str, Any]:
         guild_id_str = str(directive.get("guildId", "")).strip()
         version = int(directive.get("version", 0))
         edit_ch = str(directive.get("editChannelId", "") or "").strip()
@@ -319,39 +392,51 @@ class PortalSync(CogExtension):
             delete_channel_id=del_ch,
             ignored_channel_ids=ignored_list,
         )
-        if not ok:
-            return {
-                "kind": "message_logs",
-                "guildId": guild_id_str,
-                "version": version,
-                "success": False,
-                "reason": error_reason,
-            }
-
-        try:
-            self.msg_store.apply_portal_directive(
-                guild_id=guild_id_str,
-                version=version,
-                edit_channel_id=edit_ch,
-                delete_channel_id=del_ch,
-                ignored_channel_ids=ignored_list,
-            )
-        except Exception as exc:
-            return {
-                "kind": "message_logs",
-                "guildId": guild_id_str,
-                "version": version,
-                "success": False,
-                "reason": f"Bot 寫入訊息紀錄設定檔失敗：{type(exc).__name__}",
-            }
-
         return {
             "kind": "message_logs",
             "guildId": guild_id_str,
             "version": version,
-            "success": True,
-            "reason": None,
+            "success": ok,
+            "reason": None if ok else error_reason,
         }
+
+    def _commit_confirmed_message_log_directive(
+        self,
+        directive: Dict[str, Any],
+        ack_started_seq: Optional[int] = None,
+    ) -> None:
+        guild_id_str = str(directive.get("guildId", "")).strip()
+        version = int(directive.get("version", 0))
+        edit_ch = str(directive.get("editChannelId", "") or "").strip()
+        del_ch = str(directive.get("deleteChannelId", "") or "").strip()
+        raw_ignored = directive.get("ignoredChannelIds") or []
+        ignored_list = [str(x or "").strip() for x in raw_ignored if str(x or "").strip()]
+        self.msg_store.apply_portal_directive(
+            guild_id=guild_id_str,
+            version=version,
+            edit_channel_id=edit_ch,
+            delete_channel_id=del_ch,
+            ignored_channel_ids=ignored_list,
+            ack_started_seq=ack_started_seq,
+        )
+
+    def apply_message_log_directive_locally(self, directive: Dict[str, Any]) -> Dict[str, Any]:
+        ack_payload = self.validate_message_log_directive(directive)
+        if not ack_payload["success"]:
+            return ack_payload
+
+        try:
+            self._commit_confirmed_message_log_directive(directive)
+        except Exception as exc:
+            return {
+                "kind": "message_logs",
+                "guildId": ack_payload["guildId"],
+                "version": ack_payload["version"],
+                "success": False,
+                "reason": f"Bot 寫入訊息紀錄設定檔失敗：{type(exc).__name__}",
+            }
+
+        return ack_payload
 
     def _validate_sendable_channel_directive(
         self,
