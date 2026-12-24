@@ -267,6 +267,7 @@ class MsgManageStore:
         ch_str = str(channel_id or "").strip()
 
         with self._lock:
+            call_started_seq = self._mutation_seq
             before_cache = self._ensure_local_loaded_unlocked()
             before_entry = before_cache.get(key) or {}
             before_ver = before_entry.get("applied_version")
@@ -347,10 +348,19 @@ class MsgManageStore:
                     }
                 )
                 current_local_ver = entry.get("applied_version")
+                mutated_in_flight = self._guild_epoch.get(key, 0) > call_started_seq
 
-                if isinstance(db_applied_ver, int) and (
-                    not isinstance(current_local_ver, int) or db_applied_ver >= current_local_ver
-                ):
+                should_update_entry = isinstance(db_applied_ver, int) and (
+                    (
+                        (accepted or not mutated_in_flight)
+                        and (not isinstance(current_local_ver, int) or db_applied_ver >= current_local_ver)
+                    )
+                    or (
+                        isinstance(current_local_ver, int)
+                        and db_applied_ver > current_local_ver
+                    )
+                )
+                if should_update_entry:
                     entry["msg_edit_channel_id"] = str(db_row.get("applied_edit_channel_id", "") or "").strip()
                     entry["msg_delete_channel_id"] = str(db_row.get("applied_delete_channel_id", "") or "").strip()
                     entry["non-listening_channel"] = _normalize_channel_list(

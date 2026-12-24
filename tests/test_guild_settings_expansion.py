@@ -1,10 +1,12 @@
 import aiohttp
+import asyncio
 import http.client
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -934,6 +936,230 @@ class GuildSettingsExpansionTests(unittest.IsolatedAsyncioTestCase):
                     acks_v7 = await sync_cog.sync_once()
                     self.assertTrue(all(a["success"] and a["accepted"] for a in acks_v7))
                     await fire_events_and_check_destinations("1104", "1104", "1103")
+                finally:
+                    if sync_cog._session and not sync_cog._session.closed:
+                        await sync_cog._session.close()
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+    async def test_delayed_set_remove_ch_pending_rejection_does_not_overwrite_confirmed_new_leave_version(self):
+        """
+        Regression test for delayed `/set_remove_ch` Pending-rejection response:
+        1) Hold (`扣住`) the rejected `/set_remove_ch` response returned while a Web Leave version was `Pending`.
+        2) Let the Web new version complete `/internal/bot/ack` against live C# `SuDoBot.Web.dll` and take
+           effect on the Bot (verified via `on_member_remove`).
+        3) Release (`放行`) the old rejected `/set_remove_ch` response.
+        4) Confirm in-memory cache, on-disk JSON (`member_welcome.json`), and actual `on_member_remove`
+           leave-notification destination channel ALL preserve the newly confirmed version (tested on both
+           an already-versioned guild `v1 -> v2` AND a first-time unversioned guild `None -> v1`).
+        """
+        repo_root = os.path.abspath(os.getcwd())
+        dll_path = _find_portal_dll(repo_root)
+        self.assertTrue(dll_path and os.path.exists(dll_path), "Compiled SuDoBot.Web.dll not found.")
+        dotnet_bin = shutil.which("dotnet") or "dotnet"
+        shared_key = "aaaaaaaaaaaa"
+        sb_client = SupabaseWelcomeClient(self.supabase_url, self.supabase_key)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            port = _find_free_port()
+            env = os.environ.copy()
+            env.pop("ASPNETCORE_URLS", None)
+            env["PORT"] = str(port)
+            env["SUPABASE_URL"] = self.supabase_url
+            env["SUPABASE_SERVICE_ROLE_KEY"] = self.supabase_key
+            env["PORTAL_SHARED_SECRET"] = shared_key
+            env["PORTAL_STATE_FILE"] = os.path.join(tmp_dir, "portal_pending_rej_race.json")
+            env["Discord__OwnerId"] = "900000000000000001"
+            env["Discord__ClientId"] = "000000000000"
+            env["Discord__ClientSecret"] = "bbbbbbbbbbbb"
+            env["Discord__BotToken"] = ""
+            env["Logging__LogLevel__Default"] = "Warning"
+
+            proc = subprocess.Popen(
+                [dotnet_bin, dll_path],
+                cwd=os.path.join(repo_root, "web", "SuDoBot.Web"),
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.time() + 12.0
+                ready = False
+                while time.time() < deadline:
+                    conn = None
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+                        conn.request("GET", "/")
+                        r = conn.getresponse()
+                        r.read()
+                        if r.status == 200:
+                            ready = True
+                            break
+                    except Exception:
+                        time.sleep(0.2)
+                    finally:
+                        if conn is not None:
+                            conn.close()
+                self.assertTrue(ready, "C# Portal did not start in time")
+
+                welcome_json_path = os.path.join(tmp_dir, "member_welcome.json")
+                msg_json_path = os.path.join(tmp_dir, "msg_manage_setting.json")
+                w_store = WelcomeStore(welcome_json_path, supabase_client=sb_client)
+                m_store = MsgManageStore(msg_json_path, supabase_client=sb_client)
+
+                ch_old = _FetchableTextChannel(1101, "leave-v1-old", can_send=True)
+                ch_web_new = _FetchableTextChannel(1105, "leave-v2-web", can_send=True)
+                ch_slash_rejected = _FetchableTextChannel(1109, "leave-slash-attempt", can_send=True)
+                guild_a = FakeGuild(1001, "Alpha", [ch_old, ch_web_new, ch_slash_rejected])
+
+                ch_first_slash = _FetchableTextChannel(3301, "gamma-slash", can_send=True)
+                ch_first_web = _FetchableTextChannel(3302, "gamma-web-v1", can_send=True)
+                guild_c = FakeGuild(3003, "GammaFirstTime", [ch_first_slash, ch_first_web])
+
+                bot = FakeBot([guild_a, guild_c])
+                member_cog = Member(bot, store=w_store)
+                sync_cog = PortalSync(
+                    bot,
+                    store=w_store,
+                    msg_store=m_store,
+                    portal_api_url=f"http://127.0.0.1:{port}",
+                    shared_secret=shared_key,
+                )
+
+                try:
+                    # 1. Establish initial active Leave v1 = 1101 on Guild A (1001), while Guild C (3003) has NO prior version
+                    st0, _ = sb_client._request(
+                        "POST",
+                        "/rest/v1/rpc/save_pending_leave_setting",
+                        body=json.dumps(
+                            {
+                                "p_guild_id": "1001",
+                                "p_enabled": True,
+                                "p_channel_id": "1101",
+                                "p_updated_by": "adminA",
+                            }
+                        ),
+                        extra_headers={"Content-Type": "application/json"},
+                    )
+                    self.assertEqual(st0, 200)
+                    acks_init = await sync_cog.sync_once()
+                    self.assertTrue(all(a["success"] and a["accepted"] for a in acks_init))
+                    self.assertEqual(w_store.get_guild_config(1001).remove_channel_id, "1101")
+                    self.assertEqual(w_store.get_guild_config(1001).leave_applied_version, 1)
+
+                    # 2. Save Web Pending v2 = 1105 on Guild A (1001) AND first-time Web Pending v1 = 3302 on Guild C (3003)
+                    for gid, new_ch in (("1001", "1105"), ("3003", "3302")):
+                        st_p, _ = sb_client._request(
+                            "POST",
+                            "/rest/v1/rpc/save_pending_leave_setting",
+                            body=json.dumps(
+                                {
+                                    "p_guild_id": gid,
+                                    "p_enabled": True,
+                                    "p_channel_id": new_ch,
+                                    "p_updated_by": "adminA",
+                                }
+                            ),
+                            extra_headers={"Content-Type": "application/json"},
+                        )
+                        self.assertEqual(st_p, 200)
+
+                    # 3. Intercept `set_remove_channel_atomic` so the DB RPC executes NOW (receiving the Pending
+                    #    rejection snapshot with old `1101`/v1 for 1001 and `""`/None for 3003), then HOLD (`扣住`)
+                    #    both responses on a threading.Event before `try_set_remove_channel` merges them!
+                    real_set_remove_atomic = sb_client.set_remove_channel_atomic
+                    rej_ready_1001 = threading.Event()
+                    rej_ready_3003 = threading.Event()
+                    release_old_rejections = threading.Event()
+                    captured_rej_rows: dict[str, dict] = {}
+
+                    def gated_set_remove_atomic(guild_id: str, remove_channel_id: str):
+                        row = real_set_remove_atomic(guild_id, remove_channel_id)
+                        captured_rej_rows[str(guild_id)] = dict(row or {})
+                        if str(guild_id) == "1001":
+                            rej_ready_1001.set()
+                        elif str(guild_id) == "3003":
+                            rej_ready_3003.set()
+                        self.assertTrue(
+                            release_old_rejections.wait(timeout=10.0),
+                            "Timed out waiting to release held Pending-rejection response",
+                        )
+                        return row
+
+                    sb_client.set_remove_channel_atomic = gated_set_remove_atomic
+                    try:
+                        # Launch `/set_remove_ch` on both guilds (choose "Yes" via direct store/command flow;
+                        # use `asyncio.to_thread(w_store.try_set_remove_channel, ...)` and `/set_remove_ch` on 3003)
+                        slash_task_1001 = asyncio.create_task(
+                            asyncio.to_thread(w_store.try_set_remove_channel, 1001, 1109)
+                        )
+                        inter_3003, _, fup_3003 = _make_interaction(guild_c)
+                        slash_task_3003 = asyncio.create_task(
+                            member_cog.set_remove_ch.callback(member_cog, inter_3003, channel_id=3301)
+                        )
+
+                        # Wait until BOTH RPCs have already queried Supabase and are holding their Pending-rejected rows
+                        await asyncio.to_thread(lambda: self.assertTrue(rej_ready_1001.wait(timeout=5.0)))
+                        await asyncio.to_thread(lambda: self.assertTrue(rej_ready_3003.wait(timeout=5.0)))
+
+                        self.assertEqual(captured_rej_rows["1001"].get("leave_latest_status"), "Pending")
+                        self.assertEqual(captured_rej_rows["1001"].get("member_remove_channel"), "1101")
+                        self.assertEqual(captured_rej_rows["1001"].get("leave_applied_version"), 1)
+                        self.assertEqual(captured_rej_rows["3003"].get("leave_latest_status"), "Pending")
+                        self.assertEqual(captured_rej_rows["3003"].get("member_remove_channel"), "")
+                        self.assertIsNone(captured_rej_rows["3003"].get("leave_applied_version"))
+
+                        # 4. While the old rejected responses are STILL HELD, complete Web ACK for 1001 v2 (1105)
+                        #    and 3003 v1 (3302) and verify Bot already sends leave notifications to the new channels!
+                        acks_new = await sync_cog.sync_once()
+                        self.assertEqual(len(acks_new), 2)
+                        self.assertTrue(all(a["kind"] == "leave" and a["success"] and a["accepted"] for a in acks_new))
+
+                        await member_cog.on_member_remove(SimpleNamespace(id=8101, guild=guild_a))
+                        await member_cog.on_member_remove(SimpleNamespace(id=8301, guild=guild_c))
+                        self.assertEqual(ch_web_new.sent_messages, ["Bye <@8101>!"])
+                        self.assertEqual(ch_old.sent_messages, [])
+                        self.assertEqual(ch_first_web.sent_messages, ["Bye <@8301>!"])
+                        self.assertEqual(ch_first_slash.sent_messages, [])
+
+                        # 5. NOW release (`放行`) the old held Pending-rejection responses!
+                        release_old_rejections.set()
+                        res_1001 = await slash_task_1001
+                        await slash_task_3003
+                    finally:
+                        release_old_rejections.set()
+                        sb_client.set_remove_channel_atomic = real_set_remove_atomic
+
+                    self.assertFalse(res_1001.applied)
+                    self.assertIn("未套用", res_1001.reason or "")
+                    self.assertEqual(res_1001.config.remove_channel_id, "1105")
+                    self.assertEqual(res_1001.config.leave_applied_version, 2)
+                    self.assertIn("未套用", fup_3003.await_args.args[0])
+
+                    # 6. Verify Cache, on-disk JSON, AND live `on_member_remove` destination channel ALL keep the NEW values!
+                    cfg_a = w_store.get_guild_config(1001)
+                    self.assertEqual(cfg_a.remove_channel_id, "1105")
+                    self.assertEqual(cfg_a.leave_applied_version, 2)
+
+                    cfg_c = w_store.get_guild_config(3003)
+                    self.assertEqual(cfg_c.remove_channel_id, "3302")
+                    self.assertEqual(cfg_c.leave_applied_version, 1)
+
+                    with open(welcome_json_path, "r", encoding="utf-8") as jf:
+                        disk_json = json.load(jf)
+                    self.assertEqual(disk_json["1001"]["member_remove_channel"], "1105")
+                    self.assertEqual(disk_json["1001"]["leave_applied_version"], 2)
+                    self.assertEqual(disk_json["3003"]["member_remove_channel"], "3302")
+                    self.assertEqual(disk_json["3003"]["leave_applied_version"], 1)
+
+                    await member_cog.on_member_remove(SimpleNamespace(id=8102, guild=guild_a))
+                    await member_cog.on_member_remove(SimpleNamespace(id=8302, guild=guild_c))
+                    self.assertEqual(ch_web_new.sent_messages, ["Bye <@8101>!", "Bye <@8102>!"])
+                    self.assertEqual(ch_old.sent_messages, [])
+                    self.assertEqual(ch_slash_rejected.sent_messages, [])
+                    self.assertEqual(ch_first_web.sent_messages, ["Bye <@8301>!", "Bye <@8302>!"])
+                    self.assertEqual(ch_first_slash.sent_messages, [])
                 finally:
                     if sync_cog._session and not sync_cog._session.closed:
                         await sync_cog._session.close()

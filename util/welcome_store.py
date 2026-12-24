@@ -504,6 +504,7 @@ class WelcomeStore:
         remove_ch = str(channel_id).strip()
 
         with self._lock:
+            call_started_seq = self._mutation_seq
             call_started_remove_epoch = self._remove_channel_epoch.get(key, 0)
 
         client = self.supabase_client
@@ -521,17 +522,62 @@ class WelcomeStore:
             if isinstance(db_row, dict) and db_row.get("leave_latest_status") == "Pending":
                 with self._lock:
                     latest_cache = self._ensure_local_loaded_unlocked()
-                    confirmed_rem = str(db_row.get("member_remove_channel", "") or "").strip()
                     data = copy.deepcopy(latest_cache)
                     entry = dict(data.get(key) or {"member_join_channel": "", "member_remove_channel": ""})
-                    entry["member_remove_channel"] = confirmed_rem
+
                     raw_lver = db_row.get("leave_applied_version")
+                    raw_rem_ver = db_row.get("remove_channel_version")
+                    current_local_lver = entry.get("leave_applied_version")
+                    current_db_ver = self._remove_db_version.get(key, 0)
+                    remove_mutated_in_flight = self._remove_channel_epoch.get(key, 0) > call_started_seq
+                    rem_db_ver_ok = not isinstance(raw_rem_ver, int) or raw_rem_ver >= current_db_ver
+
                     if isinstance(raw_lver, int):
-                        entry["leave_applied_version"] = raw_lver
-                    data[key] = entry
-                    if data != latest_cache:
-                        self._write_atomic_unlocked(data)
-                        self._cache = data
+                        should_reconcile_rejected = rem_db_ver_ok and (
+                            (
+                                not remove_mutated_in_flight
+                                and (not isinstance(current_local_lver, int) or raw_lver >= current_local_lver)
+                            )
+                            or (
+                                isinstance(current_local_lver, int)
+                                and raw_lver > current_local_lver
+                            )
+                        )
+                    else:
+                        should_reconcile_rejected = (
+                            rem_db_ver_ok
+                            and not remove_mutated_in_flight
+                            and not isinstance(current_local_lver, int)
+                        )
+
+                    if should_reconcile_rejected:
+                        if isinstance(raw_lver, int):
+                            raw_leave_enabled = db_row.get("leave_applied_enabled")
+                            raw_leave_ch = db_row.get("leave_applied_channel_id")
+                            if raw_leave_enabled is None:
+                                confirmed_rem = str(db_row.get("member_remove_channel", "") or "").strip()
+                            else:
+                                confirmed_rem = (
+                                    str(
+                                        raw_leave_ch
+                                        if raw_leave_ch is not None
+                                        else (db_row.get("member_remove_channel") or "")
+                                    ).strip()
+                                    if bool(raw_leave_enabled)
+                                    else ""
+                                )
+                            entry["member_remove_channel"] = confirmed_rem
+                            entry["leave_applied_version"] = raw_lver
+                        else:
+                            confirmed_rem = str(db_row.get("member_remove_channel", "") or "").strip()
+                            entry["member_remove_channel"] = confirmed_rem
+                        if isinstance(raw_rem_ver, int) and raw_rem_ver > current_db_ver:
+                            self._remove_db_version[key] = raw_rem_ver
+                        data[key] = entry
+                        if data != latest_cache:
+                            self._write_atomic_unlocked(data)
+                            self._cache = data
+
                     return RemoveChannelUpdateResult(
                         applied=False,
                         reason="此次設定未套用：管理頁目前有待套用的離開通知設定版本，已保留原離開通知頻道。",
@@ -543,7 +589,13 @@ class WelcomeStore:
                 with self._lock:
                     latest_cache = self._ensure_local_loaded_unlocked()
                     current_db_ver = self._remove_db_version.get(key, 0)
-                    if db_rem_ver < current_db_ver:
+                    raw_lver = db_row.get("leave_applied_version")
+                    current_local_lver = (latest_cache.get(key) or {}).get("leave_applied_version")
+                    if db_rem_ver < current_db_ver or (
+                        isinstance(raw_lver, int)
+                        and isinstance(current_local_lver, int)
+                        and raw_lver < current_local_lver
+                    ):
                         return RemoveChannelUpdateResult(
                             applied=True,
                             reason=None,
