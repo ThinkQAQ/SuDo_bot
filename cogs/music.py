@@ -1,11 +1,12 @@
+import asyncio
+import functools
+import queue
 import disnake
 from disnake import FFmpegPCMAudio
 from disnake.ext import commands
-from core.any import CogExtension
-import functools
 from youtube_dl import YoutubeDL
-import asyncio
-import queue
+from core.any import CogExtension
+from util.i18n import L, resolve_locale, t
 
 playlist = queue.Queue()
 download_queue = queue.Queue()
@@ -16,7 +17,7 @@ play_next_song = asyncio.Event()
 class Music(CogExtension):
     async def raw_search(self, query):
         loop = self.bot.loop
-        with YoutubeDL({"extract_flat": True, "noplaylist": True, "quiet": True, 'default_search': 'ytsearch'}) as ydl:
+        with YoutubeDL({"extract_flat": True, "noplaylist": True, "quiet": True, "default_search": "ytsearch"}) as ydl:
             partial = functools.partial(ydl.extract_info, query, download=False)
             info = await loop.run_in_executor(None, partial)
         if "_type" in info:
@@ -24,15 +25,15 @@ class Music(CogExtension):
                 return (2, info)  # playlist
             else:
                 if "id" in info:
-                    return (0, info)    # a video but in list
+                    return (0, info)  # a video but in list
                 else:
-                    return (1, info)    # is ytsearch
+                    return (1, info)  # is ytsearch
         else:
             return (0, info)  # only single video
 
     async def get_video(self, query):
         loop = self.bot.loop
-        with YoutubeDL({"format": "bestaudio", "noplaylist": True, 'quiet': True, 'default_search': 'ytsearch'}) as ydl:
+        with YoutubeDL({"format": "bestaudio", "noplaylist": True, "quiet": True, "default_search": "ytsearch"}) as ydl:
             partial = functools.partial(ydl.extract_info, query, download=False)
             info = await loop.run_in_executor(None, partial)
         if "entries" in info:
@@ -50,8 +51,8 @@ class Music(CogExtension):
             voice = await channel.connect()
         return voice
 
-    async def player(self, inter):
-        # Solves a problem
+    async def player(self, inter, locale: str | None = None):
+        resolved_locale = locale or resolve_locale(inter)
         FFMPEG_OPTS = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5", "options": "-vn"}
         voice = disnake.utils.get(self.bot.voice_clients, guild=inter.guild)
         voice = await self.join(inter, voice)
@@ -61,14 +62,14 @@ class Music(CogExtension):
             await event.wait()
             event.clear()
             if playlist.empty():
-                await inter.followup.send("所有歌曲已撥放完畢")
+                await inter.followup.send(t(resolved_locale, "reply.play.queue_finished"))
                 break
             if not voice.is_connected():
                 playlist.queue.clear()
                 download_queue.queue.clear()
                 break
             video, source = playlist.get()
-            await inter.followup.send(f"Now playing ***{video['title']}***.")
+            await inter.followup.send(t(resolved_locale, "reply.play.now_playing", title=video["title"]))
             voice.play(FFmpegPCMAudio(source, **FFMPEG_OPTS), after=lambda e: event.set())
             if not download_queue.empty():
                 video, source = await self.get_video(download_queue.get())
@@ -85,16 +86,26 @@ class Music(CogExtension):
         else:
             download_queue.put(query)
 
-    @commands.slash_command(description="播放音樂", dm_permission=False)
-    async def play(self, inter, query: str = commands.Param(name="yt網址或歌名")):
+    @commands.slash_command(description=L("cmd.play.desc"), dm_permission=False)
+    async def play(
+        self,
+        inter,
+        query: str = commands.Param(
+            name=L("opt.play.query.name", default="yt網址或歌名"),
+            description=L("opt.play.query.desc"),
+        ),
+    ):
+        locale = resolve_locale(inter)
         if inter.author.voice is None:
-            await inter.response.send_message("請先進入語音頻道", ephemeral=True)
+            await inter.response.send_message(t(locale, "reply.play.join_voice_first"), ephemeral=True)
             return
         playing = False
         for vc in self.bot.voice_clients:
             if vc.guild.id == inter.guild.id:
                 if vc.channel.id != inter.author.voice.channel.id:
-                    await inter.response.send_message(f"正在<#{vc.channel.id}>被使用中")
+                    await inter.response.send_message(
+                        t(locale, "reply.play.in_use_elsewhere", channel_id=vc.channel.id)
+                    )
                     return
                 else:
                     playing = True
@@ -102,43 +113,47 @@ class Music(CogExtension):
         await inter.response.defer()
 
         if playing:
+            display_title = query
             query_type, info = await self.raw_search(query)
             if query_type == 0:
-                query = "https://www.youtube.com/watch?v=" + info["id"]
-                await self.check(query)
+                display_title = info.get("title") or query
+                video_url = "https://www.youtube.com/watch?v=" + info["id"]
+                await self.check(video_url)
             elif query_type == 1:
                 await self.check(query)
             elif query_type == 2:
+                display_title = info.get("title") or query
                 first = True
                 for entry in info["entries"]:
-                    query = "https://www.youtube.com/watch?v=" + entry["id"]
+                    video_url = "https://www.youtube.com/watch?v=" + entry["id"]
                     if first:
-                        await self.check(query)
+                        await self.check(video_url)
                         first = False
                     else:
-                        download_queue.put(query)
+                        download_queue.put(video_url)
+            await inter.followup.send(t(locale, "reply.play.queued", query=display_title))
         else:
             query_type, info = await self.raw_search(query)
             if query_type == 0:
-                query = "https://www.youtube.com/watch?v=" + info["id"]
-                video, source = await self.get_video(query)
+                video_url = "https://www.youtube.com/watch?v=" + info["id"]
+                video, source = await self.get_video(video_url)
                 playlist.put((video, source))
-                await self.player(inter)
+                await self.player(inter, locale)
             elif query_type == 1:
                 video, source = await self.get_video(query)
                 playlist.put((video, source))
-                await self.player(inter)
+                await self.player(inter, locale)
             elif query_type == 2:
                 first = True
                 for entry in info["entries"]:
-                    query = "https://www.youtube.com/watch?v=" + entry["id"]
+                    video_url = "https://www.youtube.com/watch?v=" + entry["id"]
                     if first:
-                        video, source = await self.get_video(query)
+                        video, source = await self.get_video(video_url)
                         playlist.put((video, source))
                         first = False
                     else:
-                        download_queue.put(query)
-                await self.player(inter)
+                        download_queue.put(video_url)
+                await self.player(inter, locale)
 
 
 def setup(bot):

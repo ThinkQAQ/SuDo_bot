@@ -1,27 +1,29 @@
+import asyncio
+import atexit
+import datetime
+import json
 import disnake
 from disnake import Event, ui
 from disnake.ext import commands
 from core.any import CogExtension
-import asyncio
-import json
-import atexit
-import datetime
+from util.i18n import L, resolve_locale, t
 
 role_msg_data = {}
 
-with open("json/role_msg.json", "r") as f:
+with open("json/role_msg.json", "r", encoding="utf-8") as f:
     role_msg_data = json.load(f)
 
 
 class Role(CogExtension):
     @staticmethod
     def store_reaction_roles():
-        with open("json/role_msg.json", "w") as file:
-            json.dump(role_msg_data, file, indent=4)
+        with open("json/role_msg.json", "w", encoding="utf-8") as file:
+            json.dump(role_msg_data, file, indent=4, ensure_ascii=False)
 
-    @commands.slash_command(description="設置反應身分組", dm_permission=False)
+    @commands.slash_command(description=L("cmd.set_role.desc"), dm_permission=False)
     @commands.default_member_permissions(administrator=True)
     async def set_role(self, inter):
+        locale = resolve_locale(inter)
         author = inter.author
         channel = inter.channel
         guild = inter.guild
@@ -30,53 +32,62 @@ class Role(CogExtension):
             return m.channel == channel and m.author == author
 
         try:
-            await inter.response.send_message("輸入要設定反應給予身分組的頻道ID")
-            channel_id = await self.bot.wait_for(Event.message, check=check, timeout=60)
-            await inter.followup.send("輸入要設定反應給予身分組的訊息ID")
-            msg_id = await self.bot.wait_for(Event.message, check=check, timeout=60)
-            await inter.followup.send("輸入要設定反應給予身分組的表符(先輸入\\\\再按表符)")
-            emoji = await self.bot.wait_for(Event.message, check=check, timeout=60)
-            await inter.followup.send("輸入要設定反應給予身分組的身分組ID")
-            role_id = await self.bot.wait_for(Event.message, check=check, timeout=60)
+            await inter.response.send_message(t(locale, "reply.set_role.prompt_channel"))
+            channel_msg = await self.bot.wait_for(Event.message, check=check, timeout=60)
+            await inter.followup.send(t(locale, "reply.set_role.prompt_message"))
+            msg_id_msg = await self.bot.wait_for(Event.message, check=check, timeout=60)
+            await inter.followup.send(t(locale, "reply.set_role.prompt_emoji"))
+            emoji_msg = await self.bot.wait_for(Event.message, check=check, timeout=60)
+            await inter.followup.send(t(locale, "reply.set_role.prompt_role"))
+            role_id_msg = await self.bot.wait_for(Event.message, check=check, timeout=60)
         except asyncio.TimeoutError:
-            await inter.followup.send("已超過時間,請重新輸入指令")
+            await inter.followup.send(t(locale, "reply.set_role.timeout"))
             return
-        channel_id = channel_id.content
+
+        channel_id = channel_msg.content.strip()
+        if not channel_id.isdigit():
+            await inter.followup.send(t(locale, "reply.set_role.channel_not_found"))
+            return
         msg_channel = guild.get_channel(int(channel_id))
         if msg_channel is None:
-            await inter.followup.send("找不到頻道,請確認頻道ID是否輸入正確")
+            await inter.followup.send(t(locale, "reply.set_role.channel_not_found"))
             return
-        msg_id = msg_id.content
+
+        msg_id = msg_id_msg.content.strip()
+        if not msg_id.isdigit():
+            await inter.followup.send(t(locale, "reply.set_role.message_not_found"))
+            return
         try:
             await msg_channel.fetch_message(int(msg_id))
         except disnake.NotFound:
-            await inter.followup.send("找不到訊息,請確認訊息ID是否正確")
+            await inter.followup.send(t(locale, "reply.set_role.message_not_found"))
             return
         except disnake.Forbidden:
-            await inter.followup.send("無法取得訊息,請確認機器人是否在該訊息的頻道有權限")
+            await inter.followup.send(t(locale, "reply.set_role.message_forbidden"))
             return
         except disnake.HTTPException:
-            await inter.followup.send("訊息檢索失敗")
+            await inter.followup.send(t(locale, "reply.set_role.message_http_error"))
             return
-        emoji_id = emoji.content.split(":")[2]
-        emoji_id = emoji_id[: -1]
-        emoji_name = emoji.content.split(":")[1]
-        # 以下程式碼會無法使用其他伺服器的表符作為獲得身分組的依據
-        # 但單純做判斷可以使用其他伺服器表符
-        # try:
-        #     await guild.fetch_emoji(emoji_id)
-        # except disnake.NotFound:
-        #     await ctx.send("找不到表符,請再確認表符是否存在於伺服器或為預設表符")
-        #     return
-        # except disnake.HTTPException:
-        #     await ctx.send("表符檢索失敗")
-        #     return
-        role_id = role_id.content
+
+        emoji_parts = emoji_msg.content.strip().split(":")
+        if len(emoji_parts) < 3 or not emoji_parts[2].endswith(">"):
+            await inter.followup.send(t(locale, "reply.set_role.invalid_emoji"))
+            return
+        emoji_id = emoji_parts[2][:-1]
+        emoji_name = emoji_parts[1]
+        if not emoji_id.isdigit() or not emoji_name:
+            await inter.followup.send(t(locale, "reply.set_role.invalid_emoji"))
+            return
+
+        role_id = role_id_msg.content.strip()
+        if not role_id.isdigit():
+            await inter.followup.send(t(locale, "reply.set_role.role_not_found"))
+            return
         role = guild.get_role(int(role_id))
         if role is None:
-            await inter.followup.send("找不到身分組,請確認身分組ID是否正確")
+            await inter.followup.send(t(locale, "reply.set_role.role_not_found"))
             return
-        # record data in global variable and write in json
+
         if str(guild.id) not in role_msg_data:
             role_msg_data[str(guild.id)] = []
         role_msg_data[str(guild.id)].append(
@@ -85,48 +96,64 @@ class Role(CogExtension):
                 "msg_id": msg_id,
                 "emoji_name": emoji_name,
                 "emoji_id": emoji_id,
-                "role_id": role_id
+                "role_id": role_id,
             }
         )
         self.store_reaction_roles()
-        await inter.followup.send("新增成功")
+        await inter.followup.send(t(locale, "common.add_success"))
 
-    @commands.slash_command(description="查詢有哪些反應身分組")
+    @commands.slash_command(description=L("cmd.list_role_msg.desc"))
     async def list_role_msg(self, inter):
+        locale = resolve_locale(inter)
         guild = inter.guild
-        with open("json/role_msg.json", "r") as f:
+        with open("json/role_msg.json", "r", encoding="utf-8") as f:
             data = json.load(f)
-        if str(guild.id) not in data:
-            await inter.response.send_message("目前沒有資料")
+        if guild is None or str(guild.id) not in data or len(data[str(guild.id)]) == 0:
+            await inter.response.send_message(t(locale, "reply.list_role_msg.empty"))
             return
-        data = data[str(guild.id)]
-        max_page = len(data)
+        entries = data[str(guild.id)]
+        max_page = len(entries)
         now_page = 0
-        t = datetime.timezone(datetime.timedelta(hours=8))
-        timestamp = datetime.datetime.now(t)
+        tz = datetime.timezone(datetime.timedelta(hours=8))
+        timestamp = datetime.datetime.now(tz)
 
         def update_embed():
-            nonlocal now_page, max_page, timestamp
-            link = "https://discord.com/channels/" + str(guild.id) + "/" + data[now_page]["msg_channel"] + "/" + \
-                   data[now_page]["msg_id"]
-            emoji = "<:" + data[now_page]["emoji_name"] + ":" + data[now_page]["emoji_id"] + ">"
-            role = "<@&" + data[now_page]["role_id"] + ">"
-            embed = disnake.Embed(title="Role message list",
-                                  description="(" + str(now_page + 1) + "/" + str(max_page) + ")",
-                                  color=0x00bfff)
-            embed.set_author(name=inter.author, icon_url=inter.author.avatar.url)
-            embed.add_field(name="Message link", value=link, inline=True)
-            embed.add_field(name="Emoji", value=emoji, inline=False)
-            embed.add_field(name="Role", value=role, inline=False)
+            link = (
+                "https://discord.com/channels/"
+                + str(guild.id)
+                + "/"
+                + entries[now_page]["msg_channel"]
+                + "/"
+                + entries[now_page]["msg_id"]
+            )
+            emoji = "<:" + entries[now_page]["emoji_name"] + ":" + entries[now_page]["emoji_id"] + ">"
+            role = "<@&" + entries[now_page]["role_id"] + ">"
+            embed = disnake.Embed(
+                title=t(locale, "reply.list_role_msg.title"),
+                description="(" + str(now_page + 1) + "/" + str(max_page) + ")",
+                color=0x00BFFF,
+            )
+            avatar_obj = getattr(inter.author, "display_avatar", None) or getattr(inter.author, "avatar", None)
+            icon_url = getattr(avatar_obj, "url", None)
+            if icon_url:
+                embed.set_author(name=str(inter.author), icon_url=icon_url)
+            else:
+                embed.set_author(name=str(inter.author))
+            embed.add_field(name=t(locale, "reply.list_role_msg.field_link"), value=link, inline=True)
+            embed.add_field(name=t(locale, "reply.list_role_msg.field_emoji"), value=emoji, inline=False)
+            embed.add_field(name=t(locale, "reply.list_role_msg.field_role"), value=role, inline=False)
             embed.set_footer(text="\u200b")
             embed.timestamp = timestamp
             return embed
 
-        previous_btn = ui.Button(label="上一頁", disabled=True)
-        next_btn = ui.Button(label="下一頁", disabled=True if max_page == 1 else False)
+        previous_btn = ui.Button(label=t(locale, "common.pagination.prev"), disabled=True)
+        next_btn = ui.Button(
+            label=t(locale, "common.pagination.next"),
+            disabled=True if max_page == 1 else False,
+        )
 
         async def previous_page(interaction: disnake.Interaction):
-            nonlocal now_page, max_page, view
+            nonlocal now_page
             now_page -= 1
             next_btn.disabled = False
             if now_page == 0:
@@ -134,7 +161,7 @@ class Role(CogExtension):
             await interaction.response.edit_message(embed=update_embed(), view=view)
 
         async def next_page(interaction: disnake.Interaction):
-            nonlocal now_page, max_page, view
+            nonlocal now_page
             now_page += 1
             previous_btn.disabled = False
             if now_page + 1 == max_page:
@@ -152,7 +179,7 @@ class Role(CogExtension):
     async def add_role(self, payload: disnake.RawReactionActionEvent):
         guild_id = str(payload.guild_id)
         data = role_msg_data.get(guild_id)
-        if not (data is None):
+        if data is not None:
             for d in data:
                 if d["msg_channel"] == str(payload.channel_id):
                     if d["msg_id"] == str(payload.message_id):
@@ -165,7 +192,7 @@ class Role(CogExtension):
     async def remove_role(self, payload: disnake.RawReactionActionEvent):
         guild_id = str(payload.guild_id)
         data = role_msg_data.get(guild_id)
-        if not (data is None):
+        if data is not None:
             for d in data:
                 if d["msg_channel"] == str(payload.channel_id):
                     if d["msg_id"] == str(payload.message_id):

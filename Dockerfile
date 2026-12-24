@@ -38,6 +38,7 @@ COPY main.py keep_alive.py ./
 COPY cogs/ ./cogs/
 COPY core/ ./core/
 COPY util/ ./util/
+COPY i18n/ ./i18n/
 COPY scripts/ ./scripts/
 COPY img/ ./img/
 COPY json/ ./json/

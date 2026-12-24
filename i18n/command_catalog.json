@@ -1,0 +1,721 @@
+{
+  "schemaVersion": 1,
+  "defaultLocale": "zh-TW",
+  "supportedLocales": ["zh-TW", "en-US", "en-GB"],
+  "commands": {
+    "helping": {
+      "commandId": "helping",
+      "registeredName": "helping",
+      "category": "general",
+      "cog": "EmbedHelp",
+      "dmPermission": true,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.helping.desc",
+      "options": [],
+      "responseIds": [
+        "reply.helping.title",
+        "reply.helping.desc",
+        "reply.helping.cat.community.name",
+        "reply.helping.cat.community.value",
+        "reply.helping.cat.msg_logs.name",
+        "reply.helping.cat.msg_logs.value",
+        "reply.helping.cat.moderation.name",
+        "reply.helping.cat.moderation.value",
+        "reply.helping.cat.utility.name",
+        "reply.helping.cat.utility.value"
+      ]
+    },
+    "avatar": {
+      "commandId": "avatar",
+      "registeredName": "avatar",
+      "category": "community",
+      "cog": "Member",
+      "dmPermission": true,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.avatar.desc",
+      "options": [
+        {
+          "parameterName": "user",
+          "registeredOptionName": "成員",
+          "nameId": "opt.common.member.name",
+          "descriptionId": "opt.avatar.user.desc"
+        }
+      ],
+      "responseIds": ["reply.avatar.header"]
+    },
+    "set_join_ch": {
+      "commandId": "set_join_ch",
+      "registeredName": "set_join_ch",
+      "category": "community",
+      "cog": "Member",
+      "dmPermission": false,
+      "requiredPermissions": ["administrator"],
+      "descriptionId": "cmd.set_join_ch.desc",
+      "options": [
+        {
+          "parameterName": "channel_id",
+          "registeredOptionName": "頻道id",
+          "nameId": "opt.common.channel_id.name",
+          "descriptionId": "opt.set_join_ch.channel_id.desc"
+        }
+      ],
+      "responseIds": [
+        "reply.set_join_ch.confirm_overwrite",
+        "common.confirm.yes_btn",
+        "common.confirm.no_btn",
+        "common.confirm.accepted",
+        "common.confirm.cancelled",
+        "common.setup_success",
+        "reply.set_join_ch.not_applied_fallback",
+        "store.join.network_error",
+        "store.join.empty_response",
+        "store.join.pending_exists",
+        "store.join.newer_version"
+      ]
+    },
+    "set_remove_ch": {
+      "commandId": "set_remove_ch",
+      "registeredName": "set_remove_ch",
+      "category": "community",
+      "cog": "Member",
+      "dmPermission": false,
+      "requiredPermissions": ["administrator"],
+      "descriptionId": "cmd.set_remove_ch.desc",
+      "options": [
+        {
+          "parameterName": "channel_id",
+          "registeredOptionName": "頻道id",
+          "nameId": "opt.common.channel_id.name",
+          "descriptionId": "opt.set_remove_ch.channel_id.desc"
+        }
+      ],
+      "responseIds": [
+        "reply.set_remove_ch.confirm_overwrite",
+        "common.confirm.yes_btn",
+        "common.confirm.no_btn",
+        "common.confirm.accepted",
+        "common.confirm.cancelled",
+        "common.setup_success",
+        "common.clear_success",
+        "reply.set_remove_ch.not_applied_fallback",
+        "store.remove.network_error",
+        "store.remove.pending_exists"
+      ]
+    },
+    "clear": {
+      "commandId": "clear",
+      "registeredName": "clear",
+      "category": "message_logs",
+      "cog": "MsgManage",
+      "dmPermission": false,
+      "requiredPermissions": ["administrator"],
+      "descriptionId": "cmd.clear.desc",
+      "options": [
+        {
+          "parameterName": "num",
+          "registeredOptionName": "n",
+          "nameId": "opt.clear.num.name",
+          "descriptionId": "opt.clear.num.desc"
+        }
+      ],
+      "responseIds": ["reply.clear.done"]
+    },
+    "set_msg_delete_ch": {
+      "commandId": "set_msg_delete_ch",
+      "registeredName": "set_msg_delete_ch",
+      "category": "message_logs",
+      "cog": "MsgManage",
+      "dmPermission": false,
+      "requiredPermissions": ["administrator"],
+      "descriptionId": "cmd.set_msg_delete_ch.desc",
+      "options": [
+        {
+          "parameterName": "channel_id",
+          "registeredOptionName": "頻道id",
+          "nameId": "opt.common.channel_id.name",
+          "descriptionId": "opt.set_msg_delete_ch.channel_id.desc"
+        }
+      ],
+      "responseIds": [
+        "common.channel_not_found",
+        "reply.set_msg_delete_ch.confirm_overwrite",
+        "common.confirm.yes_btn",
+        "common.confirm.no_btn",
+        "common.confirm.accepted",
+        "common.confirm.cancelled",
+        "common.setup_success",
+        "common.clear_success",
+        "reply.msg_manage.not_applied_fallback",
+        "store.msg_log.network_error",
+        "store.msg_log.empty_response",
+        "store.msg_log.pending_exists",
+        "store.msg_log.newer_version"
+      ]
+    },
+    "set_msg_edit_ch": {
+      "commandId": "set_msg_edit_ch",
+      "registeredName": "set_msg_edit_ch",
+      "category": "message_logs",
+      "cog": "MsgManage",
+      "dmPermission": false,
+      "requiredPermissions": ["administrator"],
+      "descriptionId": "cmd.set_msg_edit_ch.desc",
+      "options": [
+        {
+          "parameterName": "channel_id",
+          "registeredOptionName": "頻道id",
+          "nameId": "opt.common.channel_id.name",
+          "descriptionId": "opt.set_msg_edit_ch.channel_id.desc"
+        }
+      ],
+      "responseIds": [
+        "common.channel_not_found",
+        "reply.set_msg_edit_ch.confirm_overwrite",
+        "common.confirm.yes_btn",
+        "common.confirm.no_btn",
+        "common.confirm.accepted",
+        "common.confirm.cancelled",
+        "common.setup_success",
+        "common.clear_success",
+        "reply.msg_manage.not_applied_fallback",
+        "store.msg_log.network_error",
+        "store.msg_log.empty_response",
+        "store.msg_log.pending_exists",
+        "store.msg_log.newer_version"
+      ]
+    },
+    "set_non_listening_msg_ch": {
+      "commandId": "set_non_listening_msg_ch",
+      "registeredName": "set_non_listening_msg_ch",
+      "category": "message_logs",
+      "cog": "MsgManage",
+      "dmPermission": false,
+      "requiredPermissions": ["administrator"],
+      "descriptionId": "cmd.set_non_listening_msg_ch.desc",
+      "options": [
+        {
+          "parameterName": "channel_id",
+          "registeredOptionName": "頻道id",
+          "nameId": "opt.common.channel_id.name",
+          "descriptionId": "opt.set_non_listening_msg_ch.channel_id.desc"
+        }
+      ],
+      "responseIds": [
+        "common.channel_not_found",
+        "common.setup_success",
+        "reply.msg_manage.not_applied_fallback",
+        "store.msg_log.network_error",
+        "store.msg_log.empty_response",
+        "store.msg_log.pending_exists",
+        "store.msg_log.newer_version"
+      ]
+    },
+    "remove_non_listening_msg_ch": {
+      "commandId": "remove_non_listening_msg_ch",
+      "registeredName": "remove_non_listening_msg_ch",
+      "category": "message_logs",
+      "cog": "MsgManage",
+      "dmPermission": false,
+      "requiredPermissions": ["administrator"],
+      "descriptionId": "cmd.remove_non_listening_msg_ch.desc",
+      "options": [
+        {
+          "parameterName": "channel_id",
+          "registeredOptionName": "頻道id",
+          "nameId": "opt.common.channel_id.name",
+          "descriptionId": "opt.remove_non_listening_msg_ch.channel_id.desc"
+        }
+      ],
+      "responseIds": [
+        "reply.remove_non_listening_msg_ch.not_ignored",
+        "common.remove_success",
+        "reply.msg_manage.not_applied_fallback",
+        "store.msg_log.read_error",
+        "store.msg_log.network_error",
+        "store.msg_log.empty_response",
+        "store.msg_log.pending_exists",
+        "store.msg_log.newer_version"
+      ]
+    },
+    "list_msg_manage_setting": {
+      "commandId": "list_msg_manage_setting",
+      "registeredName": "list_msg_manage_setting",
+      "category": "message_logs",
+      "cog": "MsgManage",
+      "dmPermission": false,
+      "requiredPermissions": ["administrator"],
+      "descriptionId": "cmd.list_msg_manage_setting.desc",
+      "options": [],
+      "responseIds": [
+        "reply.list_msg_manage_setting.empty",
+        "reply.list_msg_manage_setting.title",
+        "reply.list_msg_manage_setting.field_edit",
+        "reply.list_msg_manage_setting.field_delete",
+        "reply.list_msg_manage_setting.field_ignored",
+        "common.none"
+      ]
+    },
+    "set_debug_ch": {
+      "commandId": "set_debug_ch",
+      "registeredName": "set_debug_ch",
+      "category": "owner",
+      "cog": "ErrorHandle",
+      "dmPermission": true,
+      "requiredPermissions": ["bot_owner"],
+      "descriptionId": "cmd.set_debug_ch.desc",
+      "options": [
+        {
+          "parameterName": "guild_id",
+          "registeredOptionName": "伺服器id",
+          "nameId": "opt.common.guild_id.name",
+          "descriptionId": "opt.set_debug_ch.guild_id.desc"
+        },
+        {
+          "parameterName": "channel_id",
+          "registeredOptionName": "頻道id",
+          "nameId": "opt.common.channel_id.name",
+          "descriptionId": "opt.set_debug_ch.channel_id.desc"
+        }
+      ],
+      "responseIds": ["common.guild_not_found", "common.channel_not_found", "common.setup_success"]
+    },
+    "slots": {
+      "commandId": "slots",
+      "registeredName": "slots",
+      "category": "fun",
+      "cog": "Game",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.slots.desc",
+      "options": [
+        {
+          "parameterName": "amount",
+          "registeredOptionName": "金額",
+          "nameId": "opt.common.amount.name",
+          "descriptionId": "opt.slots.amount.desc"
+        },
+        {
+          "parameterName": "mul",
+          "registeredOptionName": "倍率",
+          "nameId": "opt.slots.mul.name",
+          "descriptionId": "opt.slots.mul.desc"
+        }
+      ],
+      "responseIds": [
+        "reply.slots.no_money",
+        "reply.slots.not_enough",
+        "reply.slots.bet_too_high",
+        "reply.slots.spinning",
+        "reply.slots.win",
+        "reply.slots.lose"
+      ]
+    },
+    "a": {
+      "commandId": "a",
+      "registeredName": "a",
+      "category": "fun",
+      "cog": "Image",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.a.desc",
+      "options": [],
+      "responseIds": []
+    },
+    "mute": {
+      "commandId": "mute",
+      "registeredName": "mute",
+      "category": "moderation",
+      "cog": "MemManage",
+      "dmPermission": false,
+      "requiredPermissions": ["moderate_members"],
+      "descriptionId": "cmd.mute.desc",
+      "options": [
+        {
+          "parameterName": "member",
+          "registeredOptionName": "成員",
+          "nameId": "opt.common.member.name",
+          "descriptionId": "opt.mute.member.desc"
+        },
+        {
+          "parameterName": "days",
+          "registeredOptionName": "天",
+          "nameId": "opt.mute.days.name",
+          "descriptionId": "opt.mute.days.desc"
+        },
+        {
+          "parameterName": "hours",
+          "registeredOptionName": "時",
+          "nameId": "opt.mute.hours.name",
+          "descriptionId": "opt.mute.hours.desc"
+        },
+        {
+          "parameterName": "minutes",
+          "registeredOptionName": "分",
+          "nameId": "opt.mute.minutes.name",
+          "descriptionId": "opt.mute.minutes.desc"
+        },
+        {
+          "parameterName": "seconds",
+          "registeredOptionName": "秒",
+          "nameId": "opt.mute.seconds.name",
+          "descriptionId": "opt.mute.seconds.desc"
+        },
+        {
+          "parameterName": "reason",
+          "registeredOptionName": "原因",
+          "nameId": "opt.common.reason.name",
+          "descriptionId": "opt.mute.reason.desc"
+        }
+      ],
+      "responseIds": ["common.no_reason_provided", "reply.mute.no_permission", "reply.mute.success"]
+    },
+    "kick": {
+      "commandId": "kick",
+      "registeredName": "kick",
+      "category": "moderation",
+      "cog": "MemManage",
+      "dmPermission": false,
+      "requiredPermissions": ["kick_members"],
+      "descriptionId": "cmd.kick.desc",
+      "options": [
+        {
+          "parameterName": "member",
+          "registeredOptionName": "成員",
+          "nameId": "opt.common.member.name",
+          "descriptionId": "opt.kick.member.desc"
+        },
+        {
+          "parameterName": "reason",
+          "registeredOptionName": "原因",
+          "nameId": "opt.common.reason.name",
+          "descriptionId": "opt.kick.reason.desc"
+        }
+      ],
+      "responseIds": ["common.no_reason_provided", "reply.kick.no_permission", "reply.kick.success"]
+    },
+    "ban": {
+      "commandId": "ban",
+      "registeredName": "ban",
+      "category": "moderation",
+      "cog": "MemManage",
+      "dmPermission": false,
+      "requiredPermissions": ["ban_members"],
+      "descriptionId": "cmd.ban.desc",
+      "options": [
+        {
+          "parameterName": "member",
+          "registeredOptionName": "成員",
+          "nameId": "opt.common.member.name",
+          "descriptionId": "opt.ban.member.desc"
+        },
+        {
+          "parameterName": "duration",
+          "registeredOptionName": "刪除訊息",
+          "nameId": "opt.ban.duration.name",
+          "descriptionId": "opt.ban.duration.desc"
+        },
+        {
+          "parameterName": "reason",
+          "registeredOptionName": "原因",
+          "nameId": "opt.common.reason.name",
+          "descriptionId": "opt.ban.reason.desc"
+        }
+      ],
+      "responseIds": ["common.no_reason_provided", "reply.ban.no_permission", "reply.ban.success"]
+    },
+    "unban": {
+      "commandId": "unban",
+      "registeredName": "unban",
+      "category": "moderation",
+      "cog": "MemManage",
+      "dmPermission": false,
+      "requiredPermissions": ["ban_members"],
+      "descriptionId": "cmd.unban.desc",
+      "options": [
+        {
+          "parameterName": "user_id",
+          "registeredOptionName": "使用者id",
+          "nameId": "opt.common.user_id.name",
+          "descriptionId": "opt.unban.user_id.desc"
+        },
+        {
+          "parameterName": "reason",
+          "registeredOptionName": "原因",
+          "nameId": "opt.common.reason.name",
+          "descriptionId": "opt.unban.reason.desc"
+        }
+      ],
+      "responseIds": ["common.no_reason_provided", "reply.unban.success", "common.member_not_found"]
+    },
+    "play": {
+      "commandId": "play",
+      "registeredName": "play",
+      "category": "music",
+      "cog": "Music",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.play.desc",
+      "options": [
+        {
+          "parameterName": "query",
+          "registeredOptionName": "yt網址或歌名",
+          "nameId": "opt.play.query.name",
+          "descriptionId": "opt.play.query.desc"
+        }
+      ],
+      "responseIds": [
+        "reply.play.join_voice_first",
+        "reply.play.in_use_elsewhere",
+        "reply.play.now_playing",
+        "reply.play.queued",
+        "reply.play.queue_finished"
+      ]
+    },
+    "money": {
+      "commandId": "money",
+      "registeredName": "money",
+      "category": "economy",
+      "cog": "Money",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.money.desc",
+      "options": [],
+      "responseIds": ["reply.money.title", "reply.money.wallet", "reply.money.bank"]
+    },
+    "market": {
+      "commandId": "market",
+      "registeredName": "market",
+      "category": "economy",
+      "cog": "Money",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.market.desc",
+      "options": [],
+      "responseIds": [
+        "reply.market.title",
+        "choice.buy.item.watch",
+        "choice.buy.item.laptop",
+        "choice.buy.item.pc",
+        "choice.buy.item.ps5",
+        "choice.buy.item.cat"
+      ]
+    },
+    "beg": {
+      "commandId": "beg",
+      "registeredName": "beg",
+      "category": "economy",
+      "cog": "Money",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.beg.desc",
+      "options": [],
+      "responseIds": ["reply.beg.success"]
+    },
+    "withdraw": {
+      "commandId": "withdraw",
+      "registeredName": "withdraw",
+      "category": "economy",
+      "cog": "Money",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.withdraw.desc",
+      "options": [
+        {
+          "parameterName": "amount",
+          "registeredOptionName": "金額",
+          "nameId": "opt.common.amount.name",
+          "descriptionId": "opt.withdraw.amount.desc"
+        }
+      ],
+      "responseIds": ["reply.withdraw.insufficient_bank", "reply.withdraw.success"]
+    },
+    "deposit": {
+      "commandId": "deposit",
+      "registeredName": "deposit",
+      "category": "economy",
+      "cog": "Money",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.deposit.desc",
+      "options": [
+        {
+          "parameterName": "amount",
+          "registeredOptionName": "金額",
+          "nameId": "opt.common.amount.name",
+          "descriptionId": "opt.deposit.amount.desc"
+        }
+      ],
+      "responseIds": ["reply.deposit.insufficient_wallet", "reply.deposit.success"]
+    },
+    "remit": {
+      "commandId": "remit",
+      "registeredName": "remit",
+      "category": "economy",
+      "cog": "Money",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.remit.desc",
+      "options": [
+        {
+          "parameterName": "member",
+          "registeredOptionName": "用戶",
+          "nameId": "opt.common.user.name",
+          "descriptionId": "opt.remit.member.desc"
+        },
+        {
+          "parameterName": "amount",
+          "registeredOptionName": "金額",
+          "nameId": "opt.common.amount.name",
+          "descriptionId": "opt.remit.amount.desc"
+        }
+      ],
+      "responseIds": ["reply.remit.insufficient_bank", "reply.remit.success"]
+    },
+    "bag": {
+      "commandId": "bag",
+      "registeredName": "bag",
+      "category": "economy",
+      "cog": "Money",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.bag.desc",
+      "options": [],
+      "responseIds": ["reply.bag.title", "reply.bag.empty"]
+    },
+    "buy": {
+      "commandId": "buy",
+      "registeredName": "buy",
+      "category": "economy",
+      "cog": "Money",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.buy.desc",
+      "options": [
+        {
+          "parameterName": "item",
+          "registeredOptionName": "商品",
+          "nameId": "opt.buy.item.name",
+          "descriptionId": "opt.buy.item.desc",
+          "choices": [
+            { "value": "Watch", "nameId": "choice.buy.item.watch" },
+            { "value": "Laptop", "nameId": "choice.buy.item.laptop" },
+            { "value": "PC", "nameId": "choice.buy.item.pc" },
+            { "value": "PS5", "nameId": "choice.buy.item.ps5" },
+            { "value": "Cat", "nameId": "choice.buy.item.cat" }
+          ]
+        },
+        {
+          "parameterName": "amount",
+          "registeredOptionName": "數量",
+          "nameId": "opt.buy.amount.name",
+          "descriptionId": "opt.buy.amount.desc"
+        }
+      ],
+      "responseIds": ["reply.buy.insufficient_wallet", "reply.buy.success"]
+    },
+    "set_reminder": {
+      "commandId": "set_reminder",
+      "registeredName": "set_reminder",
+      "category": "reminders",
+      "cog": "Reminder",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.set_reminder.desc",
+      "options": [
+        {
+          "parameterName": "descrip",
+          "registeredOptionName": "提醒事項",
+          "nameId": "opt.set_reminder.descrip.name",
+          "descriptionId": "opt.set_reminder.descrip.desc"
+        },
+        {
+          "parameterName": "t_time",
+          "registeredOptionName": "提醒時間",
+          "nameId": "opt.set_reminder.t_time.name",
+          "descriptionId": "opt.set_reminder.t_time.desc"
+        }
+      ],
+      "responseIds": [
+        "reply.set_reminder.invalid_timestamp",
+        "reply.set_reminder.past_time",
+        "common.setup_success"
+      ]
+    },
+    "list_reminder": {
+      "commandId": "list_reminder",
+      "registeredName": "list_reminder",
+      "category": "reminders",
+      "cog": "Reminder",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.list_reminder.desc",
+      "options": [],
+      "responseIds": [
+        "reply.list_reminder.empty",
+        "reply.list_reminder.title",
+        "reply.list_reminder.count"
+      ]
+    },
+    "remove_reminder": {
+      "commandId": "remove_reminder",
+      "registeredName": "remove_reminder",
+      "category": "reminders",
+      "cog": "Reminder",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.remove_reminder.desc",
+      "options": [
+        {
+          "parameterName": "name",
+          "registeredOptionName": "name",
+          "nameId": "opt.remove_reminder.name.name",
+          "descriptionId": "opt.remove_reminder.name.desc"
+        }
+      ],
+      "responseIds": ["common.delete_success", "reply.remove_reminder.not_found"]
+    },
+    "set_role": {
+      "commandId": "set_role",
+      "registeredName": "set_role",
+      "category": "reaction_roles",
+      "cog": "Role",
+      "dmPermission": false,
+      "requiredPermissions": ["administrator"],
+      "descriptionId": "cmd.set_role.desc",
+      "options": [],
+      "responseIds": [
+        "reply.set_role.prompt_channel",
+        "reply.set_role.prompt_message",
+        "reply.set_role.prompt_emoji",
+        "reply.set_role.prompt_role",
+        "reply.set_role.timeout",
+        "reply.set_role.channel_not_found",
+        "reply.set_role.message_not_found",
+        "reply.set_role.message_forbidden",
+        "reply.set_role.message_http_error",
+        "reply.set_role.invalid_emoji",
+        "reply.set_role.role_not_found",
+        "common.add_success"
+      ]
+    },
+    "list_role_msg": {
+      "commandId": "list_role_msg",
+      "registeredName": "list_role_msg",
+      "category": "reaction_roles",
+      "cog": "Role",
+      "dmPermission": true,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.list_role_msg.desc",
+      "options": [],
+      "responseIds": [
+        "reply.list_role_msg.empty",
+        "reply.list_role_msg.title",
+        "reply.list_role_msg.field_link",
+        "reply.list_role_msg.field_emoji",
+        "reply.list_role_msg.field_role",
+        "common.pagination.prev",
+        "common.pagination.next"
+      ]
+    }
+  }
+}

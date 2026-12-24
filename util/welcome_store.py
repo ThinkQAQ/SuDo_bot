@@ -29,6 +29,7 @@ class JoinChannelUpdateResult:
     applied: bool
     reason: Optional[str]
     config: Optional[GuildWelcomeConfig]
+    reason_key: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ class RemoveChannelUpdateResult:
     applied: bool
     reason: Optional[str]
     config: Optional[GuildWelcomeConfig]
+    reason_key: Optional[str] = None
 
 
 def format_welcome_message(template: str, member_id: int, guild_name: str) -> str:
@@ -364,6 +366,7 @@ class WelcomeStore:
                     applied=False,
                     reason="此次設定未套用：無法連線更新雲端歡迎設定，已保留原生效頻道。",
                     config=self.get_guild_config(key),
+                    reason_key="store.join.network_error",
                 )
 
             if db_row is None:
@@ -371,6 +374,7 @@ class WelcomeStore:
                     applied=False,
                     reason="此次設定未套用：雲端未回傳有效設定結果，已保留原生效頻道。",
                     config=self.get_guild_config(key),
+                    reason_key="store.join.empty_response",
                 )
 
             db_applied_ver = db_row.get("applied_version")
@@ -457,13 +461,16 @@ class WelcomeStore:
 
                 if db_latest_status == "Pending":
                     reject_reason = "此次設定未套用：管理頁目前有待套用的歡迎設定版本，已保留原生效頻道。"
+                    reject_key = "store.join.pending_exists"
                 else:
                     reject_reason = "此次設定未套用：雲端歡迎設定已有較新版本，已保留目前生效頻道，請重新確認後再試。"
+                    reject_key = "store.join.newer_version"
 
                 return JoinChannelUpdateResult(
                     applied=False,
                     reason=reject_reason,
                     config=self._parse_guild_entry(key, self._cache.get(key)),
+                    reason_key=reject_key,
                 )
 
         # Offline / local-JSON-only mode (Supabase not configured)
@@ -517,6 +524,7 @@ class WelcomeStore:
                     applied=False,
                     reason="此次設定未套用：無法連線更新雲端離開通知頻道，已保留原設定。",
                     config=self.get_guild_config(key),
+                    reason_key="store.remove.network_error",
                 )
 
             if isinstance(db_row, dict) and db_row.get("leave_latest_status") == "Pending":
@@ -582,6 +590,7 @@ class WelcomeStore:
                         applied=False,
                         reason="此次設定未套用：管理頁目前有待套用的離開通知設定版本，已保留原離開通知頻道。",
                         config=self._parse_guild_entry(key, self._ensure_local_loaded_unlocked().get(key)),
+                        reason_key="store.remove.pending_exists",
                     )
 
             db_rem_ver = db_row.get("remove_channel_version") if isinstance(db_row, dict) else None

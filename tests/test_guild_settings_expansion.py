@@ -116,14 +116,23 @@ class GuildSettingsExpansionTests(unittest.IsolatedAsyncioTestCase):
             await msg_cog.set_non_listening_msg_ch.callback(msg_cog, inter3, channel_id=1102)
             send3.assert_awaited_once_with("設置成功")
 
-            # Verify `/list_msg_manage_setting` reflects exact configured channels
+            # Verify `/list_msg_manage_setting` reflects exact configured channels (zh-TW default & en-US)
             inter_list, send_list, _ = _make_interaction(guild_a)
             await msg_cog.list_msg_manage_setting.callback(msg_cog, inter_list)
             embed = send_list.await_args.kwargs["embed"]
             fields = {f.name: f.value for f in embed.fields}
-            self.assertEqual(fields["Message edit channel"], "<#1103>")
-            self.assertEqual(fields["Message delete channel"], "<#1104>")
-            self.assertIn("<#1102>", fields["Non-listening channel"])
+            self.assertEqual(fields["訊息編輯紀錄頻道"], "<#1103>")
+            self.assertEqual(fields["訊息刪除紀錄頻道"], "<#1104>")
+            self.assertIn("<#1102>", fields["不記錄訊息頻道"])
+
+            inter_list_en, send_list_en, _ = _make_interaction(guild_a)
+            inter_list_en.locale = "en-US"
+            await msg_cog.list_msg_manage_setting.callback(msg_cog, inter_list_en)
+            embed_en = send_list_en.await_args.kwargs["embed"]
+            fields_en = {f.name: f.value for f in embed_en.fields}
+            self.assertEqual(fields_en["Message edit channel"], "<#1103>")
+            self.assertEqual(fields_en["Message delete channel"], "<#1104>")
+            self.assertIn("<#1102>", fields_en["Non-listening channel"])
 
             # Verify Supabase row has exact same authoritative settings!
             db_msg = sb_client.fetch_message_log_row("1001")
