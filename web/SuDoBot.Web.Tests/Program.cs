@@ -129,6 +129,25 @@ internal sealed class FakeDiscordPermissionService(FakeDiscordPermissionState st
 
         return Task.FromResult(new ChannelValidationResult(true, null));
     }
+
+    public Task<ChannelValidationResult> ValidateGuildTextChannelBelongsToGuildAsync(
+        string guildId,
+        string channelId,
+        CancellationToken ct = default)
+    {
+        if (!state.InstalledGuilds.TryGetValue(guildId, out var g))
+        {
+            return Task.FromResult(new ChannelValidationResult(false, "找不到目標伺服器"));
+        }
+
+        var ch = g.Channels.FirstOrDefault(c => c.Id == channelId);
+        if (ch is null)
+        {
+            return Task.FromResult(new ChannelValidationResult(false, $"頻道 ID {channelId} 不屬於此伺服器或不存在。"));
+        }
+
+        return Task.FromResult(new ChannelValidationResult(true, null));
+    }
 }
 
 internal sealed class TestHeaderAuthHandler(
@@ -299,6 +318,7 @@ internal sealed class PortalTestSuite
         await RunTestAsync("Regression_InterleavedWrite_PreservesPendingVersion_And_UpdatesRemoveChannel", TestInterleavedWritePreservesPendingAndRemoveChannelAsync);
         await RunTestAsync("WelcomeReadRecovery_SbSecretAuth_DependencyFailure_EmptyState_And_Redaction", TestWelcomeReadRecoveryAndSbSecretAuthAsync);
         await RunTestAsync("ErpLayout_Roles_Navigation_UnsavedPrompt_And_FailureStates", TestErpLayoutWorkspacesAndInteractionsAsync);
+        await RunTestAsync("GuildSettingsExpansion_LeaveAndMessageLogs_Permissions_States_SupabaseRestart_And_FrontendRace", TestGuildSettingsExpansionLeaveAndMessageLogsAsync);
 
         Console.WriteLine($"Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -2774,10 +2794,617 @@ internal sealed class PortalTestSuite
             $"ERP workspace test failed (exit={proc.ExitCode}): {stderr} {stdout}");
     }
 
+    private async Task TestGuildSettingsExpansionLeaveAndMessageLogsAsync()
+    {
+        await using var h = await TestServerHarness.StartAsync();
+        await SeedTwoGuildsAsync(h);
+
+        const string ownerOnlyUser = "900000000000000001";
+        const string adminA = "810000000000000001";
+        const string adminDualGuild = "810000000000000002";
+        const string generalUser = "820000000000000001";
+        h.Perms.UserManagedGuilds[adminA] = ["1001"];
+        h.Perms.UserManagedGuilds[adminDualGuild] = ["1001", "2002"];
+
+        // 1. Verify grouped ERP sidebar structure & tab routing (?tab=message-logs)
+        string msgLogPageHtml;
+        string csrfA;
+        using (var rPage = new HttpRequestMessage(HttpMethod.Get, "/?mode=server&tab=message-logs"))
+        {
+            rPage.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var resp = await h.Client.SendAsync(rPage);
+            msgLogPageHtml = await resp.Content.ReadAsStringAsync();
+            Assert(resp.StatusCode == HttpStatusCode.OK, "Server message-logs tab renders 200");
+            Assert(msgLogPageHtml.Contains("工作區", StringComparison.Ordinal) &&
+                   msgLogPageHtml.Contains("社群設定", StringComparison.Ordinal) &&
+                   msgLogPageHtml.Contains("管理工具", StringComparison.Ordinal),
+                "Server sidebar renders grouped menu labels");
+            Assert(msgLogPageHtml.Contains("歡迎與離開", StringComparison.Ordinal) &&
+                   msgLogPageHtml.Contains("訊息紀錄", StringComparison.Ordinal) &&
+                   msgLogPageHtml.Contains("nav-server-message-logs", StringComparison.Ordinal),
+                "Server sidebar renders 歡迎與離開 and 訊息紀錄 items");
+            Assert(!msgLogPageHtml.Contains("反應身分組", StringComparison.Ordinal) &&
+                   !msgLogPageHtml.Contains("排程提醒", StringComparison.Ordinal) &&
+                   !msgLogPageHtml.Contains("成員管理", StringComparison.Ordinal),
+                "Batch 1 must NOT show unimplemented placeholder sidebar items");
+            var m = Regex.Match(msgLogPageHtml, """<meta\s+name="csrf-token"\s+content="([^"]+)"\s*/>""");
+            Assert(m.Success, "CSRF token present on message-logs HTML");
+            csrfA = WebUtility.HtmlDecode(m.Groups[1].Value);
+        }
+
+        // 2. Four-role & cross-server authorization checks on /leave and /message-logs
+        foreach (var path in new[] { "/api/guilds/1001/leave", "/api/guilds/1001/message-logs" })
+        {
+            // (a) Unauthenticated -> 401
+            Assert((await h.Client.GetAsync(path)).StatusCode == HttpStatusCode.Unauthorized, $"Unauthenticated GET {path} -> 401");
+
+            // (b) General user -> 403
+            using var rGen = new HttpRequestMessage(HttpMethod.Get, path);
+            rGen.Headers.Add(TestHeaderAuthHandler.UserIdHeader, generalUser);
+            Assert((await h.Client.SendAsync(rGen)).StatusCode == HttpStatusCode.Forbidden, $"General user GET {path} -> 403");
+
+            // (c) Bot Owner without guild admin -> 403
+            using var rOwn = new HttpRequestMessage(HttpMethod.Get, path);
+            rOwn.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerOnlyUser);
+            Assert((await h.Client.SendAsync(rOwn)).StatusCode == HttpStatusCode.Forbidden, $"Owner-only user GET {path} -> 403");
+        }
+
+        // (d) Cross-server rejection: Admin A (manages 1001) denied on Guild B (2002) for both GET and PUT
+        foreach (var path in new[] { "/api/guilds/2002/leave", "/api/guilds/2002/message-logs" })
+        {
+            using var rCrossGet = new HttpRequestMessage(HttpMethod.Get, path);
+            rCrossGet.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            Assert((await h.Client.SendAsync(rCrossGet)).StatusCode == HttpStatusCode.Forbidden, $"Cross-guild GET {path} -> 403");
+
+            using var rCrossPut = new HttpRequestMessage(HttpMethod.Put, path);
+            rCrossPut.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            rCrossPut.Headers.Add("RequestVerificationToken", csrfA);
+            rCrossPut.Content = JsonContent.Create(new { enabled = true, channelId = "2201", editChannelId = "2201", deleteChannelId = "", ignoredChannelIds = Array.Empty<string>() });
+            Assert((await h.Client.SendAsync(rCrossPut)).StatusCode == HttpStatusCode.Forbidden, $"Cross-guild PUT {path} -> 403");
+        }
+
+        // (e) Dual-qualification user (Owner + Guild A admin): allowed on Guild A (1001), denied on Guild B (2002)
+        h.Perms.UserManagedGuilds[ownerOnlyUser] = ["1001"];
+        using (var rDualOk = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/message-logs"))
+        {
+            rDualOk.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerOnlyUser);
+            Assert((await h.Client.SendAsync(rDualOk)).StatusCode == HttpStatusCode.OK, "Dual-role owner+adminA allowed on Guild A message-logs");
+        }
+        using (var rDualDeny = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/2002/message-logs"))
+        {
+            rDualDeny.Headers.Add(TestHeaderAuthHandler.UserIdHeader, ownerOnlyUser);
+            Assert((await h.Client.SendAsync(rDualDeny)).StatusCode == HttpStatusCode.Forbidden, "Dual-role owner+adminA denied on Guild B message-logs");
+        }
+        h.Perms.UserManagedGuilds.Remove(ownerOnlyUser);
+
+        // 3. Channel ownership & send-permission validation
+        //    - Leave channel cannot use readonly channel 1103 or Guild B's channel 2201
+        using (var putLeaveReadonly = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/leave"))
+        {
+            putLeaveReadonly.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putLeaveReadonly.Headers.Add("RequestVerificationToken", csrfA);
+            putLeaveReadonly.Content = JsonContent.Create(new SaveLeaveSettingRequest { Enabled = true, ChannelId = "1103" });
+            Assert((await h.Client.SendAsync(putLeaveReadonly)).StatusCode == HttpStatusCode.BadRequest, "Readonly channel 1103 rejected as leave destination");
+        }
+        using (var putLeaveForeign = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/leave"))
+        {
+            putLeaveForeign.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putLeaveForeign.Headers.Add("RequestVerificationToken", csrfA);
+            putLeaveForeign.Content = JsonContent.Create(new SaveLeaveSettingRequest { Enabled = true, ChannelId = "2201" });
+            Assert((await h.Client.SendAsync(putLeaveForeign)).StatusCode == HttpStatusCode.BadRequest, "Foreign channel 2201 rejected as leave destination");
+        }
+
+        //    - Message logs: destination channel must be sendable (1103 rejected), ignored list rejects foreign channel 2201,
+        //      but ignored list ALLOWS Guild A's readonly text channel 1103!
+        using (var putMsgReadonlyDest = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/message-logs"))
+        {
+            putMsgReadonlyDest.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putMsgReadonlyDest.Headers.Add("RequestVerificationToken", csrfA);
+            putMsgReadonlyDest.Content = JsonContent.Create(new SaveMessageLogSettingRequest
+            {
+                EditChannelId = "1103",
+                DeleteChannelId = "",
+                IgnoredChannelIds = []
+            });
+            Assert((await h.Client.SendAsync(putMsgReadonlyDest)).StatusCode == HttpStatusCode.BadRequest, "Readonly channel 1103 rejected as edit log destination");
+        }
+        using (var putMsgForeignIgnored = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/message-logs"))
+        {
+            putMsgForeignIgnored.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putMsgForeignIgnored.Headers.Add("RequestVerificationToken", csrfA);
+            putMsgForeignIgnored.Content = JsonContent.Create(new SaveMessageLogSettingRequest
+            {
+                EditChannelId = "1101",
+                DeleteChannelId = "1102",
+                IgnoredChannelIds = ["2201"]
+            });
+            Assert((await h.Client.SendAsync(putMsgForeignIgnored)).StatusCode == HttpStatusCode.BadRequest, "Foreign channel 2201 rejected in ignored list");
+        }
+
+        // 4. Full Leave Notification lifecycle: Empty -> Pending -> Bot ACK Applied -> Failure rollback -> Disable -> Applied
+        using (var getInitLeave = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/leave"))
+        {
+            getInitLeave.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var initLeave = await (await h.Client.SendAsync(getInitLeave)).Content.ReadFromJsonAsync<GuildLeaveViewDto>();
+            Assert(initLeave!.CurrentStatusText == "尚未設定" && initLeave.AppliedConfig is null, "Initial leave state is 尚未設定");
+        }
+
+        using (var putLeave1 = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/leave"))
+        {
+            putLeave1.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putLeave1.Headers.Add("RequestVerificationToken", csrfA);
+            putLeave1.Content = JsonContent.Create(new SaveLeaveSettingRequest { Enabled = true, ChannelId = "1102" });
+            var resp = await h.Client.SendAsync(putLeave1);
+            Assert(resp.StatusCode == HttpStatusCode.OK, "Valid leave setting saved as Pending");
+            var view = await resp.Content.ReadFromJsonAsync<GuildLeaveViewDto>();
+            Assert(view!.CurrentStatusText == "等待套用" && view.LatestAttempt?.Version == 1, "Leave v1 is 等待套用");
+            Assert(view.AppliedConfig is null, "Leave AppliedConfig stays null until Bot ACK");
+        }
+
+        // Bot sync receives PendingLeaveDirectives; Bot ACKs success -> Applied!
+        using (var syncLeave = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/sync"))
+        {
+            syncLeave.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            syncLeave.Content = JsonContent.Create(new BotSyncRequest
+            {
+                IsConnected = true,
+                Guilds = [new BotGuildSnapshot { Id = "1001", Name = "Alpha Server", Channels = h.Perms.InstalledGuilds["1001"].Channels }]
+            });
+            var syncBody = await (await h.Client.SendAsync(syncLeave)).Content.ReadFromJsonAsync<BotSyncResponse>();
+            Assert(syncBody!.PendingLeaveDirectives.Count == 1 && syncBody.PendingLeaveDirectives[0].ChannelId == "1102", "Bot sync receives pending leave directive v1");
+        }
+        using (var ackLeave1 = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/ack"))
+        {
+            ackLeave1.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            ackLeave1.Content = JsonContent.Create(new BotAckRequest { Kind = "leave", GuildId = "1001", Version = 1, Success = true });
+            Assert((await h.Client.SendAsync(ackLeave1)).StatusCode == HttpStatusCode.OK, "Bot ACK leave v1 accepted");
+        }
+
+        // Failed v2 leave attempt keeps v1 (#general 1102) active; then v3 disables leave notification!
+        using (var putLeave2 = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/leave"))
+        {
+            putLeave2.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putLeave2.Headers.Add("RequestVerificationToken", csrfA);
+            putLeave2.Content = JsonContent.Create(new SaveLeaveSettingRequest { Enabled = true, ChannelId = "1101" });
+            Assert((await h.Client.SendAsync(putLeave2)).StatusCode == HttpStatusCode.OK, "Leave v2 saved");
+        }
+        using (var ackLeave2Fail = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/ack"))
+        {
+            ackLeave2Fail.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            ackLeave2Fail.Content = JsonContent.Create(new BotAckRequest { Kind = "leave", GuildId = "1001", Version = 2, Success = false, Reason = "頻道已被刪除" });
+            await h.Client.SendAsync(ackLeave2Fail);
+        }
+        using (var checkLeaveFail = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/leave"))
+        {
+            checkLeaveFail.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var lv = await (await h.Client.SendAsync(checkLeaveFail)).Content.ReadFromJsonAsync<GuildLeaveViewDto>();
+            Assert(lv!.CurrentStatusText == "套用失敗" && lv.AppliedConfig?.ChannelId == "1102", "Failed leave v2 preserves active v1 channel 1102");
+        }
+        using (var putLeave3Disable = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/leave"))
+        {
+            putLeave3Disable.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putLeave3Disable.Headers.Add("RequestVerificationToken", csrfA);
+            putLeave3Disable.Content = JsonContent.Create(new SaveLeaveSettingRequest { Enabled = false, ChannelId = "" });
+            Assert((await h.Client.SendAsync(putLeave3Disable)).StatusCode == HttpStatusCode.OK, "Leave v3 disable saved");
+        }
+        using (var ackLeave3 = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/ack"))
+        {
+            ackLeave3.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            ackLeave3.Content = JsonContent.Create(new BotAckRequest { Kind = "leave", GuildId = "1001", Version = 3, Success = true });
+            await h.Client.SendAsync(ackLeave3);
+        }
+        using (var checkLeaveDisabled = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/leave"))
+        {
+            checkLeaveDisabled.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var lv = await (await h.Client.SendAsync(checkLeaveDisabled)).Content.ReadFromJsonAsync<GuildLeaveViewDto>();
+            Assert(lv!.CurrentStatusText == "已套用" && lv.AppliedConfig?.Enabled == false && lv.AppliedConfig.ChannelId == "", "Leave v3 disable is Applied");
+        }
+
+        // 5. Full Message Logs lifecycle: Save edit=1101, delete=1102, ignored=[1103] -> Pending -> Bot sync -> Bot ACK -> Applied
+        using (var putMsg1 = new HttpRequestMessage(HttpMethod.Put, "/api/guilds/1001/message-logs"))
+        {
+            putMsg1.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            putMsg1.Headers.Add("RequestVerificationToken", csrfA);
+            putMsg1.Content = JsonContent.Create(new SaveMessageLogSettingRequest
+            {
+                EditChannelId = "1101",
+                DeleteChannelId = "1102",
+                IgnoredChannelIds = ["1103", "1103"]
+            });
+            var resp = await h.Client.SendAsync(putMsg1);
+            Assert(resp.StatusCode == HttpStatusCode.OK, "Valid message-log config (including readonly 1103 in ignored list) saved");
+            var mv = await resp.Content.ReadFromJsonAsync<GuildMessageLogViewDto>();
+            Assert(mv!.CurrentStatusText == "等待套用" && mv.LatestAttempt?.Version == 1, "Message log v1 is 等待套用");
+            Assert(mv.LatestAttempt?.IgnoredChannelIds.SequenceEqual(["1103"]) == true, "Duplicate ignored channel IDs deduplicated");
+        }
+        using (var syncMsg = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/sync"))
+        {
+            syncMsg.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            syncMsg.Content = JsonContent.Create(new BotSyncRequest
+            {
+                IsConnected = true,
+                Guilds = [new BotGuildSnapshot { Id = "1001", Name = "Alpha Server", Channels = h.Perms.InstalledGuilds["1001"].Channels }]
+            });
+            var syncBody = await (await h.Client.SendAsync(syncMsg)).Content.ReadFromJsonAsync<BotSyncResponse>();
+            Assert(syncBody!.PendingMessageLogDirectives.Count == 1 && syncBody.PendingMessageLogDirectives[0].EditChannelId == "1101", "Bot sync receives pending message-log directive v1");
+        }
+        using (var ackMsg1 = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/ack"))
+        {
+            ackMsg1.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            ackMsg1.Content = JsonContent.Create(new BotAckRequest { Kind = "message_logs", GuildId = "1001", Version = 1, Success = true });
+            Assert((await h.Client.SendAsync(ackMsg1)).StatusCode == HttpStatusCode.OK, "Bot ACK message_logs v1 accepted");
+        }
+        using (var getMsgApplied = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/message-logs"))
+        {
+            getMsgApplied.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var mv = await (await h.Client.SendAsync(getMsgApplied)).Content.ReadFromJsonAsync<GuildMessageLogViewDto>();
+            Assert(mv!.CurrentStatusText == "已套用" &&
+                   mv.AppliedConfig?.EditChannelId == "1101" &&
+                   mv.AppliedConfig.DeleteChannelId == "1102" &&
+                   mv.AppliedConfig.IgnoredChannelIds.SequenceEqual(["1103"]),
+                "Message log v1 is Applied with edit=1101, delete=1102, ignored=[1103]");
+        }
+
+        // 6. Supabase Dual-Lifecycle Restart Retention for Leave & Message Logs (with opaque sb_secret_ key!)
+        var fakePostgRest = new InMemoryPostgRestHandler { ExpectedApiKey = "sb_secret_dddddddddddd" };
+        var httpFactory = new SingleClientFactory(new HttpClient(fakePostgRest));
+        var supabaseOpts = Options.Create(new SupabaseOptions
+        {
+            Url = "https://supabase.test",
+            ServiceRoleKey = "sb_secret_dddddddddddd"
+        });
+        var runtimeOpts = Options.Create(new PortalRuntimeOptions { MaxFailureRecords = 50 });
+        var time = new FakeTimeProvider();
+
+        var store1 = new PortalStateStore(
+            new SupabaseWelcomePersistenceBackend(httpFactory, supabaseOpts),
+            runtimeOpts,
+            time,
+            LoggerFactory.Create(_ => { }).CreateLogger<PortalStateStore>());
+
+        await store1.SavePendingLeaveAsync("1001", "Alpha", new SaveLeaveSettingRequest { Enabled = true, ChannelId = "1102" }, adminA);
+        Assert(await store1.ProcessBotAckAsync(new BotAckRequest { Kind = "leave", GuildId = "1001", Version = 1, Success = true }), "Supabase leave v1 ACKed");
+
+        await store1.SavePendingMessageLogAsync("1001", "Alpha", new SaveMessageLogSettingRequest
+        {
+            EditChannelId = "1101",
+            DeleteChannelId = "1102",
+            IgnoredChannelIds = ["1103"]
+        }, adminA);
+        Assert(await store1.ProcessBotAckAsync(new BotAckRequest { Kind = "message_logs", GuildId = "1001", Version = 1, Success = true }), "Supabase msglog v1 ACKed");
+
+        // Simulate Portal restart -> brand-new backend2 + store2 reading from Supabase
+        var store2 = new PortalStateStore(
+            new SupabaseWelcomePersistenceBackend(httpFactory, supabaseOpts),
+            runtimeOpts,
+            time,
+            LoggerFactory.Create(_ => { }).CreateLogger<PortalStateStore>());
+
+        var recoveredLeave = await store2.GetGuildLeaveViewAsync("1001", "Alpha");
+        Assert(recoveredLeave.CurrentStatusText == "已套用" && recoveredLeave.AppliedConfig?.ChannelId == "1102", "Leave setting survives Portal restart in Supabase");
+
+        var recoveredMsg = await store2.GetGuildMessageLogViewAsync("1001", "Alpha");
+        Assert(recoveredMsg.CurrentStatusText == "已套用" &&
+               recoveredMsg.AppliedConfig?.EditChannelId == "1101" &&
+               recoveredMsg.AppliedConfig.DeleteChannelId == "1102" &&
+               recoveredMsg.AppliedConfig.IgnoredChannelIds.SequenceEqual(["1103"]),
+            "Message log setting survives Portal restart in Supabase");
+
+        var untouchedB = await store2.GetGuildMessageLogViewAsync("2002", "Beta");
+        Assert(untouchedB.CurrentStatusText == "尚未設定" && untouchedB.AppliedConfig is null, "Guild B remains isolated and unconfigured after Guild A changes");
+
+        // Verify stale/unconfirmed Bot versions reported on `/internal/bot/sync` NEVER overwrite Supabase
+        // AND `BotSyncResponse` returns complete `AuthoritativeLeave` & `AuthoritativeMessageLogs` (including `HasAppliedConfig=false` for unconfigured Guild B)
+        var syncConvergence = await store2.ProcessBotSyncAsync(new BotSyncRequest
+        {
+            IsConnected = true,
+            BotTag = "SuDo_bot#0001",
+            Guilds =
+            [
+                new BotGuildSnapshot
+                {
+                    Id = "1001",
+                    Name = "Alpha",
+                    Channels = h.Perms.InstalledGuilds["1001"].Channels,
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = false,
+                        RemoveChannelId = "1101",
+                        LeaveAppliedVersion = 99
+                    },
+                    ActiveMessageLog = new InitialMessageLogSeed
+                    {
+                        EditChannelId = "1102",
+                        DeleteChannelId = "1101",
+                        IgnoredChannelIds = [],
+                        AppliedVersion = 99
+                    }
+                },
+                new BotGuildSnapshot
+                {
+                    Id = "2002",
+                    Name = "Beta",
+                    Channels = h.Perms.InstalledGuilds["2002"].Channels,
+                    ActiveWelcome = new InitialWelcomeSeed
+                    {
+                        Enabled = false,
+                        RemoveChannelId = "2201",
+                        LeaveAppliedVersion = 50
+                    },
+                    ActiveMessageLog = new InitialMessageLogSeed
+                    {
+                        EditChannelId = "2201",
+                        AppliedVersion = 50
+                    }
+                }
+            ]
+        });
+
+        var authLeaveA = syncConvergence.AuthoritativeLeave.Single(x => x.GuildId == "1001");
+        Assert(authLeaveA.HasAppliedConfig && authLeaveA.Version == 1 && authLeaveA.ChannelId == "1102",
+            "AuthoritativeLeave for Guild A must preserve DB v1 (1102) and reject unconfirmed Bot v99");
+        var authLeaveB = syncConvergence.AuthoritativeLeave.Single(x => x.GuildId == "2002");
+        Assert(!authLeaveB.HasAppliedConfig && authLeaveB.Version == 0 && authLeaveB.ChannelId == "",
+            "AuthoritativeLeave for unconfigured Guild B must report HasAppliedConfig=false so Bot clears any stale local cache");
+
+        var authMsgA = syncConvergence.AuthoritativeMessageLogs.Single(x => x.GuildId == "1001");
+        Assert(authMsgA.HasAppliedConfig && authMsgA.Version == 1 && authMsgA.EditChannelId == "1101" && authMsgA.DeleteChannelId == "1102",
+            "AuthoritativeMessageLogs for Guild A must preserve DB v1 (1101/1102) and reject unconfirmed Bot v99");
+        var authMsgB = syncConvergence.AuthoritativeMessageLogs.Single(x => x.GuildId == "2002");
+        Assert(!authMsgB.HasAppliedConfig && authMsgB.Version == 0 && authMsgB.EditChannelId == "",
+            "AuthoritativeMessageLogs for unconfigured Guild B must report HasAppliedConfig=false");
+
+        // Also verify Portal UI view DTOs keep showing DB v1 destinations while v2 is Pending or superseded,
+        // and reject superseded ACK (`updated == false`) without changing AppliedConfig
+        await store2.SavePendingLeaveAsync("1001", "Alpha", new SaveLeaveSettingRequest { Enabled = true, ChannelId = "1101" }, adminA);
+        await store2.SavePendingMessageLogAsync("1001", "Alpha", new SaveMessageLogSettingRequest { EditChannelId = "1102", DeleteChannelId = "1101", IgnoredChannelIds = [] }, adminA);
+        var pendingLeaveView = await store2.GetGuildLeaveViewAsync("1001", "Alpha");
+        var pendingMsgView = await store2.GetGuildMessageLogViewAsync("1001", "Alpha");
+        Assert(pendingLeaveView.CurrentStatusText == "等待套用" && pendingLeaveView.AppliedConfig?.ChannelId == "1102",
+            "While Leave v2 is Pending (before DB accepts ACK), Portal view still displays Applied v1 channel 1102");
+        Assert(pendingMsgView.CurrentStatusText == "等待套用" && pendingMsgView.AppliedConfig?.EditChannelId == "1101" && pendingMsgView.AppliedConfig.DeleteChannelId == "1102",
+            "While MessageLog v2 is Pending (before DB accepts ACK), Portal view still displays Applied v1 channels 1101/1102");
+
+        // Supersede v2 with v3 before ACK(v2) arrives -> ProcessBotAckAsync(v2) must return false and keep Applied v1!
+        await store2.SavePendingLeaveAsync("1001", "Alpha", new SaveLeaveSettingRequest { Enabled = true, ChannelId = "1101" }, adminA);
+        await store2.SavePendingMessageLogAsync("1001", "Alpha", new SaveMessageLogSettingRequest { EditChannelId = "1102", DeleteChannelId = "1101", IgnoredChannelIds = [] }, adminA);
+        Assert(!await store2.ProcessBotAckAsync(new BotAckRequest { Kind = "leave", GuildId = "1001", Version = 2, Success = true }),
+            "Superseded Leave v2 ACK must be rejected by DB (return false)");
+        Assert(!await store2.ProcessBotAckAsync(new BotAckRequest { Kind = "message_logs", GuildId = "1001", Version = 2, Success = true }),
+            "Superseded MessageLog v2 ACK must be rejected by DB (return false)");
+        Assert((await store2.GetGuildLeaveViewAsync("1001", "Alpha")).AppliedConfig?.ChannelId == "1102",
+            "After superseded Leave v2 ACK is rejected, Portal view AppliedConfig remains 1102");
+        Assert((await store2.GetGuildMessageLogViewAsync("1001", "Alpha")).AppliedConfig?.EditChannelId == "1101",
+            "After superseded MessageLog v2 ACK is rejected, Portal view AppliedConfig remains 1101");
+
+        // 7. Frontend JS race test: Select A -> rapidly switch to B while A's /message-logs is still in flight ->
+        //    A arrives LAST -> UI and PUT /api/guilds/2002/message-logs MUST strictly correspond to Guild B!
+        var scriptMatch = Regex.Match(msgLogPageHtml, "<script>([\\s\\S]*?)</script>", RegexOptions.IgnoreCase);
+        Assert(scriptMatch.Success, "Server script extracted for Batch 1 race test");
+
+        var csrfDual = await h.FetchCsrfTokenAsync(adminDualGuild);
+        var jsRace = $$"""
+            const csrfToken = {{JsonSerializer.Serialize(csrfDual)}};
+            const elements = new Map();
+            class MockEl {
+              constructor(tag, id = '') {
+                this.tagName = tag.toUpperCase();
+                this.id = id;
+                this.className = '';
+                this.textContent = '';
+                this._innerHTML = '';
+                this._value = '';
+                this.disabled = false;
+                this.checked = false;
+                this.style = {};
+                this.children = [];
+                this._attrs = new Map();
+                this._listeners = new Map();
+                this.classList = {
+                  add: (...c) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); c.forEach(x => s.add(x)); this.className = [...s].join(' '); },
+                  remove: (...c) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); c.forEach(x => s.delete(x)); this.className = [...s].join(' '); },
+                  toggle: (c, f) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); const w = f === undefined ? !s.has(c) : !!f; if (w) s.add(c); else s.delete(c); this.className = [...s].join(' '); return w; },
+                  contains: (c) => this.className.split(/\s+/).filter(Boolean).includes(c)
+                };
+              }
+              get innerHTML() { return this._innerHTML; }
+              set innerHTML(v) { this._innerHTML = String(v); if (v === '') { this.children = []; if (this.tagName === 'SELECT') this._value = ''; } }
+              get value() { return this._value; }
+              set value(v) { this._value = String(v ?? ''); }
+              focus() {}
+              appendChild(ch) { this.children.push(ch); if (this.tagName === 'SELECT' && this.children.length === 1 && this._value === '') this._value = ch.value; return ch; }
+              setAttribute(k, v) { this._attrs.set(k, String(v)); }
+              getAttribute(k) { return this._attrs.get(k) ?? null; }
+              removeAttribute(k) { this._attrs.delete(k); }
+              addEventListener(t, fn) { if (!this._listeners.has(t)) this._listeners.set(t, []); this._listeners.get(t).push(fn); }
+              async dispatchAsync(t) { for (const fn of (this._listeners.get(t) || [])) await fn({ type: t, preventDefault() {} }); }
+            }
+            const ids = [
+              ['main-content', 'main'], ['erp-sidebar', 'aside'], ['sidebar-backdrop', 'div'], ['sidebar-toggle-btn', 'button'],
+              ['theme-toggle-btn', 'button'], ['theme-toggle-icon', 'span'], ['theme-toggle-label', 'span'],
+              ['guild-select', 'select'], ['topbar-active-guild', 'span'], ['sidebar-guild-indicator', 'div'],
+              ['server-breadcrumb-current', 'span'], ['summary-guild-name', 'div'], ['summary-guild-id', 'span'],
+              ['server-conn-banner', 'div'], ['server-conn-text', 'span'], ['summary-next-step', 'p'],
+              ['unsaved-indicator', 'span'], ['server-empty-guide', 'section'], ['guild-settings-panel', 'section'],
+              ['panel-guild-title', 'h1'], ['apply-status-badge', 'span'], ['apply-version-label', 'dd'],
+              ['applied-version-val', 'dd'], ['applied-channel-val', 'dd'], ['ui-alert', 'div'], ['failure-box', 'div'],
+              ['overview-applied-text', 'p'], ['overview-leave-text', 'p'], ['overview-latest-text', 'p'],
+              ['overview-bot-badge', 'span'], ['overview-channel-stats', 'p'], ['overview-msglog-summary', 'p'],
+              ['applied-summary-text', 'span'], ['enabled-true', 'input'], ['enabled-false', 'input'],
+              ['welcome-fields', 'div'], ['channel-select', 'select'], ['welcome-message', 'textarea'],
+              ['msg-char-count', 'span'], ['welcome-form', 'form'], ['save-welcome-btn', 'button'], ['reload-guild-btn', 'button'],
+              ['overview-reload-btn', 'button'], ['goto-welcome-btn', 'button'], ['goto-msglogs-btn', 'button'],
+              ['leave-form', 'form'], ['leave-enabled-true', 'input'], ['leave-enabled-false', 'input'],
+              ['leave-fields', 'div'], ['leave-channel-select', 'select'], ['save-leave-btn', 'button'], ['reload-leave-btn', 'button'],
+              ['leave-alert', 'div'], ['leave-failure-box', 'div'], ['leave-status-badge', 'span'],
+              ['leave-applied-version-val', 'dd'], ['leave-applied-channel-val', 'dd'], ['leave-version-label', 'dd'],
+              ['leave-applied-summary-text', 'span'], ['leave-next-step', 'p'],
+              ['msglog-form', 'form'], ['msglog-edit-channel-select', 'select'], ['msglog-delete-channel-select', 'select'],
+              ['msglog-ignored-list', 'div'], ['msglog-ignored-count', 'span'], ['msglog-clear-ignored-btn', 'button'],
+              ['save-msglog-btn', 'button'], ['reload-msglog-btn', 'button'], ['msglog-alert', 'div'], ['msglog-failure-box', 'div'],
+              ['msglog-status-badge', 'span'], ['msglog-applied-version-val', 'dd'], ['msglog-applied-edit-val', 'dd'],
+              ['msglog-applied-delete-val', 'dd'], ['msglog-applied-ignored-count-val', 'dd'], ['msglog-version-label', 'dd'],
+              ['msglog-applied-ignored-text', 'span'], ['msglog-next-step', 'p'],
+              ['nav-server-overview', 'a'], ['nav-server-welcome', 'a'], ['nav-server-message-logs', 'a'],
+              ['server-tab-overview', 'div'], ['server-tab-welcome', 'div'], ['server-tab-message-logs', 'div'],
+              ['unsaved-confirm-modal', 'div'], ['cancel-switch-btn', 'button'], ['confirm-switch-btn', 'button']
+            ];
+            for (const [id, tag] of ids) elements.set(id, new MockEl(tag, id));
+            elements.get('main-content').setAttribute('data-initial-tab', 'message-logs');
+            elements.get('unsaved-confirm-modal').className = 'modal-backdrop hidden';
+            const optA = new MockEl('option'); optA.value = '1001'; optA.setAttribute('data-guild-name', 'Alpha Server');
+            const optB = new MockEl('option'); optB.value = '2002'; optB.setAttribute('data-guild-name', 'Beta Server');
+            elements.get('guild-select').appendChild(optA);
+            elements.get('guild-select').appendChild(optB);
+
+            const meta = new MockEl('meta'); meta.setAttribute('content', csrfToken);
+            globalThis.document = {
+              documentElement: new MockEl('html'),
+              getElementById: (id) => elements.get(id) ?? null,
+              querySelector: (s) => s === 'meta[name="csrf-token"]' ? meta : null,
+              createElement: (t) => new MockEl(t)
+            };
+            globalThis.localStorage = { getItem: () => 'light', setItem() {} };
+            globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+            const realSetInterval = globalThis.setInterval;
+            globalThis.setInterval = (fn, ms) => { const t = realSetInterval(fn, ms); if (t?.unref) t.unref(); return t; };
+
+            let resolveLateMsgA;
+            const gateMsgA = new Promise(r => { resolveLateMsgA = r; });
+            const putLog = [];
+            let failNextMsgLogB = true;
+
+            globalThis.fetch = async (url, init = {}) => {
+              const u = String(url);
+              if ((init.method || 'GET') === 'PUT') {
+                const parsed = JSON.parse(init.body);
+                putLog.push({ url: u, body: parsed });
+                return {
+                  ok: true, status: 200,
+                  async json() {
+                    return {
+                      guildId: '2002', guildName: 'Beta Server', currentStatusText: '等待套用',
+                      sendableChannels: [{ id: '2201', name: 'lobby' }],
+                      allTextChannels: [{ id: '2201', name: 'lobby' }],
+                      appliedConfig: { version: 1, editChannelId: '2201', editChannelName: 'lobby', deleteChannelId: '', deleteChannelName: '', ignoredChannelIds: [], ignoredChannels: [], updatedAtDisplay: 'prev' },
+                      latestAttempt: { version: 2, editChannelId: parsed.editChannelId, deleteChannelId: parsed.deleteChannelId, ignoredChannelIds: parsed.ignoredChannelIds, status: 'Pending', statusText: '等待套用', updatedAtDisplay: 'now' }
+                    };
+                  }
+                };
+              }
+              if (u.endsWith('/1001/welcome')) {
+                return { ok: true, status: 200, async json() { return { guildId: '1001', guildName: 'Alpha Server', currentStatusText: '已套用', sendableChannels: [{ id: '1101', name: 'welcome' }], allTextChannels: [{ id: '1101', name: 'welcome' }] }; } };
+              }
+              if (u.endsWith('/2002/welcome')) {
+                return { ok: true, status: 200, async json() { return { guildId: '2002', guildName: 'Beta Server', currentStatusText: '已套用', sendableChannels: [{ id: '2201', name: 'lobby' }], allTextChannels: [{ id: '2201', name: 'lobby' }] }; } };
+              }
+              if (u.endsWith('/1001/message-logs')) {
+                await gateMsgA;
+                return {
+                  ok: true, status: 200,
+                  async json() {
+                    return {
+                      guildId: '1001', guildName: 'Alpha Server', currentStatusText: '已套用',
+                      sendableChannels: [{ id: '1101', name: 'welcome' }],
+                      allTextChannels: [{ id: '1101', name: 'welcome' }],
+                      appliedConfig: { version: 1, editChannelId: '1101', editChannelName: 'welcome', deleteChannelId: '', deleteChannelName: '', ignoredChannelIds: [], ignoredChannels: [], updatedAtDisplay: 'now' }
+                    };
+                  }
+                };
+              }
+              if (u.endsWith('/2002/message-logs')) {
+                if (failNextMsgLogB) {
+                  failNextMsgLogB = false;
+                  return { ok: false, status: 503, async json() { return { error: '暫時無法讀取訊息紀錄設定', traceId: 'T-1' }; } };
+                }
+                return {
+                  ok: true, status: 200,
+                  async json() {
+                    return {
+                      guildId: '2002', guildName: 'Beta Server', currentStatusText: '尚未設定',
+                      sendableChannels: [{ id: '2201', name: 'lobby' }],
+                      allTextChannels: [{ id: '2201', name: 'lobby' }],
+                      appliedConfig: null, latestAttempt: null
+                    };
+                  }
+                };
+              }
+              throw new Error('Unexpected fetch: ' + u);
+            };
+
+            function assert(c, m) { if (!c) { console.error('BATCH1_JS_FAIL: ' + m); process.exit(1); } }
+            async function flush() { for (let i = 0; i < 10; i++) await new Promise(r => setTimeout(r, 5)); }
+
+            (function () {
+              {{scriptMatch.Groups[1].Value}}
+            })();
+
+            // Select A (1001) -> message-logs request blocks -> rapidly switch to B (2002)
+            elements.get('guild-select').value = '1001';
+            await elements.get('guild-select').dispatchAsync('change');
+            assert(elements.get('save-msglog-btn').disabled === true, 'Save msglog disabled while loading A');
+
+            elements.get('guild-select').value = '2002';
+            await elements.get('guild-select').dispatchAsync('change');
+            await flush();
+
+            // First read on B simulated 503 -> must show 讀取失敗 & keep Save disabled!
+            assert(elements.get('msglog-status-badge').textContent === '讀取失敗', 'HTTP 503 on message-logs shows 讀取失敗');
+            assert(elements.get('save-msglog-btn').disabled === true, 'Save msglog remains disabled on read failure');
+
+            // Click Reload on message-logs -> recovers B cleanly
+            await elements.get('reload-msglog-btn').dispatchAsync('click');
+            await flush();
+            assert(elements.get('msglog-status-badge').textContent === '尚未設定', 'Reload recovers Guild B empty state');
+            assert(elements.get('save-msglog-btn').disabled === false, 'Save msglog enabled after B loads');
+
+            // Late response from A arrives LAST -> must NOT overwrite B!
+            resolveLateMsgA();
+            await flush();
+            assert(elements.get('msglog-status-badge').textContent === '尚未設定', 'Late Guild A response ignored for Guild B');
+
+            // Edit Guild B message logs (select 2201 + check ignored checkbox) -> triggers unsaved prompt on server switch!
+            elements.get('msglog-edit-channel-select').value = '2201';
+            await elements.get('msglog-edit-channel-select').dispatchAsync('change');
+            const firstCb = elements.get('msglog-ignored-list').children[0]._checkbox;
+            firstCb.checked = true;
+            await firstCb.dispatchAsync('change');
+            assert(!elements.get('unsaved-indicator').classList.contains('hidden'), 'Dirty message-log form shows unsaved badge');
+
+            // Submit Save -> must send PUT to /api/guilds/2002/message-logs!
+            await elements.get('msglog-form').dispatchAsync('submit');
+            await flush();
+            assert(putLog.length === 1 && putLog[0].url === '/api/guilds/2002/message-logs', 'PUT sent to Guild B 2002');
+            assert(putLog[0].body.editChannelId === '2201' && putLog[0].body.ignoredChannelIds[0] === '2201', 'PUT payload matches Guild B selections');
+            assert(elements.get('msglog-status-badge').textContent === '等待套用', 'After save shows 等待套用');
+            assert(elements.get('msglog-applied-edit-val').textContent.includes('2201'), 'Portal UI displays active AppliedConfig destination channel while new version is 等待套用');
+
+            console.log('BATCH1_GUILD_SETTINGS_OK');
+            process.exit(0);
+            """;
+
+        var psiRace = new ProcessStartInfo("node", "--input-type=module -")
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        using var procRace = Process.Start(psiRace)!;
+        await procRace.StandardInput.WriteAsync(jsRace);
+        procRace.StandardInput.Close();
+        var outRace = await procRace.StandardOutput.ReadToEndAsync();
+        var errRace = await procRace.StandardError.ReadToEndAsync();
+        await procRace.WaitForExitAsync();
+        Assert(procRace.ExitCode == 0 && outRace.Contains("BATCH1_GUILD_SETTINGS_OK", StringComparison.Ordinal),
+            $"Batch 1 JS test failed (exit={procRace.ExitCode}): {errRace} {outRace}");
+    }
+
     private sealed class InMemoryPostgRestHandler : HttpMessageHandler
     {
         private readonly object _gate = new();
         private readonly Dictionary<string, MutableRow> _welcomeRows = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, MutableMsgLogRow> _msgLogRows = new(StringComparer.Ordinal);
         private readonly List<JsonElement> _failureRows = [];
 
         public int RawWelcomeTableUpsertCount { get; private set; }
@@ -2802,6 +3429,40 @@ internal sealed class PortalTestSuite
             public bool? LatestEnabled { get; set; }
             public string? LatestChannelId { get; set; }
             public string? LatestWelcomeMessage { get; set; }
+            public string? LatestStatus { get; set; }
+            public string? LatestFailureReason { get; set; }
+            public DateTimeOffset? LatestUpdatedAt { get; set; }
+            public string? LatestUpdatedBy { get; set; }
+            public long LeaveNextVersion { get; set; } = 1;
+            public long? LeaveAppliedVersion { get; set; }
+            public bool? LeaveAppliedEnabled { get; set; }
+            public string? LeaveAppliedChannelId { get; set; }
+            public DateTimeOffset? LeaveAppliedUpdatedAt { get; set; }
+            public string? LeaveAppliedUpdatedBy { get; set; }
+            public long? LeaveLatestVersion { get; set; }
+            public bool? LeaveLatestEnabled { get; set; }
+            public string? LeaveLatestChannelId { get; set; }
+            public string? LeaveLatestStatus { get; set; }
+            public string? LeaveLatestFailureReason { get; set; }
+            public DateTimeOffset? LeaveLatestUpdatedAt { get; set; }
+            public string? LeaveLatestUpdatedBy { get; set; }
+            public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+        }
+
+        private sealed class MutableMsgLogRow
+        {
+            public string GuildId { get; set; } = string.Empty;
+            public long NextVersion { get; set; } = 1;
+            public long? AppliedVersion { get; set; }
+            public string AppliedEditChannelId { get; set; } = string.Empty;
+            public string AppliedDeleteChannelId { get; set; } = string.Empty;
+            public List<string> AppliedIgnoredChannelIds { get; set; } = [];
+            public DateTimeOffset? AppliedUpdatedAt { get; set; }
+            public string? AppliedUpdatedBy { get; set; }
+            public long? LatestVersion { get; set; }
+            public string? LatestEditChannelId { get; set; }
+            public string? LatestDeleteChannelId { get; set; }
+            public List<string>? LatestIgnoredChannelIds { get; set; }
             public string? LatestStatus { get; set; }
             public string? LatestFailureReason { get; set; }
             public DateTimeOffset? LatestUpdatedAt { get; set; }
@@ -2883,6 +3544,22 @@ internal sealed class PortalTestSuite
                 }
             }
 
+            if (path == "/rest/v1/guild_message_log_settings" && request.Method == HttpMethod.Get)
+            {
+                lock (_gate)
+                {
+                    var m = Regex.Match(uri.Query, @"guild_id=eq\.([^&]+)");
+                    if (m.Success)
+                    {
+                        var gid = Uri.UnescapeDataString(m.Groups[1].Value);
+                        var arr = _msgLogRows.TryGetValue(gid, out var row) ? new[] { row } : [];
+                        return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(arr, SnakeOpts));
+                    }
+
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(_msgLogRows.Values.ToArray(), SnakeOpts));
+                }
+            }
+
             if (path.StartsWith("/rest/v1/rpc/", StringComparison.Ordinal) && request.Method == HttpMethod.Post)
             {
                 var fn = path["/rest/v1/rpc/".Length..];
@@ -2929,8 +3606,18 @@ internal sealed class PortalTestSuite
             {
                 if (!_welcomeRows.TryGetValue(gid, out var r))
                 {
-                    r = new MutableRow { GuildId = gid, NextVersion = 1, UpdatedAt = now };
+                    r = new MutableRow { GuildId = gid, NextVersion = 1, LeaveNextVersion = 1, UpdatedAt = now };
                     _welcomeRows[gid] = r;
+                }
+                return r;
+            }
+
+            MutableMsgLogRow EnsureMsgRow(string gid)
+            {
+                if (!_msgLogRows.TryGetValue(gid, out var r))
+                {
+                    r = new MutableMsgLogRow { GuildId = gid, NextVersion = 1, UpdatedAt = now };
+                    _msgLogRows[gid] = r;
                 }
                 return r;
             }
@@ -2942,10 +3629,191 @@ internal sealed class PortalTestSuite
                     var gid = args.GetProperty("p_guild_id").GetString()!;
                     var rem = (args.GetProperty("p_remove_channel_id").GetString() ?? string.Empty).Trim();
                     var row = EnsureRow(gid);
+                    if (row.LeaveLatestStatus == "Pending")
+                    {
+                        return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
+                    }
+                    var lver = Math.Max(row.LeaveNextVersion, Math.Max((row.LeaveLatestVersion ?? 0L) + 1, (row.LeaveAppliedVersion ?? 0L) + 1));
+                    var enabled = !string.IsNullOrEmpty(rem);
                     row.MemberRemoveChannel = rem;
                     row.RemoveChannelVersion += 1;
+                    row.LeaveNextVersion = lver + 1;
+                    row.LeaveAppliedVersion = lver;
+                    row.LeaveAppliedEnabled = enabled;
+                    row.LeaveAppliedChannelId = rem;
+                    row.LeaveAppliedUpdatedAt = now;
+                    row.LeaveAppliedUpdatedBy = "discord-slash";
+                    row.LeaveLatestVersion = lver;
+                    row.LeaveLatestEnabled = enabled;
+                    row.LeaveLatestChannelId = rem;
+                    row.LeaveLatestStatus = "Applied";
+                    row.LeaveLatestFailureReason = null;
+                    row.LeaveLatestUpdatedAt = now;
+                    row.LeaveLatestUpdatedBy = "discord-slash";
                     row.UpdatedAt = now;
                     return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
+                }
+
+                case "save_pending_leave_setting":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    var enabled = args.GetProperty("p_enabled").GetBoolean();
+                    var ch = enabled ? (args.GetProperty("p_channel_id").GetString() ?? string.Empty).Trim() : string.Empty;
+                    var by = args.GetProperty("p_updated_by").GetString() ?? string.Empty;
+
+                    var row = EnsureRow(gid);
+                    var ver = Math.Max(row.LeaveNextVersion, Math.Max((row.LeaveLatestVersion ?? 0L) + 1, (row.LeaveAppliedVersion ?? 0L) + 1));
+                    row.LeaveNextVersion = ver + 1;
+                    row.LeaveLatestVersion = ver;
+                    row.LeaveLatestEnabled = enabled;
+                    row.LeaveLatestChannelId = ch;
+                    row.LeaveLatestStatus = "Pending";
+                    row.LeaveLatestFailureReason = null;
+                    row.LeaveLatestUpdatedAt = now;
+                    row.LeaveLatestUpdatedBy = by;
+                    row.UpdatedAt = now;
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
+                }
+
+                case "ack_leave_setting_version":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    var ver = args.GetProperty("p_version").GetInt64();
+                    var ok = args.GetProperty("p_success").GetBoolean();
+                    var reason = args.TryGetProperty("p_reason", out var rp) && rp.ValueKind == JsonValueKind.String
+                        ? rp.GetString()
+                        : null;
+
+                    if (!_welcomeRows.TryGetValue(gid, out var row) ||
+                        row.LeaveLatestVersion != ver ||
+                        row.LeaveLatestStatus != "Pending")
+                    {
+                        return JsonResponse(HttpStatusCode.OK, "false");
+                    }
+
+                    if (ok)
+                    {
+                        var activeCh = (row.LeaveLatestEnabled ?? false) ? (row.LeaveLatestChannelId ?? string.Empty) : string.Empty;
+                        row.LeaveLatestStatus = "Applied";
+                        row.LeaveLatestFailureReason = null;
+                        row.LeaveLatestUpdatedAt = now;
+                        row.LeaveAppliedVersion = row.LeaveLatestVersion;
+                        row.LeaveAppliedEnabled = row.LeaveLatestEnabled ?? false;
+                        row.LeaveAppliedChannelId = activeCh;
+                        row.LeaveAppliedUpdatedAt = now;
+                        row.LeaveAppliedUpdatedBy = row.LeaveLatestUpdatedBy;
+                        row.MemberRemoveChannel = activeCh;
+                        row.RemoveChannelVersion += 1;
+                        row.UpdatedAt = now;
+                    }
+                    else
+                    {
+                        row.LeaveLatestStatus = "Failed";
+                        row.LeaveLatestFailureReason = string.IsNullOrWhiteSpace(reason) ? "Bot 套用離開通知設定時回報未知錯誤" : reason.Trim();
+                        row.LeaveLatestUpdatedAt = now;
+                        row.UpdatedAt = now;
+                    }
+
+                    return JsonResponse(HttpStatusCode.OK, "true");
+                }
+
+                case "seed_guild_message_log_if_absent":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    var editCh = (args.GetProperty("p_edit_channel_id").GetString() ?? string.Empty).Trim();
+                    var delCh = (args.GetProperty("p_delete_channel_id").GetString() ?? string.Empty).Trim();
+                    var ign = args.TryGetProperty("p_ignored_channel_ids", out var ip) && ip.ValueKind == JsonValueKind.Array
+                        ? ChannelListNormalizer.Normalize(ip.EnumerateArray().Select(e => e.GetString() ?? string.Empty))
+                        : [];
+                    var ver = Math.Max(1L, args.TryGetProperty("p_version", out var vp) && vp.ValueKind == JsonValueKind.Number ? vp.GetInt64() : 1L);
+                    var by = args.TryGetProperty("p_updated_by", out var bp) && bp.ValueKind == JsonValueKind.String ? (bp.GetString() ?? "bot-seed") : "bot-seed";
+
+                    var row = EnsureMsgRow(gid);
+                    if (row.AppliedVersion is null && row.LatestVersion is null)
+                    {
+                        row.NextVersion = Math.Max(row.NextVersion, ver + 1);
+                        row.AppliedVersion = ver;
+                        row.AppliedEditChannelId = editCh;
+                        row.AppliedDeleteChannelId = delCh;
+                        row.AppliedIgnoredChannelIds = ign;
+                        row.AppliedUpdatedAt = now;
+                        row.AppliedUpdatedBy = by;
+                        row.LatestVersion = ver;
+                        row.LatestEditChannelId = editCh;
+                        row.LatestDeleteChannelId = delCh;
+                        row.LatestIgnoredChannelIds = [..ign];
+                        row.LatestStatus = "Applied";
+                        row.LatestFailureReason = null;
+                        row.LatestUpdatedAt = now;
+                        row.LatestUpdatedBy = by;
+                        row.UpdatedAt = now;
+                    }
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
+                }
+
+                case "save_pending_message_log_setting":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    var editCh = (args.GetProperty("p_edit_channel_id").GetString() ?? string.Empty).Trim();
+                    var delCh = (args.GetProperty("p_delete_channel_id").GetString() ?? string.Empty).Trim();
+                    var ign = args.TryGetProperty("p_ignored_channel_ids", out var ip) && ip.ValueKind == JsonValueKind.Array
+                        ? ChannelListNormalizer.Normalize(ip.EnumerateArray().Select(e => e.GetString() ?? string.Empty))
+                        : [];
+                    var by = args.GetProperty("p_updated_by").GetString() ?? string.Empty;
+
+                    var row = EnsureMsgRow(gid);
+                    var ver = Math.Max(row.NextVersion, Math.Max((row.LatestVersion ?? 0L) + 1, (row.AppliedVersion ?? 0L) + 1));
+                    row.NextVersion = ver + 1;
+                    row.LatestVersion = ver;
+                    row.LatestEditChannelId = editCh;
+                    row.LatestDeleteChannelId = delCh;
+                    row.LatestIgnoredChannelIds = ign;
+                    row.LatestStatus = "Pending";
+                    row.LatestFailureReason = null;
+                    row.LatestUpdatedAt = now;
+                    row.LatestUpdatedBy = by;
+                    row.UpdatedAt = now;
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
+                }
+
+                case "ack_message_log_setting_version":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    var ver = args.GetProperty("p_version").GetInt64();
+                    var ok = args.GetProperty("p_success").GetBoolean();
+                    var reason = args.TryGetProperty("p_reason", out var rp) && rp.ValueKind == JsonValueKind.String
+                        ? rp.GetString()
+                        : null;
+
+                    if (!_msgLogRows.TryGetValue(gid, out var row) ||
+                        row.LatestVersion != ver ||
+                        row.LatestStatus != "Pending")
+                    {
+                        return JsonResponse(HttpStatusCode.OK, "false");
+                    }
+
+                    if (ok)
+                    {
+                        row.LatestStatus = "Applied";
+                        row.LatestFailureReason = null;
+                        row.LatestUpdatedAt = now;
+                        row.AppliedVersion = row.LatestVersion;
+                        row.AppliedEditChannelId = row.LatestEditChannelId ?? string.Empty;
+                        row.AppliedDeleteChannelId = row.LatestDeleteChannelId ?? string.Empty;
+                        row.AppliedIgnoredChannelIds = ChannelListNormalizer.Normalize(row.LatestIgnoredChannelIds);
+                        row.AppliedUpdatedAt = now;
+                        row.AppliedUpdatedBy = row.LatestUpdatedBy;
+                        row.UpdatedAt = now;
+                    }
+                    else
+                    {
+                        row.LatestStatus = "Failed";
+                        row.LatestFailureReason = string.IsNullOrWhiteSpace(reason) ? "Bot 套用訊息紀錄設定時回報未知錯誤" : reason.Trim();
+                        row.LatestUpdatedAt = now;
+                        row.UpdatedAt = now;
+                    }
+
+                    return JsonResponse(HttpStatusCode.OK, "true");
                 }
 
                 case "save_pending_welcome_setting":
