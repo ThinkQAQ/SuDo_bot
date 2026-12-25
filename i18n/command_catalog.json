@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "defaultLocale": "zh-TW",
-  "supportedLocales": ["zh-TW", "en-US", "en-GB"],
+  "supportedLocales": ["zh-TW", "en-US", "en-GB", "ja"],
   "commands": {
     "helping": {
       "commandId": "helping",

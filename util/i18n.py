@@ -9,6 +9,7 @@ _log = logging.getLogger(__name__)
 
 DEFAULT_LOCALE = "zh-TW"
 ENGLISH_LOCALE = "en-US"
+JAPANESE_LOCALE = "ja"
 SAFE_FALLBACK_TEXT = "系統訊息暫時無法顯示，請稍後再試。"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -25,7 +26,7 @@ class _SafeFormatDict(dict):
 class I18nManager:
     """
     Shared translation & Discord native localization manager.
-    - Supports Traditional Chinese (`zh-TW`) and English (`en-US` / `en-GB`).
+    - Supports Traditional Chinese (`zh-TW`), English (`en-US` / `en-GB`), and Japanese (`ja`).
     - Falls back cleanly to `zh-TW` on unsupported locales or missing keys without
       ever exposing raw translation keys or raising formatting exceptions.
     - Separates command identifiers (`command_catalog.json`) from translation keys
@@ -131,6 +132,8 @@ class I18nManager:
             return DEFAULT_LOCALE
         if lowered == "en" or lowered.startswith("en-"):
             return ENGLISH_LOCALE
+        if lowered == "ja" or lowered.startswith("ja-"):
+            return JAPANESE_LOCALE
         return DEFAULT_LOCALE
 
     def translate(
@@ -173,6 +176,7 @@ class I18nManager:
     def get_discord_localizations(self, key: str) -> Dict[str, str]:
         zh_bundle = self._bundles.get(DEFAULT_LOCALE, {})
         en_bundle = self._bundles.get(ENGLISH_LOCALE, {})
+        ja_bundle = self._bundles.get(JAPANESE_LOCALE, {})
 
         zh_val = zh_bundle.get(key)
         if not zh_val:
@@ -180,10 +184,12 @@ class I18nManager:
             zh_val = SAFE_FALLBACK_TEXT
 
         en_val = en_bundle.get(key) or zh_val
+        ja_val = ja_bundle.get(key) or zh_val
         return {
             "zh-TW": zh_val,
             "en-US": en_val,
             "en-GB": en_val,
+            "ja": ja_val,
         }
 
     def localized(self, key: str, *, default: Optional[str] = None) -> Localized:
