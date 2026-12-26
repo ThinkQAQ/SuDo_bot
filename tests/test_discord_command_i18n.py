@@ -239,6 +239,7 @@ class DiscordCommandI18nTests(unittest.IsolatedAsyncioTestCase):
 
                     registered_names = {cmd.name for cmd in bot.slash_commands}
                     self.assertEqual(registered_names, expected_31)
+                    seen_cmd_names_by_locale = {loc: set() for loc in ("zh-TW", "en-US", "en-GB", "ja")}
 
                     for cmd in bot.slash_commands:
                         cmd.body.localize(bot.i18n)
@@ -246,6 +247,27 @@ class DiscordCommandI18nTests(unittest.IsolatedAsyncioTestCase):
                         meta = catalog_cmds[cmd.name]
 
                         self.assertEqual(payload["name"], meta["registeredName"])
+                        cmd_name_locs = payload.get("name_localizations") or {}
+                        for loc_code in ("zh-TW", "en-US", "en-GB", "ja"):
+                            self.assertIn(loc_code, cmd_name_locs, f"Missing {loc_code} name on {cmd.name}")
+                            loc_cmd_name = cmd_name_locs[loc_code]
+                            self.assertTrue(
+                                _DISCORD_OPT_NAME_RE.match(loc_cmd_name)
+                                and all(
+                                    ch in ("-", "_") or unicodedata.category(ch)[0] in ("L", "N")
+                                    for ch in loc_cmd_name
+                                )
+                                and not any("A" <= ch <= "Z" for ch in loc_cmd_name)
+                                and " " not in loc_cmd_name,
+                                f"Invalid Discord command name '{loc_cmd_name}' ({loc_code}) on {cmd.name}",
+                            )
+                            self.assertNotIn(
+                                loc_cmd_name,
+                                seen_cmd_names_by_locale[loc_code],
+                                f"Duplicate localized command name '{loc_cmd_name}' in {loc_code}",
+                            )
+                            seen_cmd_names_by_locale[loc_code].add(loc_cmd_name)
+
                         self.assertTrue(1 <= len(payload["description"]) <= 100, f"Invalid desc len on {cmd.name}")
                         desc_locs = payload.get("description_localizations") or {}
                         for loc_code in ("zh-TW", "en-US", "en-GB", "ja"):
@@ -297,6 +319,9 @@ class DiscordCommandI18nTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNotNone(zh_display)
                         self.assertIsNotNone(en_display)
                         self.assertIsNotNone(ja_display)
+                        self.assertEqual(zh_display["displayName"], cmd_name_locs["zh-TW"])
+                        self.assertEqual(en_display["displayName"], cmd_name_locs["en-US"])
+                        self.assertEqual(ja_display["displayName"], cmd_name_locs["ja"])
                         self.assertEqual(zh_display["description"], desc_locs["zh-TW"])
                         self.assertEqual(en_display["description"], desc_locs["en-US"])
                         self.assertEqual(ja_display["description"], desc_locs["ja"])
@@ -306,6 +331,9 @@ class DiscordCommandI18nTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIn(resp_id, get_i18n().get_bundle("zh-TW"))
                             self.assertIn(resp_id, get_i18n().get_bundle("en-US"))
                             self.assertIn(resp_id, get_i18n().get_bundle("ja"))
+
+                    for loc_code in ("zh-TW", "en-US", "en-GB", "ja"):
+                        self.assertEqual(len(seen_cmd_names_by_locale[loc_code]), 31)
             finally:
                 os.chdir(repo_root)
                 set_welcome_store(None)
@@ -663,6 +691,68 @@ class DiscordCommandI18nTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     irole_ja.response.send_message.await_args.kwargs["embed"].title, "リアクションロール一覧"
                 )
+            finally:
+                os.chdir(repo_root)
+
+    async def test_reminder_time_check_retains_undelivered_on_cache_miss_and_removes_only_after_delivery(self):
+        repo_root = os.path.abspath(os.getcwd())
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_json_dir = os.path.join(tmp_dir, "json")
+            os.makedirs(tmp_json_dir, exist_ok=True)
+            with open(os.path.join(tmp_json_dir, "reminder.json"), "w", encoding="utf-8") as f:
+                json.dump([], f)
+
+            os.chdir(tmp_dir)
+            try:
+                import cogs.reminder as reminder_mod
+
+                due_ts = str(int(time.time()) - 5)
+                due_item = ["Deploy review", due_ts, 1101, 5001]
+                reminder_mod.qu.clear()
+                reminder_mod.qu.append(due_item)
+                reminder_mod.Reminder.store_timer_data()
+
+                delivered_payloads = []
+                target_channel = SimpleNamespace(
+                    id=1101,
+                    send=AsyncMock(side_effect=lambda **kw: delivered_payloads.append(kw)),
+                )
+                cached_channels = {}
+                bot = SimpleNamespace(get_channel=lambda cid: cached_channels.get(cid))
+                rem_cog = reminder_mod.Reminder(bot)
+                try:
+                    # 1. Channel cache miss (`get_channel` returns None): reminder MUST remain in `qu` & `reminder.json`
+                    await rem_cog.time_check.coro(rem_cog)
+                    self.assertEqual(len(delivered_payloads), 0)
+                    self.assertEqual(reminder_mod.qu, [due_item])
+                    persisted_after_miss = json.loads(Path("json/reminder.json").read_text(encoding="utf-8"))
+                    self.assertEqual(persisted_after_miss, [due_item])
+
+                    # 2. Channel cached, but `send` fails transiently: reminder MUST STILL remain
+                    failing_channel = SimpleNamespace(
+                        id=1101,
+                        send=AsyncMock(side_effect=RuntimeError("Transient Discord HTTP error")),
+                    )
+                    cached_channels[1101] = failing_channel
+                    await rem_cog.time_check.coro(rem_cog)
+                    self.assertEqual(reminder_mod.qu, [due_item])
+                    persisted_after_send_err = json.loads(Path("json/reminder.json").read_text(encoding="utf-8"))
+                    self.assertEqual(persisted_after_send_err, [due_item])
+
+                    # 3. Channel cached and `send` succeeds: reminder is delivered AND removed from `qu` & `reminder.json`
+                    cached_channels[1101] = target_channel
+                    await rem_cog.time_check.coro(rem_cog)
+                    self.assertEqual(len(delivered_payloads), 1)
+                    self.assertEqual(delivered_payloads[0]["content"], "<@5001>")
+                    self.assertEqual(delivered_payloads[0]["embed"].title, "SuDo Reminder")
+                    self.assertEqual(delivered_payloads[0]["embed"].fields[0].value, "Deploy review")
+                    self.assertEqual(reminder_mod.qu, [])
+                    persisted_after_delivery = json.loads(Path("json/reminder.json").read_text(encoding="utf-8"))
+                    self.assertEqual(persisted_after_delivery, [])
+                finally:
+                    reminder_mod.qu.clear()
+                    if rem_cog.time_check.is_running():
+                        rem_cog.time_check.cancel()
             finally:
                 os.chdir(repo_root)
 

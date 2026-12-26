@@ -39,7 +39,11 @@ class MsgManage(CogExtension):
         if message.author == self.bot.user:
             return
 
-    @commands.slash_command(description=L("cmd.clear.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.clear.name", default="clear"),
+        description=L("cmd.clear.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
     async def clear(
         self,
@@ -83,7 +87,11 @@ class MsgManage(CogExtension):
             return t(locale, result.reason_key)
         return result.reason or t(locale, "reply.msg_manage.not_applied_fallback")
 
-    @commands.slash_command(description=L("cmd.set_msg_delete_ch.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.set_msg_delete_ch.name", default="set_msg_delete_ch"),
+        description=L("cmd.set_msg_delete_ch.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
     async def set_msg_delete_ch(
         self,
@@ -143,7 +151,11 @@ class MsgManage(CogExtension):
         reply = self._format_store_result(locale, result, "common.setup_success")
         await self._send_reply(inter, reply, deferred=deferred)
 
-    @commands.slash_command(description=L("cmd.set_msg_edit_ch.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.set_msg_edit_ch.name", default="set_msg_edit_ch"),
+        description=L("cmd.set_msg_edit_ch.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
     async def set_msg_edit_ch(
         self,
@@ -203,7 +215,11 @@ class MsgManage(CogExtension):
         reply = self._format_store_result(locale, result, "common.setup_success")
         await self._send_reply(inter, reply, deferred=deferred)
 
-    @commands.slash_command(description=L("cmd.set_non_listening_msg_ch.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.set_non_listening_msg_ch.name", default="set_non_listening_msg_ch"),
+        description=L("cmd.set_non_listening_msg_ch.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
     async def set_non_listening_msg_ch(
         self,
@@ -230,7 +246,11 @@ class MsgManage(CogExtension):
         reply = self._format_store_result(locale, result, "common.setup_success")
         await self._send_reply(inter, reply, deferred=deferred)
 
-    @commands.slash_command(description=L("cmd.remove_non_listening_msg_ch.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.remove_non_listening_msg_ch.name", default="remove_non_listening_msg_ch"),
+        description=L("cmd.remove_non_listening_msg_ch.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
     async def remove_non_listening_msg_ch(
         self,
@@ -263,7 +283,11 @@ class MsgManage(CogExtension):
             return
         await self._send_reply(inter, t(locale, "common.remove_success"), deferred=deferred)
 
-    @commands.slash_command(description=L("cmd.list_msg_manage_setting.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.list_msg_manage_setting.name", default="list_msg_manage_setting"),
+        description=L("cmd.list_msg_manage_setting.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
     async def list_msg_manage_setting(self, inter):
         locale = resolve_locale(inter)

@@ -1,7 +1,12 @@
 {
   "schemaVersion": 1,
   "defaultLocale": "zh-TW",
-  "supportedLocales": ["zh-TW", "en-US", "en-GB", "ja"],
+  "supportedLocales": [
+    "zh-TW",
+    "en-US",
+    "en-GB",
+    "ja"
+  ],
   "commands": {
     "helping": {
       "commandId": "helping",
@@ -10,6 +15,7 @@
       "cog": "EmbedHelp",
       "dmPermission": true,
       "requiredPermissions": [],
+      "nameId": "cmd.helping.name",
       "descriptionId": "cmd.helping.desc",
       "options": [],
       "responseIds": [
@@ -32,6 +38,7 @@
       "cog": "Member",
       "dmPermission": true,
       "requiredPermissions": [],
+      "nameId": "cmd.avatar.name",
       "descriptionId": "cmd.avatar.desc",
       "options": [
         {
@@ -41,7 +48,9 @@
           "descriptionId": "opt.avatar.user.desc"
         }
       ],
-      "responseIds": ["reply.avatar.header"]
+      "responseIds": [
+        "reply.avatar.header"
+      ]
     },
     "set_join_ch": {
       "commandId": "set_join_ch",
@@ -49,7 +58,10 @@
       "category": "community",
       "cog": "Member",
       "dmPermission": false,
-      "requiredPermissions": ["administrator"],
+      "requiredPermissions": [
+        "administrator"
+      ],
+      "nameId": "cmd.set_join_ch.name",
       "descriptionId": "cmd.set_join_ch.desc",
       "options": [
         {
@@ -79,7 +91,10 @@
       "category": "community",
       "cog": "Member",
       "dmPermission": false,
-      "requiredPermissions": ["administrator"],
+      "requiredPermissions": [
+        "administrator"
+      ],
+      "nameId": "cmd.set_remove_ch.name",
       "descriptionId": "cmd.set_remove_ch.desc",
       "options": [
         {
@@ -108,7 +123,10 @@
       "category": "message_logs",
       "cog": "MsgManage",
       "dmPermission": false,
-      "requiredPermissions": ["administrator"],
+      "requiredPermissions": [
+        "administrator"
+      ],
+      "nameId": "cmd.clear.name",
       "descriptionId": "cmd.clear.desc",
       "options": [
         {
@@ -118,7 +136,9 @@
           "descriptionId": "opt.clear.num.desc"
         }
       ],
-      "responseIds": ["reply.clear.done"]
+      "responseIds": [
+        "reply.clear.done"
+      ]
     },
     "set_msg_delete_ch": {
       "commandId": "set_msg_delete_ch",
@@ -126,7 +146,10 @@
       "category": "message_logs",
       "cog": "MsgManage",
       "dmPermission": false,
-      "requiredPermissions": ["administrator"],
+      "requiredPermissions": [
+        "administrator"
+      ],
+      "nameId": "cmd.set_msg_delete_ch.name",
       "descriptionId": "cmd.set_msg_delete_ch.desc",
       "options": [
         {
@@ -158,7 +181,10 @@
       "category": "message_logs",
       "cog": "MsgManage",
       "dmPermission": false,
-      "requiredPermissions": ["administrator"],
+      "requiredPermissions": [
+        "administrator"
+      ],
+      "nameId": "cmd.set_msg_edit_ch.name",
       "descriptionId": "cmd.set_msg_edit_ch.desc",
       "options": [
         {
@@ -190,7 +216,10 @@
       "category": "message_logs",
       "cog": "MsgManage",
       "dmPermission": false,
-      "requiredPermissions": ["administrator"],
+      "requiredPermissions": [
+        "administrator"
+      ],
+      "nameId": "cmd.set_non_listening_msg_ch.name",
       "descriptionId": "cmd.set_non_listening_msg_ch.desc",
       "options": [
         {
@@ -216,7 +245,10 @@
       "category": "message_logs",
       "cog": "MsgManage",
       "dmPermission": false,
-      "requiredPermissions": ["administrator"],
+      "requiredPermissions": [
+        "administrator"
+      ],
+      "nameId": "cmd.remove_non_listening_msg_ch.name",
       "descriptionId": "cmd.remove_non_listening_msg_ch.desc",
       "options": [
         {
@@ -243,7 +275,10 @@
       "category": "message_logs",
       "cog": "MsgManage",
       "dmPermission": false,
-      "requiredPermissions": ["administrator"],
+      "requiredPermissions": [
+        "administrator"
+      ],
+      "nameId": "cmd.list_msg_manage_setting.name",
       "descriptionId": "cmd.list_msg_manage_setting.desc",
       "options": [],
       "responseIds": [
@@ -261,7 +296,10 @@
       "category": "owner",
       "cog": "ErrorHandle",
       "dmPermission": true,
-      "requiredPermissions": ["bot_owner"],
+      "requiredPermissions": [
+        "bot_owner"
+      ],
+      "nameId": "cmd.set_debug_ch.name",
       "descriptionId": "cmd.set_debug_ch.desc",
       "options": [
         {
@@ -277,7 +315,11 @@
           "descriptionId": "opt.set_debug_ch.channel_id.desc"
         }
       ],
-      "responseIds": ["common.guild_not_found", "common.channel_not_found", "common.setup_success"]
+      "responseIds": [
+        "common.guild_not_found",
+        "common.channel_not_found",
+        "common.setup_success"
+      ]
     },
     "slots": {
       "commandId": "slots",
@@ -286,6 +328,7 @@
       "cog": "Game",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.slots.name",
       "descriptionId": "cmd.slots.desc",
       "options": [
         {
@@ -317,6 +360,7 @@
       "cog": "Image",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.a.name",
       "descriptionId": "cmd.a.desc",
       "options": [],
       "responseIds": []
@@ -327,7 +371,10 @@
       "category": "moderation",
       "cog": "MemManage",
       "dmPermission": false,
-      "requiredPermissions": ["moderate_members"],
+      "requiredPermissions": [
+        "moderate_members"
+      ],
+      "nameId": "cmd.mute.name",
       "descriptionId": "cmd.mute.desc",
       "options": [
         {
@@ -367,7 +414,11 @@
           "descriptionId": "opt.mute.reason.desc"
         }
       ],
-      "responseIds": ["common.no_reason_provided", "reply.mute.no_permission", "reply.mute.success"]
+      "responseIds": [
+        "common.no_reason_provided",
+        "reply.mute.no_permission",
+        "reply.mute.success"
+      ]
     },
     "kick": {
       "commandId": "kick",
@@ -375,7 +426,10 @@
       "category": "moderation",
       "cog": "MemManage",
       "dmPermission": false,
-      "requiredPermissions": ["kick_members"],
+      "requiredPermissions": [
+        "kick_members"
+      ],
+      "nameId": "cmd.kick.name",
       "descriptionId": "cmd.kick.desc",
       "options": [
         {
@@ -391,7 +445,11 @@
           "descriptionId": "opt.kick.reason.desc"
         }
       ],
-      "responseIds": ["common.no_reason_provided", "reply.kick.no_permission", "reply.kick.success"]
+      "responseIds": [
+        "common.no_reason_provided",
+        "reply.kick.no_permission",
+        "reply.kick.success"
+      ]
     },
     "ban": {
       "commandId": "ban",
@@ -399,7 +457,10 @@
       "category": "moderation",
       "cog": "MemManage",
       "dmPermission": false,
-      "requiredPermissions": ["ban_members"],
+      "requiredPermissions": [
+        "ban_members"
+      ],
+      "nameId": "cmd.ban.name",
       "descriptionId": "cmd.ban.desc",
       "options": [
         {
@@ -421,7 +482,11 @@
           "descriptionId": "opt.ban.reason.desc"
         }
       ],
-      "responseIds": ["common.no_reason_provided", "reply.ban.no_permission", "reply.ban.success"]
+      "responseIds": [
+        "common.no_reason_provided",
+        "reply.ban.no_permission",
+        "reply.ban.success"
+      ]
     },
     "unban": {
       "commandId": "unban",
@@ -429,7 +494,10 @@
       "category": "moderation",
       "cog": "MemManage",
       "dmPermission": false,
-      "requiredPermissions": ["ban_members"],
+      "requiredPermissions": [
+        "ban_members"
+      ],
+      "nameId": "cmd.unban.name",
       "descriptionId": "cmd.unban.desc",
       "options": [
         {
@@ -445,7 +513,11 @@
           "descriptionId": "opt.unban.reason.desc"
         }
       ],
-      "responseIds": ["common.no_reason_provided", "reply.unban.success", "common.member_not_found"]
+      "responseIds": [
+        "common.no_reason_provided",
+        "reply.unban.success",
+        "common.member_not_found"
+      ]
     },
     "play": {
       "commandId": "play",
@@ -454,6 +526,7 @@
       "cog": "Music",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.play.name",
       "descriptionId": "cmd.play.desc",
       "options": [
         {
@@ -478,9 +551,14 @@
       "cog": "Money",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.money.name",
       "descriptionId": "cmd.money.desc",
       "options": [],
-      "responseIds": ["reply.money.title", "reply.money.wallet", "reply.money.bank"]
+      "responseIds": [
+        "reply.money.title",
+        "reply.money.wallet",
+        "reply.money.bank"
+      ]
     },
     "market": {
       "commandId": "market",
@@ -489,6 +567,7 @@
       "cog": "Money",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.market.name",
       "descriptionId": "cmd.market.desc",
       "options": [],
       "responseIds": [
@@ -507,9 +586,12 @@
       "cog": "Money",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.beg.name",
       "descriptionId": "cmd.beg.desc",
       "options": [],
-      "responseIds": ["reply.beg.success"]
+      "responseIds": [
+        "reply.beg.success"
+      ]
     },
     "withdraw": {
       "commandId": "withdraw",
@@ -518,6 +600,7 @@
       "cog": "Money",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.withdraw.name",
       "descriptionId": "cmd.withdraw.desc",
       "options": [
         {
@@ -527,7 +610,10 @@
           "descriptionId": "opt.withdraw.amount.desc"
         }
       ],
-      "responseIds": ["reply.withdraw.insufficient_bank", "reply.withdraw.success"]
+      "responseIds": [
+        "reply.withdraw.insufficient_bank",
+        "reply.withdraw.success"
+      ]
     },
     "deposit": {
       "commandId": "deposit",
@@ -536,6 +622,7 @@
       "cog": "Money",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.deposit.name",
       "descriptionId": "cmd.deposit.desc",
       "options": [
         {
@@ -545,7 +632,10 @@
           "descriptionId": "opt.deposit.amount.desc"
         }
       ],
-      "responseIds": ["reply.deposit.insufficient_wallet", "reply.deposit.success"]
+      "responseIds": [
+        "reply.deposit.insufficient_wallet",
+        "reply.deposit.success"
+      ]
     },
     "remit": {
       "commandId": "remit",
@@ -554,6 +644,7 @@
       "cog": "Money",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.remit.name",
       "descriptionId": "cmd.remit.desc",
       "options": [
         {
@@ -569,7 +660,10 @@
           "descriptionId": "opt.remit.amount.desc"
         }
       ],
-      "responseIds": ["reply.remit.insufficient_bank", "reply.remit.success"]
+      "responseIds": [
+        "reply.remit.insufficient_bank",
+        "reply.remit.success"
+      ]
     },
     "bag": {
       "commandId": "bag",
@@ -578,9 +672,13 @@
       "cog": "Money",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.bag.name",
       "descriptionId": "cmd.bag.desc",
       "options": [],
-      "responseIds": ["reply.bag.title", "reply.bag.empty"]
+      "responseIds": [
+        "reply.bag.title",
+        "reply.bag.empty"
+      ]
     },
     "buy": {
       "commandId": "buy",
@@ -589,6 +687,7 @@
       "cog": "Money",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.buy.name",
       "descriptionId": "cmd.buy.desc",
       "options": [
         {
@@ -597,11 +696,26 @@
           "nameId": "opt.buy.item.name",
           "descriptionId": "opt.buy.item.desc",
           "choices": [
-            { "value": "Watch", "nameId": "choice.buy.item.watch" },
-            { "value": "Laptop", "nameId": "choice.buy.item.laptop" },
-            { "value": "PC", "nameId": "choice.buy.item.pc" },
-            { "value": "PS5", "nameId": "choice.buy.item.ps5" },
-            { "value": "Cat", "nameId": "choice.buy.item.cat" }
+            {
+              "value": "Watch",
+              "nameId": "choice.buy.item.watch"
+            },
+            {
+              "value": "Laptop",
+              "nameId": "choice.buy.item.laptop"
+            },
+            {
+              "value": "PC",
+              "nameId": "choice.buy.item.pc"
+            },
+            {
+              "value": "PS5",
+              "nameId": "choice.buy.item.ps5"
+            },
+            {
+              "value": "Cat",
+              "nameId": "choice.buy.item.cat"
+            }
           ]
         },
         {
@@ -611,7 +725,10 @@
           "descriptionId": "opt.buy.amount.desc"
         }
       ],
-      "responseIds": ["reply.buy.insufficient_wallet", "reply.buy.success"]
+      "responseIds": [
+        "reply.buy.insufficient_wallet",
+        "reply.buy.success"
+      ]
     },
     "set_reminder": {
       "commandId": "set_reminder",
@@ -620,6 +737,7 @@
       "cog": "Reminder",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.set_reminder.name",
       "descriptionId": "cmd.set_reminder.desc",
       "options": [
         {
@@ -648,6 +766,7 @@
       "cog": "Reminder",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.list_reminder.name",
       "descriptionId": "cmd.list_reminder.desc",
       "options": [],
       "responseIds": [
@@ -663,6 +782,7 @@
       "cog": "Reminder",
       "dmPermission": false,
       "requiredPermissions": [],
+      "nameId": "cmd.remove_reminder.name",
       "descriptionId": "cmd.remove_reminder.desc",
       "options": [
         {
@@ -672,7 +792,10 @@
           "descriptionId": "opt.remove_reminder.name.desc"
         }
       ],
-      "responseIds": ["common.delete_success", "reply.remove_reminder.not_found"]
+      "responseIds": [
+        "common.delete_success",
+        "reply.remove_reminder.not_found"
+      ]
     },
     "set_role": {
       "commandId": "set_role",
@@ -680,7 +803,10 @@
       "category": "reaction_roles",
       "cog": "Role",
       "dmPermission": false,
-      "requiredPermissions": ["administrator"],
+      "requiredPermissions": [
+        "administrator"
+      ],
+      "nameId": "cmd.set_role.name",
       "descriptionId": "cmd.set_role.desc",
       "options": [],
       "responseIds": [
@@ -705,6 +831,7 @@
       "cog": "Role",
       "dmPermission": true,
       "requiredPermissions": [],
+      "nameId": "cmd.list_role_msg.name",
       "descriptionId": "cmd.list_role_msg.desc",
       "options": [],
       "responseIds": [

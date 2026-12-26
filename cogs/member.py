@@ -20,7 +20,10 @@ class Member(CogExtension):
     def store(self) -> WelcomeStore:
         return self._custom_store or get_welcome_store()
 
-    @commands.slash_command(description=L("cmd.avatar.desc"))
+    @commands.slash_command(
+        name=L("cmd.avatar.name", default="avatar"),
+        description=L("cmd.avatar.desc"),
+    )
     async def avatar(
         self,
         inter,
@@ -46,7 +49,11 @@ class Member(CogExtension):
             files=avatar_imgs,
         )
 
-    @commands.slash_command(description=L("cmd.set_join_ch.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.set_join_ch.name", default="set_join_ch"),
+        description=L("cmd.set_join_ch.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
     async def set_join_ch(
         self,
@@ -101,7 +108,11 @@ class Member(CogExtension):
         else:
             await inter.response.send_message(reply_text)
 
-    @commands.slash_command(description=L("cmd.set_remove_ch.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.set_remove_ch.name", default="set_remove_ch"),
+        description=L("cmd.set_remove_ch.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
     async def set_remove_ch(
         self,

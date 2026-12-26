@@ -107,6 +107,7 @@ class I18nManager:
         return {
             "commandId": meta["commandId"],
             "registeredName": meta["registeredName"],
+            "displayName": self.translate(locale, meta["nameId"], fallback=meta["registeredName"]),
             "category": meta["category"],
             "requiredPermissions": list(meta.get("requiredPermissions") or []),
             "locale": locale,

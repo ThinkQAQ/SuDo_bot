@@ -7,7 +7,11 @@ from util.i18n import L, resolve_locale, t
 
 
 class Game(CogExtension):
-    @commands.slash_command(description=L("cmd.slots.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.slots.name", default="slots"),
+        description=L("cmd.slots.desc"),
+        dm_permission=False,
+    )
     async def slots(
         self,
         inter,

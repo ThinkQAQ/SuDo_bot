@@ -36,7 +36,11 @@ def _localized_item_name(locale: str, item_value: str) -> str:
 
 
 class Money(CogExtension):
-    @commands.slash_command(description=L("cmd.money.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.money.name", default="money"),
+        description=L("cmd.money.desc"),
+        dm_permission=False,
+    )
     async def money(self, inter):
         locale = resolve_locale(inter)
         user = inter.author
@@ -56,7 +60,11 @@ class Money(CogExtension):
         embed.add_field(name=t(locale, "reply.money.bank"), value=bank, inline=True)
         await inter.response.send_message(embed=embed)
 
-    @commands.slash_command(description=L("cmd.market.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.market.name", default="market"),
+        description=L("cmd.market.desc"),
+        dm_permission=False,
+    )
     async def market(self, inter):
         locale = resolve_locale(inter)
         embed = disnake.Embed(title=t(locale, "reply.market.title"), colour=disnake.Color.blurple())
@@ -69,7 +77,11 @@ class Money(CogExtension):
             embed.add_field(name=label, value=f"${price}", inline=False)
         await inter.response.send_message(embed=embed)
 
-    @commands.slash_command(description=L("cmd.beg.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.beg.name", default="beg"),
+        description=L("cmd.beg.desc"),
+        dm_permission=False,
+    )
     async def beg(self, inter):
         locale = resolve_locale(inter)
         user = inter.author
@@ -83,7 +95,11 @@ class Money(CogExtension):
         with open("json/bank.json", "w", encoding="utf-8") as f:
             json.dump(users, f, indent=4, ensure_ascii=False)
 
-    @commands.slash_command(description=L("cmd.withdraw.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.withdraw.name", default="withdraw"),
+        description=L("cmd.withdraw.desc"),
+        dm_permission=False,
+    )
     async def withdraw(
         self,
         inter,
@@ -103,7 +119,11 @@ class Money(CogExtension):
         BankSys.update_bank(inter.author, amount * -1, "bank")
         await inter.response.send_message(t(locale, "reply.withdraw.success", amount=amount))
 
-    @commands.slash_command(description=L("cmd.deposit.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.deposit.name", default="deposit"),
+        description=L("cmd.deposit.desc"),
+        dm_permission=False,
+    )
     async def deposit(
         self,
         inter,
@@ -123,7 +143,11 @@ class Money(CogExtension):
         BankSys.update_bank(inter.author, amount, "bank")
         await inter.response.send_message(t(locale, "reply.deposit.success", amount=amount))
 
-    @commands.slash_command(description=L("cmd.remit.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.remit.name", default="remit"),
+        description=L("cmd.remit.desc"),
+        dm_permission=False,
+    )
     async def remit(
         self,
         inter,
@@ -151,7 +175,11 @@ class Money(CogExtension):
             t(locale, "reply.remit.success", sender_id=inter.author.id, receiver_id=member.id, amount=amount)
         )
 
-    @commands.slash_command(description=L("cmd.bag.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.bag.name", default="bag"),
+        description=L("cmd.bag.desc"),
+        dm_permission=False,
+    )
     async def bag(self, inter):
         locale = resolve_locale(inter)
         BankSys.open_account(inter.author)
@@ -175,7 +203,11 @@ class Money(CogExtension):
 
         await inter.response.send_message(embed=embed)
 
-    @commands.slash_command(description=L("cmd.buy.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.buy.name", default="buy"),
+        description=L("cmd.buy.desc"),
+        dm_permission=False,
+    )
     async def buy(
         self,
         inter,

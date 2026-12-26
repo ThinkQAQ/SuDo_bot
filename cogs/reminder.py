@@ -20,17 +20,32 @@ class Reminder(CogExtension):
     def __init__(self, bot):
         super().__init__(bot)
 
+    def cog_unload(self):
+        if self.time_check.is_running():
+            self.time_check.cancel()
+
     @staticmethod
     def store_timer_data():
         with open("json/reminder.json", "w", encoding="utf-8") as file:
             json.dump(qu, file, indent=4, ensure_ascii=False)
 
+    def _resolve_reminder_channel(self, raw_channel_id):
+        ch = self.bot.get_channel(raw_channel_id)
+        if ch is None and isinstance(raw_channel_id, str) and raw_channel_id.isdigit():
+            ch = self.bot.get_channel(int(raw_channel_id))
+        return ch
+
     @tasks.loop(seconds=1)
     async def time_check(self):
         if len(qu) == 0:
-            self.time_check.cancel()
+            if self.time_check.is_running():
+                self.time_check.cancel()
+            return
         for e in list(qu):
             if int(e[1]) <= int(time.time()):
+                ch = self._resolve_reminder_channel(e[2])
+                if ch is None:
+                    continue
                 tz = timezone(timedelta(hours=8))
                 timestamp = datetime.now(tz)
 
@@ -38,13 +53,21 @@ class Reminder(CogExtension):
                 embed.add_field(name="時間到啦!", value=e[0], inline=True)
                 embed.set_footer(text="\u200b")
                 embed.timestamp = timestamp
-                ch = self.bot.get_channel(e[2])
-                if ch is not None:
+                try:
                     await ch.send(content="<@" + str(e[3]) + ">", embed=embed)
-                qu.remove(e)
+                except Exception:
+                    continue
+                if e in qu:
+                    qu.remove(e)
                 self.store_timer_data()
+        if len(qu) == 0 and self.time_check.is_running():
+            self.time_check.cancel()
 
-    @commands.slash_command(description=L("cmd.set_reminder.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.set_reminder.name", default="set_reminder"),
+        description=L("cmd.set_reminder.desc"),
+        dm_permission=False,
+    )
     async def set_reminder(
         self,
         inter,
@@ -78,7 +101,11 @@ class Reminder(CogExtension):
         if not self.time_check.is_running():
             self.time_check.start()
 
-    @commands.slash_command(description=L("cmd.list_reminder.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.list_reminder.name", default="list_reminder"),
+        description=L("cmd.list_reminder.desc"),
+        dm_permission=False,
+    )
     async def list_reminder(self, inter):
         locale = resolve_locale(inter)
         if len(qu) == 0:
@@ -99,7 +126,11 @@ class Reminder(CogExtension):
         embed.timestamp = timestamp
         await inter.response.send_message(content="<@" + str(last_uid) + ">", embed=embed)
 
-    @commands.slash_command(description=L("cmd.remove_reminder.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.remove_reminder.name", default="remove_reminder"),
+        description=L("cmd.remove_reminder.desc"),
+        dm_permission=False,
+    )
     async def remove_reminder(
         self,
         inter,

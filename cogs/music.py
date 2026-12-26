@@ -86,7 +86,11 @@ class Music(CogExtension):
         else:
             download_queue.put(query)
 
-    @commands.slash_command(description=L("cmd.play.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.play.name", default="play"),
+        description=L("cmd.play.desc"),
+        dm_permission=False,
+    )
     async def play(
         self,
         inter,

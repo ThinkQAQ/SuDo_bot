@@ -30,7 +30,10 @@ class ErrorHandle(CogExtension):
         except Exception:
             pass
 
-    @commands.slash_command(description=L("cmd.set_debug_ch.desc"))
+    @commands.slash_command(
+        name=L("cmd.set_debug_ch.name", default="set_debug_ch"),
+        description=L("cmd.set_debug_ch.desc"),
+    )
     @commands.is_owner()
     async def set_debug_ch(
         self,

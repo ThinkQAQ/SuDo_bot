@@ -5,7 +5,10 @@ from util.i18n import L, resolve_locale, t
 
 
 class EmbedHelp(CogExtension):
-    @commands.slash_command(description=L("cmd.helping.desc"))
+    @commands.slash_command(
+        name=L("cmd.helping.name", default="helping"),
+        description=L("cmd.helping.desc"),
+    )
     async def helping(self, inter):
         locale = resolve_locale(inter)
         embed = disnake.Embed(

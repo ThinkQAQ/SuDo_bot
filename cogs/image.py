@@ -9,7 +9,11 @@ with open("json/item.json", "r", encoding="utf-8") as file:
 
 
 class Image(CogExtension):
-    @commands.slash_command(description=L("cmd.a.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.a.name", default="a"),
+        description=L("cmd.a.desc"),
+        dm_permission=False,
+    )
     async def a(self, inter):
         await inter.response.send_message(file=disnake.File(data["A"]))
 

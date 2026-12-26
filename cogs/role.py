@@ -20,7 +20,11 @@ class Role(CogExtension):
         with open("json/role_msg.json", "w", encoding="utf-8") as file:
             json.dump(role_msg_data, file, indent=4, ensure_ascii=False)
 
-    @commands.slash_command(description=L("cmd.set_role.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.set_role.name", default="set_role"),
+        description=L("cmd.set_role.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
     async def set_role(self, inter):
         locale = resolve_locale(inter)
@@ -102,7 +106,10 @@ class Role(CogExtension):
         self.store_reaction_roles()
         await inter.followup.send(t(locale, "common.add_success"))
 
-    @commands.slash_command(description=L("cmd.list_role_msg.desc"))
+    @commands.slash_command(
+        name=L("cmd.list_role_msg.name", default="list_role_msg"),
+        description=L("cmd.list_role_msg.desc"),
+    )
     async def list_role_msg(self, inter):
         locale = resolve_locale(inter)
         guild = inter.guild

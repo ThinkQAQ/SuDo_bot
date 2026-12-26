@@ -12,7 +12,11 @@ class MemManage(CogExtension):
             return reason.strip()
         return t(locale, "common.no_reason_provided")
 
-    @commands.slash_command(description=L("cmd.mute.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.mute.name", default="mute"),
+        description=L("cmd.mute.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(moderate_members=True)
     async def mute(
         self,
@@ -72,7 +76,11 @@ class MemManage(CogExtension):
         )
         await guild.timeout(user=member, duration=duration, reason=effective_reason)
 
-    @commands.slash_command(description=L("cmd.kick.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.kick.name", default="kick"),
+        description=L("cmd.kick.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(kick_members=True)
     async def kick(
         self,
@@ -102,7 +110,11 @@ class MemManage(CogExtension):
         )
         await guild.kick(user=member, reason=effective_reason)
 
-    @commands.slash_command(description=L("cmd.ban.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.ban.name", default="ban"),
+        description=L("cmd.ban.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(ban_members=True)
     async def ban(
         self,
@@ -137,7 +149,11 @@ class MemManage(CogExtension):
         )
         await guild.ban(user=member, clean_history_duration=int(duration * 86400), reason=effective_reason)
 
-    @commands.slash_command(description=L("cmd.unban.desc"), dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.unban.name", default="unban"),
+        description=L("cmd.unban.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(ban_members=True)
     async def unban(
         self,
