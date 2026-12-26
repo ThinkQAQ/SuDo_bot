@@ -25,6 +25,7 @@ class MessageLogUpdateResult:
     reason: Optional[str]
     changed: bool
     config: Optional[GuildMessageLogConfig]
+    reason_key: Optional[str] = None
 
 
 def _normalize_channel_list(raw: Any) -> List[str]:
@@ -293,6 +294,7 @@ class MsgManageStore:
                         reason="此次設定未套用：無法連線讀取雲端訊息紀錄設定，請稍後再試。",
                         changed=False,
                         config=self.get_guild_config(key),
+                        reason_key="store.msg_log.read_error",
                     )
                 remote_ignored = set(
                     _normalize_channel_list((current_row or {}).get("applied_ignored_channel_ids"))
@@ -317,6 +319,7 @@ class MsgManageStore:
                     reason="此次設定未套用：無法連線更新雲端訊息紀錄設定，已保留原設定。",
                     changed=False,
                     config=self.get_guild_config(key),
+                    reason_key="store.msg_log.network_error",
                 )
 
             if db_row is None:
@@ -325,6 +328,7 @@ class MsgManageStore:
                     reason="此次設定未套用：雲端未回傳有效設定結果，已保留原設定。",
                     changed=False,
                     config=self.get_guild_config(key),
+                    reason_key="store.msg_log.empty_response",
                 )
 
             db_latest_status = db_row.get("latest_status")
@@ -383,16 +387,18 @@ class MsgManageStore:
                         config=self._parse_guild_entry(key, self._ensure_local_loaded_unlocked().get(key)),
                     )
 
-                reject_reason = (
-                    "此次設定未套用：管理頁目前有待套用的訊息紀錄設定版本，已保留原生效設定。"
-                    if db_latest_status == "Pending"
-                    else "此次設定未套用：雲端訊息紀錄設定已有較新版本，請重新確認後再試。"
-                )
+                if db_latest_status == "Pending":
+                    reject_reason = "此次設定未套用：管理頁目前有待套用的訊息紀錄設定版本，已保留原生效設定。"
+                    reject_key = "store.msg_log.pending_exists"
+                else:
+                    reject_reason = "此次設定未套用：雲端訊息紀錄設定已有較新版本，請重新確認後再試。"
+                    reject_key = "store.msg_log.newer_version"
                 return MessageLogUpdateResult(
                     applied=False,
                     reason=reject_reason,
                     changed=False,
                     config=self._parse_guild_entry(key, self._ensure_local_loaded_unlocked().get(key)),
+                    reason_key=reject_key,
                 )
 
         # Offline / local-JSON-only mode

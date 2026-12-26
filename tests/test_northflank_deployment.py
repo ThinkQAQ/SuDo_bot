@@ -61,6 +61,7 @@ class NorthflankDeploymentAndJsonStateTests(unittest.TestCase):
         self.assertIn("FROM python:3.11-slim", bot_dockerfile)
         self.assertIn("pip install --no-cache-dir -r requirements.txt", bot_dockerfile)
         self.assertIn("ensure_json_templates()", bot_dockerfile)
+        self.assertIn("COPY i18n/ ./i18n/", bot_dockerfile)
         self.assertIn("USER appuser", bot_dockerfile)
         self.assertIn("HEALTHCHECK", bot_dockerfile)
         self.assertIn('CMD ["python", "main.py"]', bot_dockerfile)
@@ -94,6 +95,9 @@ class NorthflankDeploymentAndJsonStateTests(unittest.TestCase):
         self.assertFalse(_matches_dockerignore("json/templates/bank.json", rules))
         self.assertFalse(_matches_dockerignore("json/templates/reminder.json", rules))
         self.assertFalse(_matches_dockerignore("img/gura_a.jpg", rules))
+        self.assertFalse(_matches_dockerignore("i18n/locales/zh-TW.json", rules))
+        self.assertFalse(_matches_dockerignore("i18n/locales/en-US.json", rules))
+        self.assertFalse(_matches_dockerignore("i18n/command_catalog.json", rules))
 
     def test_template_bootstrap_and_redeploy_backup_restore_retention(self):
         templates_dir = str(self.repo_root / "json" / "templates")

@@ -2,6 +2,7 @@ from disnake.ext import commands
 import disnake
 import os
 from util.audit_var import AuditData
+from util.i18n import load_bot_i18n
 from util.json_state import ensure_json_templates
 from dotenv import load_dotenv
 import keep_alive
@@ -11,6 +12,7 @@ ensure_json_templates()
 
 intents = disnake.Intents.all()
 bot = commands.Bot(command_prefix="sudo! ", intents=intents, owner_id=int(os.getenv("OWNER_ID")))
+load_bot_i18n(bot)
 
 
 @bot.event

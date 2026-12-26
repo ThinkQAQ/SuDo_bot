@@ -1,33 +1,16 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import disnake
-from disnake import Event, ui
+from disnake import Event
 from disnake.ext import commands, tasks
 from core.any import CogExtension
 from util.audit_var import AuditData
-from util.msg_manage_store import MsgManageStore, get_msg_manage_store
+from util.i18n import L, LocalizedConfirmView, resolve_locale, t
+from util.msg_manage_store import MessageLogUpdateResult, MsgManageStore, get_msg_manage_store
 
 
-class YesNoButton(ui.View):
-    def __init__(self):
-        super().__init__()
-        self.value = None
-
-    @ui.button(label="Yes", style=disnake.ButtonStyle.green, custom_id="y")
-    async def yes_callback(self, button: ui.Button, interaction: disnake.Interaction):
-        another_button = [x for x in self.children if x.custom_id == "n"][0]
-        button.disabled = True
-        another_button.disabled = True
-        self.value = True
-        await interaction.response.send_message("確認更改")
-
-    @ui.button(label="No", style=disnake.ButtonStyle.red, custom_id="n")
-    async def no_callback(self, button: ui.Button, interaction: disnake.Interaction):
-        another_button = [x for x in self.children if x.custom_id == "y"][0]
-        button.disabled = True
-        another_button.disabled = True
-        self.value = False
-        await interaction.response.send_message("確認取消")
+class YesNoButton(LocalizedConfirmView):
+    pass
 
 
 class MsgManage(CogExtension):
@@ -56,14 +39,39 @@ class MsgManage(CogExtension):
         if message.author == self.bot.user:
             return
 
-    @commands.slash_command(description="刪除N則訊息", dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.clear.name", default="clear"),
+        description=L("cmd.clear.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
-    async def clear(self, inter, num: int = commands.Param(name="n", ge=0)):
+    async def clear(
+        self,
+        inter,
+        num: int = commands.Param(
+            name=L("opt.clear.num.name", default="n"),
+            description=L("opt.clear.num.desc"),
+            ge=0,
+        ),
+    ):
+        locale = resolve_locale(inter)
+        deferred = False
+        if not inter.response.is_done():
+            await inter.response.defer(ephemeral=True)
+            deferred = True
+
         self.bot_delete_edit = True
         try:
-            await inter.channel.purge(limit=num + 1, bulk=True)
+            deleted = await inter.channel.purge(limit=num, bulk=True)
         finally:
             self.bot_delete_edit = False
+
+        count = len(deleted) if isinstance(deleted, list) else num
+        reply = t(locale, "reply.clear.done", count=count)
+        if deferred or inter.response.is_done():
+            await inter.followup.send(reply, ephemeral=True)
+        else:
+            await inter.response.send_message(reply, ephemeral=True)
 
     async def _send_reply(self, inter, text: str, deferred: bool = False):
         if deferred or inter.response.is_done():
@@ -71,15 +79,32 @@ class MsgManage(CogExtension):
         else:
             await inter.response.send_message(text)
 
-    @commands.slash_command(description="設定訊息刪除紀錄頻道", dm_permission=False)
+    @staticmethod
+    def _format_store_result(locale: str, result: MessageLogUpdateResult, success_key: str) -> str:
+        if result.applied:
+            return t(locale, success_key)
+        if result.reason_key:
+            return t(locale, result.reason_key)
+        return result.reason or t(locale, "reply.msg_manage.not_applied_fallback")
+
+    @commands.slash_command(
+        name=L("cmd.set_msg_delete_ch.name", default="set_msg_delete_ch"),
+        description=L("cmd.set_msg_delete_ch.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
     async def set_msg_delete_ch(
         self,
         inter,
-        channel_id: int = commands.Param(name="頻道id", description="輸入0以清除頻道設定", large=True),
+        channel_id: int = commands.Param(
+            name=L("opt.common.channel_id.name", default="頻道id"),
+            description=L("opt.set_msg_delete_ch.channel_id.desc"),
+            large=True,
+        ),
     ):
+        locale = resolve_locale(inter)
         guild = inter.guild
-        answer = YesNoButton()
+        answer = YesNoButton(locale, author_id=getattr(inter.author, "id", None))
 
         if channel_id == 0:
             deferred = False
@@ -87,12 +112,12 @@ class MsgManage(CogExtension):
                 await inter.response.defer()
                 deferred = True
             result = await asyncio.to_thread(self.store.try_set_delete_channel, guild.id, "")
-            reply = "已清除設定" if result.applied else (result.reason or "此次設定未套用，已保留原設定。")
+            reply = self._format_store_result(locale, result, "common.clear_success")
             await self._send_reply(inter, reply, deferred=deferred)
             return
 
         if guild.get_channel(channel_id) is None:
-            await inter.response.send_message("找不到頻道")
+            await inter.response.send_message(t(locale, "common.channel_not_found"))
             return
 
         cached_has = self.store.peek_has_delete_channel(guild.id)
@@ -105,7 +130,7 @@ class MsgManage(CogExtension):
             has_existing = cached_has
 
         if has_existing:
-            prompt_text = "此伺服器已經設定過刪除訊息通知頻道\n是否要重新設置(y/n)"
+            prompt_text = t(locale, "reply.set_msg_delete_ch.confirm_overwrite")
             if deferred or inter.response.is_done():
                 msg = await inter.followup.send(prompt_text, view=answer, wait=True)
             else:
@@ -123,18 +148,27 @@ class MsgManage(CogExtension):
             deferred = True
 
         result = await asyncio.to_thread(self.store.try_set_delete_channel, guild.id, channel_id)
-        reply = "設置成功" if result.applied else (result.reason or "此次設定未套用，已保留原設定。")
+        reply = self._format_store_result(locale, result, "common.setup_success")
         await self._send_reply(inter, reply, deferred=deferred)
 
-    @commands.slash_command(description="設定訊息編輯紀錄頻道", dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.set_msg_edit_ch.name", default="set_msg_edit_ch"),
+        description=L("cmd.set_msg_edit_ch.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
     async def set_msg_edit_ch(
         self,
         inter,
-        channel_id: int = commands.Param(name="頻道id", description="輸入0以清除頻道設定", large=True),
+        channel_id: int = commands.Param(
+            name=L("opt.common.channel_id.name", default="頻道id"),
+            description=L("opt.set_msg_edit_ch.channel_id.desc"),
+            large=True,
+        ),
     ):
+        locale = resolve_locale(inter)
         guild = inter.guild
-        answer = YesNoButton()
+        answer = YesNoButton(locale, author_id=getattr(inter.author, "id", None))
 
         if channel_id == 0:
             deferred = False
@@ -142,12 +176,12 @@ class MsgManage(CogExtension):
                 await inter.response.defer()
                 deferred = True
             result = await asyncio.to_thread(self.store.try_set_edit_channel, guild.id, "")
-            reply = "已清除設定" if result.applied else (result.reason or "此次設定未套用，已保留原設定。")
+            reply = self._format_store_result(locale, result, "common.clear_success")
             await self._send_reply(inter, reply, deferred=deferred)
             return
 
         if guild.get_channel(channel_id) is None:
-            await inter.response.send_message("找不到頻道")
+            await inter.response.send_message(t(locale, "common.channel_not_found"))
             return
 
         cached_has = self.store.peek_has_edit_channel(guild.id)
@@ -160,7 +194,7 @@ class MsgManage(CogExtension):
             has_existing = cached_has
 
         if has_existing:
-            prompt_text = "此伺服器已經設定過編輯訊息通知頻道\n是否要重新設置(y/n)"
+            prompt_text = t(locale, "reply.set_msg_edit_ch.confirm_overwrite")
             if deferred or inter.response.is_done():
                 msg = await inter.followup.send(prompt_text, view=answer, wait=True)
             else:
@@ -178,16 +212,29 @@ class MsgManage(CogExtension):
             deferred = True
 
         result = await asyncio.to_thread(self.store.try_set_edit_channel, guild.id, channel_id)
-        reply = "設置成功" if result.applied else (result.reason or "此次設定未套用，已保留原設定。")
+        reply = self._format_store_result(locale, result, "common.setup_success")
         await self._send_reply(inter, reply, deferred=deferred)
 
-    @commands.slash_command(description="設定*不監聽訊息編輯/刪除*頻道", dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.set_non_listening_msg_ch.name", default="set_non_listening_msg_ch"),
+        description=L("cmd.set_non_listening_msg_ch.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
-    async def set_non_listening_msg_ch(self, inter, channel_id: int = commands.Param(name="頻道id", large=True)):
+    async def set_non_listening_msg_ch(
+        self,
+        inter,
+        channel_id: int = commands.Param(
+            name=L("opt.common.channel_id.name", default="頻道id"),
+            description=L("opt.set_non_listening_msg_ch.channel_id.desc"),
+            large=True,
+        ),
+    ):
+        locale = resolve_locale(inter)
         guild = inter.guild
 
         if guild.get_channel(channel_id) is None:
-            await inter.response.send_message("找不到頻道")
+            await inter.response.send_message(t(locale, "common.channel_not_found"))
             return
 
         deferred = False
@@ -196,12 +243,25 @@ class MsgManage(CogExtension):
             deferred = True
 
         result = await asyncio.to_thread(self.store.try_add_ignored_channel, guild.id, channel_id)
-        reply = "設置成功" if result.applied else (result.reason or "此次設定未套用，已保留原設定。")
+        reply = self._format_store_result(locale, result, "common.setup_success")
         await self._send_reply(inter, reply, deferred=deferred)
 
-    @commands.slash_command(description="移除*不監聽訊息編輯/刪除*頻道", dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.remove_non_listening_msg_ch.name", default="remove_non_listening_msg_ch"),
+        description=L("cmd.remove_non_listening_msg_ch.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
-    async def remove_non_listening_msg_ch(self, inter, channel_id: int = commands.Param(name="頻道id", large=True)):
+    async def remove_non_listening_msg_ch(
+        self,
+        inter,
+        channel_id: int = commands.Param(
+            name=L("opt.common.channel_id.name", default="頻道id"),
+            description=L("opt.remove_non_listening_msg_ch.channel_id.desc"),
+            large=True,
+        ),
+    ):
+        locale = resolve_locale(inter)
         guild = inter.guild
 
         deferred = False
@@ -211,16 +271,26 @@ class MsgManage(CogExtension):
 
         result = await asyncio.to_thread(self.store.try_remove_ignored_channel, guild.id, channel_id)
         if not result.applied:
-            await self._send_reply(inter, result.reason or "此次設定未套用，已保留原設定。", deferred=deferred)
+            reply = (
+                t(locale, result.reason_key)
+                if result.reason_key
+                else (result.reason or t(locale, "reply.msg_manage.not_applied_fallback"))
+            )
+            await self._send_reply(inter, reply, deferred=deferred)
             return
         if not result.changed:
-            await self._send_reply(inter, "頻道未被設定成不監聽", deferred=deferred)
+            await self._send_reply(inter, t(locale, "reply.remove_non_listening_msg_ch.not_ignored"), deferred=deferred)
             return
-        await self._send_reply(inter, "移除成功", deferred=deferred)
+        await self._send_reply(inter, t(locale, "common.remove_success"), deferred=deferred)
 
-    @commands.slash_command(description="列出訊息管理設定頻道", dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.list_msg_manage_setting.name", default="list_msg_manage_setting"),
+        description=L("cmd.list_msg_manage_setting.desc"),
+        dm_permission=False,
+    )
     @commands.default_member_permissions(administrator=True)
     async def list_msg_manage_setting(self, inter):
+        locale = resolve_locale(inter)
         guild = inter.guild
 
         deferred = False
@@ -232,30 +302,31 @@ class MsgManage(CogExtension):
         if cfg is None or (
             not cfg.edit_channel_id and not cfg.delete_channel_id and len(cfg.ignored_channel_ids) == 0
         ):
-            await self._send_reply(inter, "伺服器沒有設定訊息管理", deferred=deferred)
+            await self._send_reply(inter, t(locale, "reply.list_msg_manage_setting.empty"), deferred=deferred)
             return
 
-        edit_ch = "None" if not cfg.edit_channel_id else f"<#{cfg.edit_channel_id}>"
-        del_ch = "None" if not cfg.delete_channel_id else f"<#{cfg.delete_channel_id}>"
+        none_text = t(locale, "common.none")
+        edit_ch = none_text if not cfg.edit_channel_id else f"<#{cfg.edit_channel_id}>"
+        del_ch = none_text if not cfg.delete_channel_id else f"<#{cfg.delete_channel_id}>"
         non_listen = (
-            "None"
+            none_text
             if not cfg.ignored_channel_ids
             else "".join(f"<#{ch}>\n" for ch in cfg.ignored_channel_ids)
         )
 
-        t = timezone(timedelta(hours=8))
-        timestamp = datetime.now(t)
+        tz = timezone(timedelta(hours=8))
+        timestamp = datetime.now(tz)
 
-        embed = disnake.Embed(title="Message manage setting", color=0x00BFFF)
+        embed = disnake.Embed(title=t(locale, "reply.list_msg_manage_setting.title"), color=0x00BFFF)
         avatar_obj = getattr(inter.author, "display_avatar", None) or getattr(inter.author, "avatar", None)
         icon_url = getattr(avatar_obj, "url", None)
         if icon_url:
             embed.set_author(name=str(inter.author), icon_url=icon_url)
         else:
             embed.set_author(name=str(inter.author))
-        embed.add_field(name="Message edit channel", value=edit_ch, inline=True)
-        embed.add_field(name="Message delete channel", value=del_ch, inline=False)
-        embed.add_field(name="Non-listening channel", value=non_listen, inline=False)
+        embed.add_field(name=t(locale, "reply.list_msg_manage_setting.field_edit"), value=edit_ch, inline=True)
+        embed.add_field(name=t(locale, "reply.list_msg_manage_setting.field_delete"), value=del_ch, inline=False)
+        embed.add_field(name=t(locale, "reply.list_msg_manage_setting.field_ignored"), value=non_listen, inline=False)
         embed.set_footer(text="\u200b")
         embed.timestamp = timestamp
 

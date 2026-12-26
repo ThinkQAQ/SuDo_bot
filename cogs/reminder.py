@@ -1,13 +1,13 @@
+from datetime import datetime, timedelta, timezone
+import json
+import time
 import disnake
-from disnake import Event, ui
 from disnake.ext import commands, tasks
 from core.any import CogExtension
-import json
-from datetime import datetime, timedelta, timezone
-import time
+from util.i18n import L, resolve_locale, t
 
 qu = []
-with open("json/reminder.json", "r") as f:
+with open("json/reminder.json", "r", encoding="utf-8") as f:
     data = json.load(f)
     while len(data) != 0:
         if int(data[0][1]) < int(time.time()):
@@ -20,70 +20,135 @@ class Reminder(CogExtension):
     def __init__(self, bot):
         super().__init__(bot)
 
+    def cog_unload(self):
+        if self.time_check.is_running():
+            self.time_check.cancel()
+
     @staticmethod
     def store_timer_data():
-        with open("json/reminder.json", "w") as file:
-            json.dump(qu, file, indent=4)
+        with open("json/reminder.json", "w", encoding="utf-8") as file:
+            json.dump(qu, file, indent=4, ensure_ascii=False)
+
+    def _resolve_reminder_channel(self, raw_channel_id):
+        ch = self.bot.get_channel(raw_channel_id)
+        if ch is None and isinstance(raw_channel_id, str) and raw_channel_id.isdigit():
+            ch = self.bot.get_channel(int(raw_channel_id))
+        return ch
 
     @tasks.loop(seconds=1)
     async def time_check(self):
         if len(qu) == 0:
-            self.time_check.cancel()
-        for e in qu:
+            if self.time_check.is_running():
+                self.time_check.cancel()
+            return
+        for e in list(qu):
             if int(e[1]) <= int(time.time()):
-                t = timezone(timedelta(hours=8))
-                timestamp = datetime.now(t)
+                ch = self._resolve_reminder_channel(e[2])
+                if ch is None:
+                    continue
+                tz = timezone(timedelta(hours=8))
+                timestamp = datetime.now(tz)
 
-                embed = disnake.Embed(title="SuDo Reminder", color=0x9bff80)
-                # embed.set_author(name=self.bot.user.name, icon_url=self.bot.user.avatar.url)
+                embed = disnake.Embed(title="SuDo Reminder", color=0x9BFF80)
                 embed.add_field(name="時間到啦!", value=e[0], inline=True)
                 embed.set_footer(text="\u200b")
                 embed.timestamp = timestamp
-                await self.bot.get_channel(e[2]).send(content="<@" + str(e[3]) + ">", embed=embed)
-                qu.remove(e)
+                try:
+                    await ch.send(content="<@" + str(e[3]) + ">", embed=embed)
+                except Exception:
+                    continue
+                if e in qu:
+                    qu.remove(e)
                 self.store_timer_data()
+        if len(qu) == 0 and self.time_check.is_running():
+            self.time_check.cancel()
 
-    @commands.slash_command(description="設置提醒通知", dm_permission=False)
-    async def set_reminder(self, inter, descrip: str = commands.Param(name="提醒事項"),
-                           t_time: str = commands.Param(name="提醒時間", description="請以Unix時間戳表示")):
-        if int(t_time) < int(time.time()):
-            await inter.response.send_message("不能設置之前的時間")
+    @commands.slash_command(
+        name=L("cmd.set_reminder.name", default="set_reminder"),
+        description=L("cmd.set_reminder.desc"),
+        dm_permission=False,
+    )
+    async def set_reminder(
+        self,
+        inter,
+        descrip: str = commands.Param(
+            name=L("opt.set_reminder.descrip.name", default="提醒事項"),
+            description=L("opt.set_reminder.descrip.desc"),
+        ),
+        t_time: str = commands.Param(
+            name=L("opt.set_reminder.t_time.name", default="提醒時間"),
+            description=L("opt.set_reminder.t_time.desc"),
+        ),
+    ):
+        locale = resolve_locale(inter)
+        cleaned_time = str(t_time or "").strip()
+        try:
+            target_ts = int(cleaned_time)
+        except ValueError:
+            await inter.response.send_message(t(locale, "reply.set_reminder.invalid_timestamp"))
             return
 
-        element = [descrip, t_time, inter.channel.id, inter.user.id]
+        if target_ts < int(time.time()):
+            await inter.response.send_message(t(locale, "reply.set_reminder.past_time"))
+            return
+
+        actor = getattr(inter, "user", None) or getattr(inter, "author", None)
+        element = [descrip, str(target_ts), inter.channel.id, actor.id]
         qu.append(element)
 
-        await inter.response.send_message("設置成功")
+        await inter.response.send_message(t(locale, "common.setup_success"))
         self.store_timer_data()
-        await self.time_check.start()
+        if not self.time_check.is_running():
+            self.time_check.start()
 
-    @commands.slash_command(description="查詢已設置的提醒", dm_permission=False)
+    @commands.slash_command(
+        name=L("cmd.list_reminder.name", default="list_reminder"),
+        description=L("cmd.list_reminder.desc"),
+        dm_permission=False,
+    )
     async def list_reminder(self, inter):
+        locale = resolve_locale(inter)
         if len(qu) == 0:
-            await inter.response.send_message("當前沒有已設置的提醒")
+            await inter.response.send_message(t(locale, "reply.list_reminder.empty"))
             return
-        t = timezone(timedelta(hours=8))
-        timestamp = datetime.now(t)
-        embed = disnake.Embed(title="SuDo Reminder", color=0x9bff80)
-        # embed.set_author(name=self.bot.user.name, icon_url=self.bot.user.avatar.url)
-        embed.add_field(name="共" + str(len(qu)) + "個提醒", value="", inline=True)
+        tz = timezone(timedelta(hours=8))
+        timestamp = datetime.now(tz)
+        embed = disnake.Embed(
+            title=t(locale, "reply.list_reminder.title"),
+            description=t(locale, "reply.list_reminder.count", count=len(qu)),
+            color=0x9BFF80,
+        )
+        last_uid = None
         for e in qu:
-            embed.add_field(name=e[0], value="<t:" + e[1] + ":f>(<t:" + e[1] + ":R>)", inline=False)
+            last_uid = e[3]
+            embed.add_field(name=e[0], value="<t:" + str(e[1]) + ":f>(<t:" + str(e[1]) + ":R>)", inline=False)
         embed.set_footer(text="\u200b")
         embed.timestamp = timestamp
-        await inter.response.send_message(content="<@" + str(e[3]) + ">", embed=embed)
+        await inter.response.send_message(content="<@" + str(last_uid) + ">", embed=embed)
 
-    @commands.slash_command(description="刪除已設置的提醒", dm_permission=False)
-    async def remove_reminder(self, inter, name):
-        for e in qu:
+    @commands.slash_command(
+        name=L("cmd.remove_reminder.name", default="remove_reminder"),
+        description=L("cmd.remove_reminder.desc"),
+        dm_permission=False,
+    )
+    async def remove_reminder(
+        self,
+        inter,
+        name: str = commands.Param(
+            name=L("opt.remove_reminder.name.name", default="name"),
+            description=L("opt.remove_reminder.name.desc"),
+        ),
+    ):
+        locale = resolve_locale(inter)
+        for e in list(qu):
             if name in e:
                 qu.remove(e)
-                if len(qu) == 0:
+                if len(qu) == 0 and self.time_check.is_running():
                     self.time_check.cancel()
                 self.store_timer_data()
-                await inter.response.send_message("刪除成功")
+                await inter.response.send_message(t(locale, "common.delete_success"))
                 return
-        await inter.response.send_message("未找到該則提醒")
+        await inter.response.send_message(t(locale, "reply.remove_reminder.not_found"))
 
 
 def setup(bot):
