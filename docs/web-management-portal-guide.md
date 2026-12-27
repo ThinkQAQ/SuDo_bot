@@ -114,6 +114,9 @@ PORTAL_SYNC_INTERVAL_SECONDS=5
 1. 於獨立的 Supabase 測試／正式專案開啟 **SQL Editor**，依序執行：
    - [`supabase/migrations/001_welcome_portal_persistence.sql`](../supabase/migrations/001_welcome_portal_persistence.sql)：建立 `public.welcome_guild_settings`、`public.welcome_apply_failures` 與歡迎設定原子更新 RPC。
    - [`supabase/migrations/002_guild_settings_expansion.sql`](../supabase/migrations/002_guild_settings_expansion.sql)：補齊離開通知版本化套用狀態欄位與 RPC（`save_pending_leave_setting`、`ack_leave_setting_version`），並建立訊息紀錄資料表 `public.guild_message_log_settings`、RLS 與原子更新 RPC（`seed_guild_message_log_if_absent`、`save_pending_message_log_setting`、`ack_message_log_setting_version`、`apply_slash_message_log_mutation`；可重複執行以原地升級）。
+   - [`supabase/migrations/005_ticket_center_mvp.sql`](../supabase/migrations/005_ticket_center_mvp.sql)：增量建立工單中心資料表 `public.guild_ticket_settings`、`public.guild_tickets`（含單一未結案工單 partial unique index）、`public.guild_ticket_audit_logs`（不含問題正文或對話內容），以及面板儲存／發布分離、原子開單、單一勝者競態接單、兩階段封存與頻道存在對帳 RPC（上線順序：先於隔離 Supabase 套用 `001` → `002` → `005`，`003`、`004` 保留給獨立的入群引導功能，再將 `SuDo-Portal` 與單實例 `Sudo-Bot` 部署同一提交 SHA；回退應用程式版本時保留既有工單資料列與 Discord 頻道，不執行刪表）。
+   - 工單上線前，先確認兩服務的 `SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY` 與 `PORTAL_SHARED_SECRET` 一致，Bot 的 `PORTAL_API_URL` 指向對應 Portal。已套用的腳本不重跑。先備份隔離庫，若另有工單草稿資料表或版本，停止並核對結構。確認 `005` 成功後，先部署 Portal 再啟動 Bot，避免新舊 Bot 同時連線。若需回退，停止新 Bot、還原 Portal 和 Bot 至上一對相容版本，保留工單表與頻道供後續復原。
+   - Sandbox 請用兩名一般成員和兩名客服測試。確認僅儲存時未發文、發布後更新沿用同一訊息、刪除後可重發。測試重複送單、旁人不可見、兩位客服同時接單與撤銷身分組。暫時取消 Bot 的封存分類管理權限，確認失敗未結案，恢復後重試並核對申請者失去存取、舊按鈕停用、佇列篩選和重啟後狀態。封存頻道依伺服器保留政策人工清理。
 2. 使用匯入工具將既有 `json/member_welcome.json` 與 `json/msg_manage_setting.json` 匯入 Supabase（預設採冪等保護，不會覆蓋雲端已存在設定；銀行、提醒與身分組 JSON 不會被更動）：
    ```powershell
    # 先預覽將匯入的伺服器清單（不寫入雲端）

@@ -28,6 +28,28 @@ public sealed class GuildChannelInfo
     public bool CanSendWelcomeMessage { get; set; }
 }
 
+public sealed class GuildCategoryInfo
+{
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public bool CanManageCategory { get; set; } = true;
+}
+
+public sealed class GuildRoleInfo
+{
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+}
+
+public sealed class GuildBotPermissionsInfo
+{
+    public bool CanManageChannels { get; set; }
+    public bool CanManageRoles { get; set; }
+    public bool CanViewChannels { get; set; } = true;
+    public bool CanSendMessages { get; set; } = true;
+    public bool CanEmbedLinks { get; set; } = true;
+}
+
 public sealed class InitialWelcomeSeed
 {
     public bool Enabled { get; set; }
@@ -54,6 +76,10 @@ public sealed class BotGuildSnapshot
     public string Name { get; set; } = string.Empty;
     public int MemberCount { get; set; }
     public List<GuildChannelInfo> Channels { get; set; } = [];
+    public List<GuildCategoryInfo> Categories { get; set; } = [];
+    public List<GuildRoleInfo> Roles { get; set; } = [];
+    public GuildBotPermissionsInfo? BotPermissions { get; set; }
+    public List<string> LiveChannelIds { get; set; } = [];
     public InitialWelcomeSeed? ActiveWelcome { get; set; }
     public InitialMessageLogSeed? ActiveMessageLog { get; set; }
 }
@@ -160,7 +186,72 @@ public sealed class PortalPersistentState
     public Dictionary<string, BotGuildSnapshot> Guilds { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, GuildWelcomeState> WelcomeStates { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, GuildMessageLogState> MessageLogStates { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, GuildTicketSettingsState> TicketSettingsStates { get; set; } = new(StringComparer.Ordinal);
+    public List<GuildTicketRecord> Tickets { get; set; } = [];
     public List<ApplyFailureEntry> RecentFailures { get; set; } = [];
+}
+
+public sealed class TicketCategoryDto
+{
+    public string CategoryId { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string Description { get; set; } = string.Empty;
+    public bool Enabled { get; set; } = true;
+    public int SortOrder { get; set; } = 1;
+}
+
+public sealed class GuildTicketSettingsState
+{
+    public string GuildId { get; set; } = string.Empty;
+    public string PanelLocale { get; set; } = "zh-TW";
+    public string PanelTitle { get; set; } = string.Empty;
+    public string PanelDescription { get; set; } = string.Empty;
+    public string PanelChannelId { get; set; } = string.Empty;
+    public string OpenCategoryId { get; set; } = string.Empty;
+    public string ArchiveCategoryId { get; set; } = string.Empty;
+    public List<string> SupportRoleIds { get; set; } = [];
+    public List<TicketCategoryDto> Categories { get; set; } = [];
+    public long SettingsVersion { get; set; } = 1;
+    public DateTimeOffset SettingsUpdatedAtUtc { get; set; }
+    public string SettingsUpdatedByUserId { get; set; } = string.Empty;
+
+    public long NextPublishVersion { get; set; } = 1;
+    public long? PublishVersion { get; set; }
+    public string? PublishStatus { get; set; }
+    public string? PublishFailureReason { get; set; }
+    public DateTimeOffset? PublishUpdatedAtUtc { get; set; }
+    public string? PublishUpdatedByUserId { get; set; }
+
+    public string PublishedChannelId { get; set; } = string.Empty;
+    public string PublishedMessageId { get; set; } = string.Empty;
+    public long? PublishedVersion { get; set; }
+    public DateTimeOffset? PublishedAtUtc { get; set; }
+
+    public long NextTicketNumber { get; set; } = 1;
+}
+
+public sealed class GuildTicketRecord
+{
+    public long Id { get; set; }
+    public string GuildId { get; set; } = string.Empty;
+    public long TicketNumber { get; set; }
+    public string RequesterUserId { get; set; } = string.Empty;
+    public string RequesterDisplayName { get; set; } = string.Empty;
+    public string CategoryId { get; set; } = string.Empty;
+    public string CategoryName { get; set; } = string.Empty;
+    public string Status { get; set; } = "Open";
+    public string ChannelId { get; set; } = string.Empty;
+    public string ControlMessageId { get; set; } = string.Empty;
+    public bool ChannelExists { get; set; } = true;
+    public string? ClaimedByUserId { get; set; }
+    public string? ClaimedByDisplayName { get; set; }
+    public DateTimeOffset? ClaimedAtUtc { get; set; }
+    public string? ClosedByUserId { get; set; }
+    public string? ClosedByDisplayName { get; set; }
+    public DateTimeOffset? ClosedAtUtc { get; set; }
+    public string? LastError { get; set; }
+    public DateTimeOffset CreatedAtUtc { get; set; }
+    public DateTimeOffset UpdatedAtUtc { get; set; }
 }
 
 // --- API Request / Response DTOs ---
@@ -227,6 +318,23 @@ public sealed class AuthoritativeAppliedMessageLogDto
     public List<string> IgnoredChannelIds { get; set; } = [];
 }
 
+public sealed class PendingTicketPanelDirective
+{
+    public DateTimeOffset? RequestedAtUtc { get; set; }
+    public string GuildId { get; set; } = string.Empty;
+    public long PublishVersion { get; set; }
+    public string PanelLocale { get; set; } = "zh-TW";
+    public string PanelTitle { get; set; } = string.Empty;
+    public string PanelDescription { get; set; } = string.Empty;
+    public string PanelChannelId { get; set; } = string.Empty;
+    public string OpenCategoryId { get; set; } = string.Empty;
+    public string ArchiveCategoryId { get; set; } = string.Empty;
+    public List<string> SupportRoleIds { get; set; } = [];
+    public List<TicketCategoryDto> Categories { get; set; } = [];
+    public string PublishedChannelId { get; set; } = string.Empty;
+    public string PublishedMessageId { get; set; } = string.Empty;
+}
+
 public sealed class BotSyncResponse
 {
     public DateTimeOffset ServerTimeUtc { get; set; }
@@ -236,6 +344,7 @@ public sealed class BotSyncResponse
     public List<AuthoritativeAppliedLeaveDto> AuthoritativeLeave { get; set; } = [];
     public List<PendingMessageLogDirective> PendingMessageLogDirectives { get; set; } = [];
     public List<AuthoritativeAppliedMessageLogDto> AuthoritativeMessageLogs { get; set; } = [];
+    public List<PendingTicketPanelDirective> PendingTicketPanelDirectives { get; set; } = [];
 }
 
 public sealed class BotAckRequest
@@ -244,6 +353,8 @@ public sealed class BotAckRequest
     public string GuildId { get; set; } = string.Empty;
     public long Version { get; set; }
     public bool Success { get; set; }
+    public string? ChannelId { get; set; }
+    public string? MessageId { get; set; }
     public string? Reason { get; set; }
 }
 
@@ -410,4 +521,115 @@ public sealed class GuildMessageLogViewDto
     public MessageLogConfigDto? AppliedConfig { get; set; }
     public MessageLogAttemptDto? LatestAttempt { get; set; }
     public string CurrentStatusText { get; set; } = "尚未設定";
+}
+
+public sealed class SaveTicketSettingsRequest
+{
+    public string PanelLocale { get; set; } = "zh-TW";
+    public string PanelTitle { get; set; } = string.Empty;
+    public string PanelDescription { get; set; } = string.Empty;
+    public string PanelChannelId { get; set; } = string.Empty;
+    public string OpenCategoryId { get; set; } = string.Empty;
+    public string ArchiveCategoryId { get; set; } = string.Empty;
+    public List<string> SupportRoleIds { get; set; } = [];
+    public List<TicketCategoryDto> Categories { get; set; } = [];
+}
+
+public sealed class GuildCategoryOptionDto
+{
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public bool CanManageCategory { get; set; } = true;
+}
+
+public sealed class GuildRoleOptionDto
+{
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+}
+
+public sealed class TicketBotReadinessDto
+{
+    public bool Ready { get; set; } = true;
+    public bool CanManageChannels { get; set; } = true;
+    public bool CanManageRoles { get; set; } = true;
+    public bool CanSendPanelMessage { get; set; } = true;
+    public List<string> Issues { get; set; } = [];
+    public string FixGuidance { get; set; } = string.Empty;
+}
+
+public sealed class TicketSettingsViewDto
+{
+    public bool IsConfigured { get; set; }
+    public long SettingsVersion { get; set; }
+    public string UpdatedAtDisplay { get; set; } = string.Empty;
+    public string PanelLocale { get; set; } = "zh-TW";
+    public string PanelTitle { get; set; } = string.Empty;
+    public string PanelDescription { get; set; } = string.Empty;
+    public string PanelChannelId { get; set; } = string.Empty;
+    public string PanelChannelName { get; set; } = string.Empty;
+    public string OpenCategoryId { get; set; } = string.Empty;
+    public string OpenCategoryName { get; set; } = string.Empty;
+    public string ArchiveCategoryId { get; set; } = string.Empty;
+    public string ArchiveCategoryName { get; set; } = string.Empty;
+    public List<string> SupportRoleIds { get; set; } = [];
+    public List<GuildRoleOptionDto> SupportRoles { get; set; } = [];
+    public List<TicketCategoryDto> Categories { get; set; } = [];
+
+    public string PublishStatus { get; set; } = "Unpublished";
+    public string PublishStatusText { get; set; } = "尚未發布";
+    public long? PublishVersion { get; set; }
+    public string? PublishFailureReason { get; set; }
+    public string PublishUpdatedAtDisplay { get; set; } = string.Empty;
+
+    public string PublishedChannelId { get; set; } = string.Empty;
+    public string PublishedChannelName { get; set; } = string.Empty;
+    public string PublishedMessageId { get; set; } = string.Empty;
+    public string PublishedPanelUrl { get; set; } = string.Empty;
+    public string PublishedAtDisplay { get; set; } = string.Empty;
+}
+
+public sealed class TicketQueueSummaryCountsDto
+{
+    public int ActiveCount { get; set; }
+    public int OpenCount { get; set; }
+    public int ClaimedCount { get; set; }
+    public int ArchiveFailedCount { get; set; }
+    public int ClosedCount { get; set; }
+    public int TotalCount { get; set; }
+}
+
+public sealed class TicketQueueItemDto
+{
+    public long TicketId { get; set; }
+    public string GuildId { get; set; } = string.Empty;
+    public long TicketNumber { get; set; }
+    public string TicketNumberDisplay { get; set; } = string.Empty;
+    public string CategoryId { get; set; } = string.Empty;
+    public string CategoryName { get; set; } = string.Empty;
+    public string Status { get; set; } = string.Empty;
+    public string StatusText { get; set; } = string.Empty;
+    public string CreatedAtDisplay { get; set; } = string.Empty;
+    public string? ClaimedByUserId { get; set; }
+    public string ClaimedByDisplay { get; set; } = "尚未指派";
+    public string ChannelId { get; set; } = string.Empty;
+    public bool ChannelExists { get; set; } = true;
+    public string DiscordChannelUrl { get; set; } = string.Empty;
+    public string? LastError { get; set; }
+}
+
+public sealed class GuildTicketCenterViewDto
+{
+    public string GuildId { get; set; } = string.Empty;
+    public string GuildName { get; set; } = string.Empty;
+    public string BotConnectionStatus { get; set; } = "未知";
+    public List<GuildChannelOptionDto> SendableChannels { get; set; } = [];
+    public List<GuildCategoryOptionDto> DiscordCategories { get; set; } = [];
+    public List<GuildRoleOptionDto> GuildRoles { get; set; } = [];
+    public TicketBotReadinessDto BotReadiness { get; set; } = new();
+    public TicketSettingsViewDto Settings { get; set; } = new();
+    public string FilterStatus { get; set; } = "active";
+    public string FilterCategoryId { get; set; } = string.Empty;
+    public TicketQueueSummaryCountsDto QueueCounts { get; set; } = new();
+    public List<TicketQueueItemDto> Tickets { get; set; } = [];
 }

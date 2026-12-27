@@ -172,6 +172,47 @@ public interface IWelcomePersistenceBackend
     Task AppendFailureAsync(ApplyFailureEntry entry, int maxRecords, CancellationToken ct = default);
 
     Task<IReadOnlyList<ApplyFailureEntry>> GetRecentFailuresAsync(int limit, CancellationToken ct = default);
+
+    Task<Dictionary<string, GuildTicketSettingsState>> GetAllTicketSettingsStatesAsync(CancellationToken ct = default);
+
+    Task<GuildTicketSettingsState?> GetTicketSettingsStateAsync(string guildId, CancellationToken ct = default);
+
+    Task<GuildTicketSettingsState> SaveTicketSettingsAtomicAsync(
+        string guildId,
+        SaveTicketSettingsRequest request,
+        string updatedByUserId,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default);
+
+    Task<GuildTicketSettingsState> RequestTicketPanelPublishAtomicAsync(
+        string guildId,
+        string requestedByUserId,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default);
+
+    Task<bool> AckTicketPanelPublishAtomicAsync(
+        string guildId,
+        long publishVersion,
+        bool success,
+        string? channelId,
+        string? messageId,
+        string? failureReason,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default);
+
+    Task<IReadOnlyList<GuildTicketRecord>> GetGuildTicketsAsync(
+        string guildId,
+        CancellationToken ct = default);
+
+    Task<GuildTicketRecord?> GetTicketByIdAsync(
+        long ticketId,
+        CancellationToken ct = default);
+
+    Task<int> SyncTicketChannelPresenceAtomicAsync(
+        string guildId,
+        IReadOnlyList<string> liveChannelIds,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default);
 }
 
 public sealed class PortalRuntimeMetadata
@@ -200,6 +241,54 @@ public static class ChannelListNormalizer
             {
                 list.Add(trimmed);
             }
+        }
+
+        return list;
+    }
+}
+
+public static class TicketCategoryListNormalizer
+{
+    public static string NormalizePanelLocale(string? raw)
+    {
+        var trimmed = raw?.Trim() ?? string.Empty;
+        return trimmed is "zh-TW" or "en-US" or "ja" ? trimmed : "zh-TW";
+    }
+
+    public static List<TicketCategoryDto> Normalize(IEnumerable<TicketCategoryDto>? raw)
+    {
+        var list = new List<TicketCategoryDto>();
+        if (raw is null)
+        {
+            return list;
+        }
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var order = 0;
+        foreach (var item in raw)
+        {
+            if (item is null)
+            {
+                continue;
+            }
+
+            var id = item.CategoryId?.Trim() ?? string.Empty;
+            var name = item.Name?.Trim() ?? string.Empty;
+            if (id.Length == 0 || name.Length == 0 || !seen.Add(id))
+            {
+                continue;
+            }
+
+            var desc = item.Description?.Trim() ?? string.Empty;
+            order++;
+            list.Add(new TicketCategoryDto
+            {
+                CategoryId = id.Length > 64 ? id[..64] : id,
+                Name = name.Length > 80 ? name[..80] : name,
+                Description = desc.Length > 100 ? desc[..100] : desc,
+                Enabled = item.Enabled,
+                SortOrder = order
+            });
         }
 
         return list;
@@ -566,6 +655,175 @@ public sealed class SupabaseWelcomePersistenceBackend : IWelcomePersistenceBacke
         }).ToList();
     }
 
+    public async Task<Dictionary<string, GuildTicketSettingsState>> GetAllTicketSettingsStatesAsync(CancellationToken ct = default)
+    {
+        using var req = CreateRequest(HttpMethod.Get, "/rest/v1/guild_ticket_settings?select=*");
+        using var resp = await SendRequiredAsync(req, ct);
+        var rows = await JsonSerializer.DeserializeAsync<List<SupabaseTicketSettingsRow>>(
+            await resp.Content.ReadAsStreamAsync(ct),
+            SnakeCaseJsonOptions,
+            ct) ?? [];
+
+        var map = new Dictionary<string, GuildTicketSettingsState>(StringComparer.Ordinal);
+        foreach (var row in rows)
+        {
+            if (string.IsNullOrWhiteSpace(row.GuildId))
+            {
+                continue;
+            }
+            map[row.GuildId] = MapTicketSettingsRowToDomain(row);
+        }
+
+        return map;
+    }
+
+    public async Task<GuildTicketSettingsState?> GetTicketSettingsStateAsync(string guildId, CancellationToken ct = default)
+    {
+        var encodedId = Uri.EscapeDataString(guildId);
+        using var req = CreateRequest(HttpMethod.Get, $"/rest/v1/guild_ticket_settings?guild_id=eq.{encodedId}&select=*&limit=1");
+        using var resp = await SendRequiredAsync(req, ct);
+        var rows = await JsonSerializer.DeserializeAsync<List<SupabaseTicketSettingsRow>>(
+            await resp.Content.ReadAsStreamAsync(ct),
+            SnakeCaseJsonOptions,
+            ct);
+
+        var first = rows?.FirstOrDefault();
+        return first is null ? null : MapTicketSettingsRowToDomain(first);
+    }
+
+    public async Task<GuildTicketSettingsState> SaveTicketSettingsAtomicAsync(
+        string guildId,
+        SaveTicketSettingsRequest request,
+        string updatedByUserId,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        var normalizedCategories = TicketCategoryListNormalizer.Normalize(request.Categories)
+            .Select(c => new SupabaseTicketCategoryItem
+            {
+                CategoryId = c.CategoryId,
+                Name = c.Name,
+                Description = c.Description,
+                Enabled = c.Enabled,
+                SortOrder = c.SortOrder
+            })
+            .ToList();
+
+        var args = new
+        {
+            p_guild_id = guildId,
+            p_panel_locale = TicketCategoryListNormalizer.NormalizePanelLocale(request.PanelLocale),
+            p_panel_title = request.PanelTitle?.Trim() ?? string.Empty,
+            p_panel_description = request.PanelDescription?.Trim() ?? string.Empty,
+            p_panel_channel_id = request.PanelChannelId?.Trim() ?? string.Empty,
+            p_open_category_id = request.OpenCategoryId?.Trim() ?? string.Empty,
+            p_archive_category_id = request.ArchiveCategoryId?.Trim() ?? string.Empty,
+            p_support_role_ids = ChannelListNormalizer.Normalize(request.SupportRoleIds),
+            p_categories = normalizedCategories,
+            p_updated_by = updatedByUserId
+        };
+
+        var row = await InvokeSingleRowRpcAsync<SupabaseTicketSettingsRow>("save_guild_ticket_settings", args, ct);
+        return MapTicketSettingsRowToDomain(row);
+    }
+
+    public async Task<GuildTicketSettingsState> RequestTicketPanelPublishAtomicAsync(
+        string guildId,
+        string requestedByUserId,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        var args = new
+        {
+            p_guild_id = guildId,
+            p_requested_by = requestedByUserId
+        };
+
+        var row = await InvokeSingleRowRpcAsync<SupabaseTicketSettingsRow>("request_ticket_panel_publish", args, ct);
+        return MapTicketSettingsRowToDomain(row);
+    }
+
+    public async Task<bool> AckTicketPanelPublishAtomicAsync(
+        string guildId,
+        long publishVersion,
+        bool success,
+        string? channelId,
+        string? messageId,
+        string? failureReason,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        return await InvokeBoolRpcAsync(
+            "ack_ticket_panel_publish",
+            new
+            {
+                p_guild_id = guildId,
+                p_publish_version = publishVersion,
+                p_success = success,
+                p_channel_id = channelId?.Trim() ?? string.Empty,
+                p_message_id = messageId?.Trim() ?? string.Empty,
+                p_reason = failureReason
+            },
+            ct);
+    }
+
+    public async Task<IReadOnlyList<GuildTicketRecord>> GetGuildTicketsAsync(
+        string guildId,
+        CancellationToken ct = default)
+    {
+        var encodedId = Uri.EscapeDataString(guildId);
+        using var req = CreateRequest(
+            HttpMethod.Get,
+            $"/rest/v1/guild_tickets?guild_id=eq.{encodedId}&select=id,guild_id,ticket_number,requester_user_id,requester_display_name,category_id,category_name,status,channel_id,control_message_id,channel_exists,claimed_by_user_id,claimed_by_display_name,claimed_at,closed_by_user_id,closed_by_display_name,closed_at,last_error,created_at,updated_at&order=ticket_number.desc");
+        using var resp = await SendRequiredAsync(req, ct);
+        var rows = await JsonSerializer.DeserializeAsync<List<SupabaseTicketRow>>(
+            await resp.Content.ReadAsStreamAsync(ct),
+            SnakeCaseJsonOptions,
+            ct) ?? [];
+
+        return rows.Select(MapTicketRowToDomain).ToList();
+    }
+
+    public async Task<GuildTicketRecord?> GetTicketByIdAsync(
+        long ticketId,
+        CancellationToken ct = default)
+    {
+        using var req = CreateRequest(
+            HttpMethod.Get,
+            $"/rest/v1/guild_tickets?id=eq.{ticketId}&select=id,guild_id,ticket_number,requester_user_id,requester_display_name,category_id,category_name,status,channel_id,control_message_id,channel_exists,claimed_by_user_id,claimed_by_display_name,claimed_at,closed_by_user_id,closed_by_display_name,closed_at,last_error,created_at,updated_at&limit=1");
+        using var resp = await SendRequiredAsync(req, ct);
+        var rows = await JsonSerializer.DeserializeAsync<List<SupabaseTicketRow>>(
+            await resp.Content.ReadAsStreamAsync(ct),
+            SnakeCaseJsonOptions,
+            ct);
+
+        var first = rows?.FirstOrDefault();
+        return first is null ? null : MapTicketRowToDomain(first);
+    }
+
+    public async Task<int> SyncTicketChannelPresenceAtomicAsync(
+        string guildId,
+        IReadOnlyList<string> liveChannelIds,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        var payload = JsonSerializer.Serialize(
+            new
+            {
+                p_guild_id = guildId,
+                p_live_channel_ids = ChannelListNormalizer.Normalize(liveChannelIds)
+            },
+            SnakeCaseJsonOptions);
+        using var req = CreateRequest(HttpMethod.Post, "/rest/v1/rpc/sync_guild_ticket_channel_presence");
+        req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+
+        using var resp = await SendRequiredAsync(req, ct);
+        return await JsonSerializer.DeserializeAsync<int>(
+            await resp.Content.ReadAsStreamAsync(ct),
+            SnakeCaseJsonOptions,
+            ct);
+    }
+
     private async Task<TRow> InvokeSingleRowRpcAsync<TRow>(
         string functionName,
         object args,
@@ -928,6 +1186,134 @@ public sealed class SupabaseWelcomePersistenceBackend : IWelcomePersistenceBacke
         public string GuildName { get; set; } = string.Empty;
         public long? Version { get; set; }
         public string Reason { get; set; } = string.Empty;
+    }
+
+    private static GuildTicketSettingsState MapTicketSettingsRowToDomain(SupabaseTicketSettingsRow row)
+    {
+        var rawCats = (row.Categories ?? [])
+            .Select(c => new TicketCategoryDto
+            {
+                CategoryId = c.CategoryId ?? string.Empty,
+                Name = c.Name ?? string.Empty,
+                Description = c.Description ?? string.Empty,
+                Enabled = c.Enabled ?? true,
+                SortOrder = c.SortOrder ?? 1
+            });
+
+        return new GuildTicketSettingsState
+        {
+            GuildId = row.GuildId,
+            PanelLocale = TicketCategoryListNormalizer.NormalizePanelLocale(row.PanelLocale),
+            PanelTitle = row.PanelTitle?.Trim() ?? string.Empty,
+            PanelDescription = row.PanelDescription?.Trim() ?? string.Empty,
+            PanelChannelId = row.PanelChannelId?.Trim() ?? string.Empty,
+            OpenCategoryId = row.OpenCategoryId?.Trim() ?? string.Empty,
+            ArchiveCategoryId = row.ArchiveCategoryId?.Trim() ?? string.Empty,
+            SupportRoleIds = ChannelListNormalizer.Normalize(row.SupportRoleIds),
+            Categories = TicketCategoryListNormalizer.Normalize(rawCats),
+            SettingsVersion = Math.Max(1L, row.SettingsVersion ?? 1L),
+            SettingsUpdatedAtUtc = row.SettingsUpdatedAt ?? row.UpdatedAt ?? DateTimeOffset.UnixEpoch,
+            SettingsUpdatedByUserId = row.SettingsUpdatedBy ?? string.Empty,
+            NextPublishVersion = Math.Max(1L, row.NextPublishVersion ?? 1L),
+            PublishVersion = row.PublishVersion,
+            PublishStatus = row.PublishStatus,
+            PublishFailureReason = row.PublishFailureReason,
+            PublishUpdatedAtUtc = row.PublishUpdatedAt,
+            PublishUpdatedByUserId = row.PublishUpdatedBy,
+            PublishedChannelId = row.PublishedChannelId?.Trim() ?? string.Empty,
+            PublishedMessageId = row.PublishedMessageId?.Trim() ?? string.Empty,
+            PublishedVersion = row.PublishedVersion,
+            PublishedAtUtc = row.PublishedAt,
+            NextTicketNumber = Math.Max(1L, row.NextTicketNumber ?? 1L)
+        };
+    }
+
+    private static GuildTicketRecord MapTicketRowToDomain(SupabaseTicketRow row)
+    {
+        return new GuildTicketRecord
+        {
+            Id = row.Id,
+            GuildId = row.GuildId ?? string.Empty,
+            TicketNumber = Math.Max(1L, row.TicketNumber),
+            RequesterUserId = row.RequesterUserId ?? string.Empty,
+            RequesterDisplayName = row.RequesterDisplayName ?? string.Empty,
+            CategoryId = row.CategoryId ?? string.Empty,
+            CategoryName = row.CategoryName ?? string.Empty,
+            Status = string.IsNullOrWhiteSpace(row.Status) ? "Open" : row.Status!,
+            ChannelId = row.ChannelId?.Trim() ?? string.Empty,
+            ControlMessageId = row.ControlMessageId?.Trim() ?? string.Empty,
+            ChannelExists = row.ChannelExists ?? true,
+            ClaimedByUserId = row.ClaimedByUserId,
+            ClaimedByDisplayName = row.ClaimedByDisplayName,
+            ClaimedAtUtc = row.ClaimedAt,
+            ClosedByUserId = row.ClosedByUserId,
+            ClosedByDisplayName = row.ClosedByDisplayName,
+            ClosedAtUtc = row.ClosedAt,
+            LastError = row.LastError,
+            CreatedAtUtc = row.CreatedAt ?? DateTimeOffset.UnixEpoch,
+            UpdatedAtUtc = row.UpdatedAt ?? row.CreatedAt ?? DateTimeOffset.UnixEpoch
+        };
+    }
+
+    private sealed class SupabaseTicketCategoryItem
+    {
+        public string? CategoryId { get; set; }
+        public string? Name { get; set; }
+        public string? Description { get; set; }
+        public bool? Enabled { get; set; }
+        public int? SortOrder { get; set; }
+    }
+
+    private sealed class SupabaseTicketSettingsRow
+    {
+        public string GuildId { get; set; } = string.Empty;
+        public string? PanelLocale { get; set; }
+        public string? PanelTitle { get; set; }
+        public string? PanelDescription { get; set; }
+        public string? PanelChannelId { get; set; }
+        public string? OpenCategoryId { get; set; }
+        public string? ArchiveCategoryId { get; set; }
+        public List<string>? SupportRoleIds { get; set; }
+        public List<SupabaseTicketCategoryItem>? Categories { get; set; }
+        public long? SettingsVersion { get; set; }
+        public DateTimeOffset? SettingsUpdatedAt { get; set; }
+        public string? SettingsUpdatedBy { get; set; }
+        public long? NextPublishVersion { get; set; }
+        public long? PublishVersion { get; set; }
+        public string? PublishStatus { get; set; }
+        public string? PublishFailureReason { get; set; }
+        public DateTimeOffset? PublishUpdatedAt { get; set; }
+        public string? PublishUpdatedBy { get; set; }
+        public string? PublishedChannelId { get; set; }
+        public string? PublishedMessageId { get; set; }
+        public long? PublishedVersion { get; set; }
+        public DateTimeOffset? PublishedAt { get; set; }
+        public long? NextTicketNumber { get; set; }
+        public DateTimeOffset? UpdatedAt { get; set; }
+    }
+
+    private sealed class SupabaseTicketRow
+    {
+        public long Id { get; set; }
+        public string? GuildId { get; set; }
+        public long TicketNumber { get; set; }
+        public string? RequesterUserId { get; set; }
+        public string? RequesterDisplayName { get; set; }
+        public string? CategoryId { get; set; }
+        public string? CategoryName { get; set; }
+        public string? Status { get; set; }
+        public string? ChannelId { get; set; }
+        public string? ControlMessageId { get; set; }
+        public bool? ChannelExists { get; set; }
+        public string? ClaimedByUserId { get; set; }
+        public string? ClaimedByDisplayName { get; set; }
+        public DateTimeOffset? ClaimedAt { get; set; }
+        public string? ClosedByUserId { get; set; }
+        public string? ClosedByDisplayName { get; set; }
+        public DateTimeOffset? ClosedAt { get; set; }
+        public string? LastError { get; set; }
+        public DateTimeOffset? CreatedAt { get; set; }
+        public DateTimeOffset? UpdatedAt { get; set; }
     }
 }
 
@@ -1783,6 +2169,265 @@ public sealed class FileWelcomePersistenceBackend : IWelcomePersistenceBackend
                 .OrderByDescending(f => f.TimestampUtc)
                 .Take(Math.Max(1, limit))
                 .ToList();
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<Dictionary<string, GuildTicketSettingsState>> GetAllTicketSettingsStatesAsync(CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            return new Dictionary<string, GuildTicketSettingsState>(state.TicketSettingsStates, StringComparer.Ordinal);
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<GuildTicketSettingsState?> GetTicketSettingsStateAsync(string guildId, CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            return state.TicketSettingsStates.TryGetValue(guildId, out var found) ? found : null;
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<GuildTicketSettingsState> SaveTicketSettingsAtomicAsync(
+        string guildId,
+        SaveTicketSettingsRequest request,
+        string updatedByUserId,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            if (!state.TicketSettingsStates.TryGetValue(guildId, out var existing))
+            {
+                existing = new GuildTicketSettingsState
+                {
+                    GuildId = guildId,
+                    SettingsVersion = 0,
+                    NextPublishVersion = 1,
+                    NextTicketNumber = 1
+                };
+                state.TicketSettingsStates[guildId] = existing;
+            }
+
+            existing.PanelLocale = TicketCategoryListNormalizer.NormalizePanelLocale(request.PanelLocale);
+            var title = request.PanelTitle?.Trim() ?? string.Empty;
+            var desc = request.PanelDescription?.Trim() ?? string.Empty;
+            existing.PanelTitle = title.Length > 120 ? title[..120] : title;
+            existing.PanelDescription = desc.Length > 2000 ? desc[..2000] : desc;
+            existing.PanelChannelId = request.PanelChannelId?.Trim() ?? string.Empty;
+            existing.OpenCategoryId = request.OpenCategoryId?.Trim() ?? string.Empty;
+            existing.ArchiveCategoryId = request.ArchiveCategoryId?.Trim() ?? string.Empty;
+            existing.SupportRoleIds = ChannelListNormalizer.Normalize(request.SupportRoleIds);
+            existing.Categories = TicketCategoryListNormalizer.Normalize(request.Categories);
+            existing.SettingsVersion = Math.Max(1L, existing.SettingsVersion + 1L);
+            existing.SettingsUpdatedAtUtc = nowUtc;
+            existing.SettingsUpdatedByUserId = updatedByUserId;
+
+            await SaveAtomicUnlockedAsync(state, ct);
+            return existing;
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<GuildTicketSettingsState> RequestTicketPanelPublishAtomicAsync(
+        string guildId,
+        string requestedByUserId,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            if (!state.TicketSettingsStates.TryGetValue(guildId, out var existing))
+            {
+                throw new InvalidOperationException($"Ticket settings not configured for guild {guildId}.");
+            }
+
+            var pVer = Math.Max(
+                existing.NextPublishVersion,
+                Math.Max(existing.PublishVersion ?? 0L, existing.PublishedVersion ?? 0L) + 1L);
+            existing.NextPublishVersion = pVer + 1L;
+            existing.PublishVersion = pVer;
+            existing.PublishStatus = "Pending";
+            existing.PublishFailureReason = null;
+            existing.PublishUpdatedAtUtc = nowUtc;
+            existing.PublishUpdatedByUserId = requestedByUserId;
+
+            await SaveAtomicUnlockedAsync(state, ct);
+            return existing;
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<bool> AckTicketPanelPublishAtomicAsync(
+        string guildId,
+        long publishVersion,
+        bool success,
+        string? channelId,
+        string? messageId,
+        string? failureReason,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            if (!state.TicketSettingsStates.TryGetValue(guildId, out var existing) ||
+                existing.PublishVersion != publishVersion ||
+                !string.Equals(existing.PublishStatus, "Pending", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (success)
+            {
+                existing.PublishStatus = "Published";
+                existing.PublishFailureReason = null;
+                existing.PublishUpdatedAtUtc = nowUtc;
+                existing.PublishedChannelId = channelId?.Trim() ?? string.Empty;
+                existing.PublishedMessageId = messageId?.Trim() ?? string.Empty;
+                existing.PublishedVersion = publishVersion;
+                existing.PublishedAtUtc = nowUtc;
+            }
+            else
+            {
+                existing.PublishStatus = "Failed";
+                existing.PublishFailureReason = string.IsNullOrWhiteSpace(failureReason)
+                    ? "Bot 發布工單面板時回報未知錯誤"
+                    : failureReason.Trim();
+                existing.PublishUpdatedAtUtc = nowUtc;
+            }
+
+            await SaveAtomicUnlockedAsync(state, ct);
+            return true;
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<GuildTicketRecord>> GetGuildTicketsAsync(
+        string guildId,
+        CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            return state.Tickets
+                .Where(t => string.Equals(t.GuildId, guildId, StringComparison.Ordinal))
+                .OrderByDescending(t => t.TicketNumber)
+                .ToList();
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<GuildTicketRecord?> GetTicketByIdAsync(
+        long ticketId,
+        CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            return state.Tickets.FirstOrDefault(t => t.Id == ticketId);
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task<int> SyncTicketChannelPresenceAtomicAsync(
+        string guildId,
+        IReadOnlyList<string> liveChannelIds,
+        DateTimeOffset nowUtc,
+        CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            var liveSet = new HashSet<string>(ChannelListNormalizer.Normalize(liveChannelIds), StringComparer.Ordinal);
+            var updated = 0;
+            foreach (var t in state.Tickets)
+            {
+                if (!string.Equals(t.GuildId, guildId, StringComparison.Ordinal) || string.IsNullOrWhiteSpace(t.ChannelId))
+                {
+                    continue;
+                }
+                var exists = liveSet.Contains(t.ChannelId.Trim());
+                if (t.ChannelExists != exists)
+                {
+                    t.ChannelExists = exists;
+                    t.UpdatedAtUtc = nowUtc;
+                    updated++;
+                }
+            }
+
+            if (updated > 0)
+            {
+                await SaveAtomicUnlockedAsync(state, ct);
+            }
+
+            return updated;
+        }
+        finally
+        {
+            _fileLock.Release();
+        }
+    }
+
+    public async Task UpsertTicketRecordAsync(GuildTicketRecord record, CancellationToken ct = default)
+    {
+        await _fileLock.WaitAsync(ct);
+        try
+        {
+            var state = await LoadOrCreateUnlockedAsync(ct);
+            var idx = state.Tickets.FindIndex(t => t.Id == record.Id);
+            if (idx >= 0)
+            {
+                state.Tickets[idx] = record;
+            }
+            else
+            {
+                if (record.Id <= 0)
+                {
+                    record.Id = state.Tickets.Count == 0 ? 1L : state.Tickets.Max(t => t.Id) + 1L;
+                }
+                state.Tickets.Add(record);
+            }
+            await SaveAtomicUnlockedAsync(state, ct);
         }
         finally
         {

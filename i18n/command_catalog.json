@@ -843,6 +843,23 @@
         "common.pagination.prev",
         "common.pagination.next"
       ]
+    },
+    "my_ticket": {
+      "commandId": "my_ticket",
+      "registeredName": "my_ticket",
+      "nameId": "cmd.my_ticket.name",
+      "category": "support",
+      "cog": "Ticket",
+      "dmPermission": false,
+      "requiredPermissions": [],
+      "descriptionId": "cmd.my_ticket.desc",
+      "options": [],
+      "responseIds": [
+        "ticket.reply.guild_only",
+        "ticket.reply.no_active_ticket",
+        "ticket.reply.my_ticket_info",
+        "ticket.reply.channel_missing_inline"
+      ]
     }
   }
 }

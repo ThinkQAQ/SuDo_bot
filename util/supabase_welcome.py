@@ -296,6 +296,117 @@ class SupabaseWelcomeClient:
                 f"Supabase force UPSERT guild_message_log_settings {row.get('guild_id')} failed with HTTP {status}"
             )
 
+    # --- Ticket Center Persistence & Atomic RPCs ---
+
+    def fetch_all_ticket_settings_rows(self) -> List[Dict[str, Any]]:
+        status, body = self._request("GET", "/rest/v1/guild_ticket_settings?select=*")
+        if status == 404:
+            return []
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase GET guild_ticket_settings failed with HTTP {status}")
+        if not body.strip():
+            return []
+        parsed = json.loads(body)
+        return parsed if isinstance(parsed, list) else []
+
+    def fetch_ticket_settings_row(self, guild_id: str) -> Optional[Dict[str, Any]]:
+        encoded_id = quote(str(guild_id), safe="")
+        status, body = self._request(
+            "GET",
+            f"/rest/v1/guild_ticket_settings?guild_id=eq.{encoded_id}&select=*&limit=1",
+        )
+        if status == 404:
+            return None
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase GET guild_ticket_settings {guild_id} failed with HTTP {status}")
+        rows = json.loads(body) if body.strip() else []
+        return rows[0] if isinstance(rows, list) and rows else None
+
+    def fetch_guild_tickets(self, guild_id: str, statuses: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        encoded_gid = quote(str(guild_id), safe="")
+        query = f"/rest/v1/guild_tickets?guild_id=eq.{encoded_gid}&select=*&order=ticket_number.desc"
+        if statuses:
+            cleaned = [quote(s.strip(), safe="") for s in statuses if s and s.strip()]
+            if cleaned:
+                query += f"&status=in.({','.join(cleaned)})"
+        status, body = self._request("GET", query)
+        if status == 404:
+            return []
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase GET guild_tickets {guild_id} failed with HTTP {status}")
+        rows = json.loads(body) if body.strip() else []
+        return rows if isinstance(rows, list) else []
+
+    def fetch_active_user_ticket(self, guild_id: str, user_id: str) -> Optional[Dict[str, Any]]:
+        encoded_gid = quote(str(guild_id), safe="")
+        encoded_uid = quote(str(user_id), safe="")
+        status, body = self._request(
+            "GET",
+            f"/rest/v1/guild_tickets?guild_id=eq.{encoded_gid}&requester_user_id=eq.{encoded_uid}"
+            "&status=in.(Creating,Open,Claimed,Archiving,ArchiveFailed)&select=*&order=id.desc&limit=1",
+        )
+        if status == 404:
+            return None
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase GET active ticket {guild_id}/{user_id} failed with HTTP {status}")
+        rows = json.loads(body) if body.strip() else []
+        return rows[0] if isinstance(rows, list) and rows else None
+
+    def fetch_guild_ticket_by_id(self, guild_id: str, ticket_id: int) -> Optional[Dict[str, Any]]:
+        encoded_gid = quote(str(guild_id), safe="")
+        status, body = self._request(
+            "GET",
+            f"/rest/v1/guild_tickets?guild_id=eq.{encoded_gid}&id=eq.{int(ticket_id)}&select=*&limit=1",
+        )
+        if status == 404:
+            return None
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase GET ticket {guild_id}/{ticket_id} failed with HTTP {status}")
+        rows = json.loads(body) if body.strip() else []
+        return rows[0] if isinstance(rows, list) and rows else None
+
+    def invoke_ticket_rpc_json(self, fn_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        payload = json.dumps(args, ensure_ascii=False)
+        status, body = self._request(
+            "POST",
+            f"/rest/v1/rpc/{fn_name}",
+            body=payload,
+            extra_headers={"Content-Type": "application/json"},
+        )
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase RPC {fn_name} failed with HTTP {status}")
+        if not body.strip():
+            return {}
+        parsed = json.loads(body)
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            return parsed[0]
+        if isinstance(parsed, dict):
+            return parsed
+        return {"result": parsed}
+
+    def sync_ticket_channel_presence_atomic(self, guild_id: str, live_channel_ids: List[str]) -> int:
+        payload = json.dumps(
+            {
+                "p_guild_id": str(guild_id).strip(),
+                "p_live_channel_ids": [str(cid).strip() for cid in (live_channel_ids or []) if str(cid).strip()],
+            },
+            ensure_ascii=False,
+        )
+        status, body = self._request(
+            "POST",
+            "/rest/v1/rpc/sync_guild_ticket_channel_presence",
+            body=payload,
+            extra_headers={"Content-Type": "application/json"},
+        )
+        if status == 404:
+            return 0
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Supabase RPC sync_guild_ticket_channel_presence failed with HTTP {status}")
+        try:
+            return int(json.loads(body)) if body.strip() else 0
+        except Exception:
+            return 0
+
     def _request(
         self,
         method: str,

@@ -162,7 +162,7 @@ class DiscordCommandI18nTests(unittest.IsolatedAsyncioTestCase):
         catalog = json.loads(COMMAND_CATALOG_PATH.read_text(encoding="utf-8"))
         catalog_cmds = catalog["commands"]
 
-        expected_31 = {
+        expected_32 = {
             "helping",
             "avatar",
             "set_join_ch",
@@ -194,8 +194,9 @@ class DiscordCommandI18nTests(unittest.IsolatedAsyncioTestCase):
             "remove_reminder",
             "set_role",
             "list_role_msg",
+            "my_ticket",
         }
-        self.assertEqual(set(catalog_cmds.keys()), expected_31)
+        self.assertEqual(set(catalog_cmds.keys()), expected_32)
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_json_dir = os.path.join(tmp_dir, "json")
@@ -238,7 +239,7 @@ class DiscordCommandI18nTests(unittest.IsolatedAsyncioTestCase):
                         msg_cog.clean_audit_variable.cancel()
 
                     registered_names = {cmd.name for cmd in bot.slash_commands}
-                    self.assertEqual(registered_names, expected_31)
+                    self.assertEqual(registered_names, expected_32)
                     seen_cmd_names_by_locale = {loc: set() for loc in ("zh-TW", "en-US", "en-GB", "ja")}
 
                     for cmd in bot.slash_commands:
@@ -333,7 +334,7 @@ class DiscordCommandI18nTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIn(resp_id, get_i18n().get_bundle("ja"))
 
                     for loc_code in ("zh-TW", "en-US", "en-GB", "ja"):
-                        self.assertEqual(len(seen_cmd_names_by_locale[loc_code]), 31)
+                        self.assertEqual(len(seen_cmd_names_by_locale[loc_code]), 32)
             finally:
                 os.chdir(repo_root)
                 set_welcome_store(None)

@@ -30,6 +30,10 @@ class _MockSupabaseState:
         self.lock = threading.Lock()
         self.welcome_rows: dict[str, dict] = {}
         self.message_log_rows: dict[str, dict] = {}
+        self.ticket_settings_rows: dict[str, dict] = {}
+        self.ticket_rows: dict[int, dict] = {}
+        self.ticket_audit_rows: list[dict] = []
+        self.next_ticket_row_id: int = 1
         self.failure_rows: list[dict] = []
         self.raw_welcome_table_post_count = 0
         self.rpc_pre_hook = None
@@ -120,6 +124,65 @@ def _dedupe_str_list(items) -> list[str]:
     return out
 
 
+def _normalize_ticket_categories_list(raw_cats) -> list[dict]:
+    out: list[dict] = []
+    seen = set()
+    order = 0
+    for c in raw_cats or []:
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("category_id") or c.get("categoryId") or "").strip()[:64]
+        cname = str(c.get("name") or "").strip()[:80]
+        if not cid or not cname or cid in seen:
+            continue
+        seen.add(cid)
+        order += 1
+        out.append(
+            {
+                "category_id": cid,
+                "name": cname,
+                "description": str(c.get("description") or "").strip()[:100],
+                "enabled": bool(c.get("enabled", True)),
+                "sort_order": order,
+            }
+        )
+    return out
+
+
+def _ensure_ticket_settings_row_locked(state: _MockSupabaseState, gid: str) -> dict:
+    row = state.ticket_settings_rows.get(gid)
+    if row is None:
+        now_iso = _now_iso()
+        row = {
+            "guild_id": gid,
+            "panel_locale": "zh-TW",
+            "panel_title": "",
+            "panel_description": "",
+            "panel_channel_id": "",
+            "open_category_id": "",
+            "archive_category_id": "",
+            "support_role_ids": [],
+            "categories": [],
+            "settings_version": 0,
+            "settings_updated_at": now_iso,
+            "settings_updated_by": "",
+            "next_publish_version": 1,
+            "publish_version": None,
+            "publish_status": None,
+            "publish_failure_reason": None,
+            "publish_updated_at": None,
+            "publish_updated_by": None,
+            "published_channel_id": "",
+            "published_message_id": "",
+            "published_version": None,
+            "published_at": None,
+            "next_ticket_number": 1,
+            "updated_at": now_iso,
+        }
+        state.ticket_settings_rows[gid] = row
+    return row
+
+
 def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer, _MockSupabaseState, str]:
     state = _MockSupabaseState(expected_key)
 
@@ -191,6 +254,57 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                         snapshot = [dict(row)] if row is not None else []
                     else:
                         snapshot = [dict(r) for r in state.message_log_rows.values()]
+                self._send_json(200, snapshot)
+                return
+
+            if parsed.path == "/rest/v1/guild_ticket_settings":
+                with state.lock:
+                    if "guild_id" in qs:
+                        expr = qs["guild_id"][0]
+                        m = re.match(r"^eq\.(.+)$", expr)
+                        gid = unquote(m.group(1)) if m else ""
+                        row = state.ticket_settings_rows.get(gid)
+                        snapshot = [json.loads(json.dumps(row))] if row is not None else []
+                    else:
+                        snapshot = [json.loads(json.dumps(r)) for r in state.ticket_settings_rows.values()]
+                self._send_json(200, snapshot)
+                return
+
+            if parsed.path == "/rest/v1/guild_tickets":
+                with state.lock:
+                    items = [dict(r) for r in state.ticket_rows.values()]
+                    if "id" in qs:
+                        m = re.match(r"^eq\.(\d+)$", qs["id"][0])
+                        tid = int(m.group(1)) if m else -1
+                        items = [r for r in items if int(r["id"]) == tid]
+                    if "guild_id" in qs:
+                        m = re.match(r"^eq\.(.+)$", qs["guild_id"][0])
+                        gid = unquote(m.group(1)) if m else ""
+                        items = [r for r in items if r["guild_id"] == gid]
+                    if "requester_user_id" in qs:
+                        m = re.match(r"^eq\.(.+)$", qs["requester_user_id"][0])
+                        uid = unquote(m.group(1)) if m else ""
+                        items = [r for r in items if r["requester_user_id"] == uid]
+                    if "status" in qs:
+                        st_expr = qs["status"][0]
+                        m_eq = re.match(r"^eq\.(.+)$", st_expr)
+                        m_in = re.match(r"^in\.\((.+)\)$", st_expr)
+                        if m_eq:
+                            st_val = unquote(m_eq.group(1))
+                            items = [r for r in items if r["status"] == st_val]
+                        elif m_in:
+                            allowed = {s.strip() for s in m_in.group(1).split(",") if s.strip()}
+                            items = [r for r in items if r["status"] in allowed]
+                    items.sort(key=lambda r: int(r["ticket_number"]), reverse=True)
+                    if "limit" in qs:
+                        lim = int(qs["limit"][0])
+                        items = items[:lim]
+                self._send_json(200, items)
+                return
+
+            if parsed.path == "/rest/v1/guild_ticket_audit_logs":
+                with state.lock:
+                    snapshot = [dict(r) for r in reversed(state.ticket_audit_rows)]
                 self._send_json(200, snapshot)
                 return
 
@@ -591,6 +705,310 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                 row["updated_at"] = now_iso
 
                 return 200, [dict(row)]
+
+            if fn_name == "save_guild_ticket_settings":
+                gid = str(args["p_guild_id"]).strip()
+                loc = str(args.get("p_panel_locale") or "zh-TW").strip()
+                if loc not in ("zh-TW", "en-US", "ja"):
+                    loc = "zh-TW"
+                row = _ensure_ticket_settings_row_locked(state, gid)
+                row["panel_locale"] = loc
+                row["panel_title"] = str(args.get("p_panel_title") or "").strip()[:120]
+                row["panel_description"] = str(args.get("p_panel_description") or "").strip()[:2000]
+                row["panel_channel_id"] = str(args.get("p_panel_channel_id") or "").strip()
+                row["open_category_id"] = str(args.get("p_open_category_id") or "").strip()
+                row["archive_category_id"] = str(args.get("p_archive_category_id") or "").strip()
+                row["support_role_ids"] = _dedupe_str_list(args.get("p_support_role_ids"))
+                row["categories"] = _normalize_ticket_categories_list(args.get("p_categories"))
+                row["settings_version"] = int(row.get("settings_version") or 0) + 1
+                row["settings_updated_at"] = now_iso
+                row["settings_updated_by"] = str(args.get("p_updated_by") or "").strip()
+                row["updated_at"] = now_iso
+                state.ticket_audit_rows.append(
+                    {
+                        "occurred_at": now_iso,
+                        "guild_id": gid,
+                        "ticket_id": None,
+                        "ticket_number": None,
+                        "action": "settings_saved",
+                        "actor_user_id": row["settings_updated_by"],
+                        "detail": f"v{row['settings_version']}",
+                    }
+                )
+                return 200, [json.loads(json.dumps(row))]
+
+            if fn_name == "request_ticket_panel_publish":
+                gid = str(args["p_guild_id"]).strip()
+                row = state.ticket_settings_rows.get(gid)
+                if row is None:
+                    return 400, {"code": "P0001", "message": "Ticket settings not configured"}
+                pver = max(
+                    int(row.get("next_publish_version") or 1),
+                    int(row.get("publish_version") or 0) + 1,
+                    int(row.get("published_version") or 0) + 1,
+                )
+                row["next_publish_version"] = pver + 1
+                row["publish_version"] = pver
+                row["publish_status"] = "Pending"
+                row["publish_failure_reason"] = None
+                row["publish_updated_at"] = now_iso
+                row["publish_updated_by"] = str(args.get("p_requested_by") or "").strip()
+                row["updated_at"] = now_iso
+                return 200, [json.loads(json.dumps(row))]
+
+            if fn_name == "ack_ticket_panel_publish":
+                gid = str(args["p_guild_id"]).strip()
+                pver = int(args["p_publish_version"])
+                ok = bool(args.get("p_success", False))
+                row = state.ticket_settings_rows.get(gid)
+                if row is None or row.get("publish_version") != pver or row.get("publish_status") != "Pending":
+                    return 200, False
+                if ok:
+                    row["publish_status"] = "Published"
+                    row["publish_failure_reason"] = None
+                    row["publish_updated_at"] = now_iso
+                    row["published_channel_id"] = str(args.get("p_channel_id") or "").strip()
+                    row["published_message_id"] = str(args.get("p_message_id") or "").strip()
+                    row["published_version"] = pver
+                    row["published_at"] = now_iso
+                    row["updated_at"] = now_iso
+                else:
+                    row["publish_status"] = "Failed"
+                    row["publish_failure_reason"] = (
+                        str(args.get("p_reason") or "").strip() or "Bot 發布工單面板時回報未知錯誤"
+                    )
+                    row["publish_updated_at"] = now_iso
+                    row["updated_at"] = now_iso
+                return 200, True
+
+            if fn_name == "begin_guild_ticket_creation":
+                gid = str(args["p_guild_id"]).strip()
+                uid = str(args["p_requester_user_id"]).strip()
+                uname = str(args.get("p_requester_display_name") or "").strip()[:80]
+                cid = str(args["p_category_id"]).strip()
+                settings_row = state.ticket_settings_rows.get(gid)
+                if settings_row is None or not str(settings_row.get("published_message_id") or "").strip():
+                    return 200, {"outcome": "not_configured", "ticket": None}
+
+                active_statuses = {"Creating", "Open", "Claimed", "Archiving", "ArchiveFailed"}
+                existing = next(
+                    (
+                        t
+                        for t in sorted(state.ticket_rows.values(), key=lambda x: int(x["id"]), reverse=True)
+                        if t["guild_id"] == gid and t["requester_user_id"] == uid and t["status"] in active_statuses
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    outcome = "resume_creating" if existing["status"] == "Creating" else "existing_active"
+                    return 200, {"outcome": outcome, "ticket": dict(existing)}
+
+                cat = next(
+                    (c for c in (settings_row.get("categories") or []) if c.get("category_id") == cid),
+                    None,
+                )
+                if cat is None or not bool(cat.get("enabled", False)):
+                    return 200, {"outcome": "category_disabled", "ticket": None}
+
+                tnum = max(1, int(settings_row.get("next_ticket_number") or 1))
+                settings_row["next_ticket_number"] = tnum + 1
+                settings_row["updated_at"] = now_iso
+                tid = state.next_ticket_row_id
+                state.next_ticket_row_id += 1
+                new_t = {
+                    "id": tid,
+                    "guild_id": gid,
+                    "ticket_number": tnum,
+                    "requester_user_id": uid,
+                    "requester_display_name": uname,
+                    "category_id": cid,
+                    "category_name": str(cat.get("name") or cid),
+                    "status": "Creating",
+                    "channel_id": "",
+                    "control_message_id": "",
+                    "channel_exists": True,
+                    "claimed_by_user_id": None,
+                    "claimed_by_display_name": None,
+                    "claimed_at": None,
+                    "closed_by_user_id": None,
+                    "closed_by_display_name": None,
+                    "closed_at": None,
+                    "last_error": None,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+                state.ticket_rows[tid] = new_t
+                state.ticket_audit_rows.append(
+                    {
+                        "occurred_at": now_iso,
+                        "guild_id": gid,
+                        "ticket_id": tid,
+                        "ticket_number": tnum,
+                        "action": "ticket_creating",
+                        "actor_user_id": uid,
+                        "detail": new_t["category_name"],
+                    }
+                )
+                return 200, {"outcome": "created", "ticket": dict(new_t)}
+
+            if fn_name == "complete_guild_ticket_creation":
+                gid = str(args["p_guild_id"]).strip()
+                tid = int(args["p_ticket_id"])
+                ok = bool(args.get("p_success", False))
+                ch = str(args.get("p_channel_id") or "").strip()
+                msg = str(args.get("p_control_message_id") or "").strip()
+                err = str(args.get("p_error") or "").strip() or "建立工單頻道失敗"
+                t = state.ticket_rows.get(tid)
+                if t is None or t["guild_id"] != gid:
+                    return 200, {"outcome": "not_found", "ticket": None}
+                if t["status"] != "Creating":
+                    return 200, {"outcome": "opened" if t["status"] == "Open" else "invalid_status", "ticket": dict(t)}
+                if ok:
+                    if t["status"] == "Creating":
+                        t["status"] = "Open"
+                    if ch:
+                        t["channel_id"] = ch
+                    if msg:
+                        t["control_message_id"] = msg
+                    t["channel_exists"] = True
+                    t["last_error"] = None
+                    t["updated_at"] = now_iso
+                    return 200, {"outcome": "opened", "ticket": dict(t)}
+                if args.get("p_retryable") or ch or t["channel_id"]:
+                    t["status"] = "Creating"
+                    if ch:
+                        t["channel_id"] = ch
+                    t["last_error"] = err
+                    t["updated_at"] = now_iso
+                    return 200, {"outcome": "partial_failed", "ticket": dict(t)}
+                t["status"] = "CreateFailed"
+                t["channel_exists"] = False
+                t["last_error"] = err
+                t["updated_at"] = now_iso
+                return 200, {"outcome": "failed", "ticket": dict(t)}
+
+            if fn_name == "claim_guild_ticket":
+                gid = str(args["p_guild_id"]).strip()
+                tid = int(args["p_ticket_id"])
+                suid = str(args["p_staff_user_id"]).strip()
+                sname = str(args.get("p_staff_display_name") or "").strip()[:80]
+                t = state.ticket_rows.get(tid)
+                if t is None or t["guild_id"] != gid:
+                    return 200, {"outcome": "not_found", "ticket": None}
+                if t["status"] == "Closed":
+                    return 200, {"outcome": "already_closed", "ticket": dict(t)}
+                if t["status"] == "Claimed" or t.get("claimed_by_user_id"):
+                    return 200, {"outcome": "already_claimed", "ticket": dict(t)}
+                if t["status"] != "Open":
+                    return 200, {"outcome": "invalid_status", "ticket": dict(t)}
+                t["status"] = "Claimed"
+                t["claimed_by_user_id"] = suid
+                t["claimed_by_display_name"] = sname
+                t["claimed_at"] = now_iso
+                t["last_error"] = None
+                t["updated_at"] = now_iso
+                state.ticket_audit_rows.append(
+                    {
+                        "occurred_at": now_iso,
+                        "guild_id": gid,
+                        "ticket_id": tid,
+                        "ticket_number": t["ticket_number"],
+                        "action": "ticket_claimed",
+                        "actor_user_id": suid,
+                        "detail": None,
+                    }
+                )
+                return 200, {"outcome": "claimed", "ticket": dict(t)}
+
+            if fn_name == "begin_guild_ticket_archive":
+                gid = str(args["p_guild_id"]).strip()
+                tid = int(args["p_ticket_id"])
+                suid = str(args["p_staff_user_id"]).strip()
+                t = state.ticket_rows.get(tid)
+                if t is None or t["guild_id"] != gid:
+                    return 200, {"outcome": "not_found", "ticket": None}
+                if t["status"] == "Closed":
+                    return 200, {"outcome": "already_closed", "ticket": dict(t)}
+                if t["status"] == "Archiving":
+                    return 200, {"outcome": "in_progress", "ticket": dict(t)}
+                if t["status"] not in ("Open", "Claimed", "ArchiveFailed"):
+                    return 200, {"outcome": "invalid_status", "ticket": dict(t)}
+                t["status"] = "Archiving"
+                t["archive_actor_id"] = suid
+                t["updated_at"] = now_iso
+                state.ticket_audit_rows.append(
+                    {
+                        "occurred_at": now_iso,
+                        "guild_id": gid,
+                        "ticket_id": tid,
+                        "ticket_number": t["ticket_number"],
+                        "action": "ticket_archive_started",
+                        "actor_user_id": suid,
+                        "detail": None,
+                    }
+                )
+                return 200, {"outcome": "started", "ticket": dict(t)}
+
+            if fn_name == "complete_guild_ticket_archive":
+                gid = str(args["p_guild_id"]).strip()
+                tid = int(args["p_ticket_id"])
+                ok = bool(args.get("p_success", False))
+                suid = str(args.get("p_staff_user_id") or "").strip()
+                sname = str(args.get("p_staff_display_name") or "").strip()[:80]
+                ch_exists = bool(args.get("p_channel_exists", True))
+                err = str(args.get("p_error") or "").strip() or "封存 Discord 操作失敗"
+                t = state.ticket_rows.get(tid)
+                if t is None or t["guild_id"] != gid:
+                    return 200, {"outcome": "not_found", "ticket": None}
+                if ok:
+                    t["status"] = "Closed"
+                    t["closed_by_user_id"] = suid
+                    t["closed_by_display_name"] = sname
+                    t["closed_at"] = now_iso
+                    t["channel_exists"] = ch_exists
+                    t["last_error"] = None
+                    t["updated_at"] = now_iso
+                    state.ticket_audit_rows.append(
+                        {
+                            "occurred_at": now_iso,
+                            "guild_id": gid,
+                            "ticket_id": tid,
+                            "ticket_number": t["ticket_number"],
+                            "action": "ticket_closed",
+                            "actor_user_id": suid,
+                            "detail": None,
+                        }
+                    )
+                    return 200, {"outcome": "closed", "ticket": dict(t)}
+                t["status"] = "ArchiveFailed"
+                t["channel_exists"] = ch_exists
+                t["last_error"] = err
+                t["updated_at"] = now_iso
+                state.ticket_audit_rows.append(
+                    {
+                        "occurred_at": now_iso,
+                        "guild_id": gid,
+                        "ticket_id": tid,
+                        "ticket_number": t["ticket_number"],
+                        "action": "ticket_archive_failed",
+                        "actor_user_id": suid,
+                        "detail": err,
+                    }
+                )
+                return 200, {"outcome": "failed", "ticket": dict(t)}
+
+            if fn_name == "sync_guild_ticket_channel_presence":
+                gid = str(args["p_guild_id"]).strip()
+                live_set = set(_dedupe_str_list(args.get("p_live_channel_ids")))
+                changed = 0
+                for t in state.ticket_rows.values():
+                    if t["guild_id"] == gid and t["channel_id"]:
+                        ex = t["channel_id"] in live_set
+                        if t["channel_exists"] != ex:
+                            t["channel_exists"] = ex
+                            t["updated_at"] = now_iso
+                            changed += 1
+                return 200, changed
 
             return 404, None
 

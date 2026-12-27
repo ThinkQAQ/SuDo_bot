@@ -4,6 +4,17 @@ using SuDoBot.Web.Models;
 
 namespace SuDoBot.Web.Services;
 
+public sealed class TicketLookupValidationException : Exception
+{
+    public int StatusCode { get; }
+
+    public TicketLookupValidationException(int statusCode, string message)
+        : base(message)
+    {
+        StatusCode = statusCode;
+    }
+}
+
 public sealed class PortalStateStore
 {
     private static readonly TimeSpan TaipeiOffset = TimeSpan.FromHours(8);
@@ -344,6 +355,53 @@ public sealed class PortalStateStore
                 }
             }
 
+            var pendingTicketPanelDirectives = new List<PendingTicketPanelDirective>();
+            var ticketStates = await TryGetAllTicketSettingsStatesForSyncAsync(ct);
+            if (ticketStates is not null)
+            {
+                foreach (var guild in updatedGuilds.Values)
+                {
+                    if (guild.LiveChannelIds.Count > 0)
+                    {
+                        await TrySyncTicketChannelPresenceForSyncAsync(guild.Id, guild.LiveChannelIds, now, ct);
+                    }
+                }
+
+                foreach (var guildId in updatedGuilds.Keys)
+                {
+                    if (ticketStates.TryGetValue(guildId, out var ticketState) &&
+                        ticketState.PublishVersion.HasValue &&
+                        string.Equals(ticketState.PublishStatus, "Pending", StringComparison.OrdinalIgnoreCase))
+                    {
+                        pendingTicketPanelDirectives.Add(new PendingTicketPanelDirective
+                        {
+                            GuildId = guildId,
+                            PublishVersion = ticketState.PublishVersion.Value,
+                            RequestedAtUtc = ticketState.PublishUpdatedAtUtc,
+                            PanelLocale = ticketState.PanelLocale,
+                            PanelTitle = ticketState.PanelTitle,
+                            PanelDescription = ticketState.PanelDescription,
+                            PanelChannelId = ticketState.PanelChannelId,
+                            OpenCategoryId = ticketState.OpenCategoryId,
+                            ArchiveCategoryId = ticketState.ArchiveCategoryId,
+                            SupportRoleIds = [..ticketState.SupportRoleIds],
+                            Categories = ticketState.Categories
+                                .Select(c => new TicketCategoryDto
+                                {
+                                    CategoryId = c.CategoryId,
+                                    Name = c.Name,
+                                    Description = c.Description,
+                                    Enabled = c.Enabled,
+                                    SortOrder = c.SortOrder
+                                })
+                                .ToList(),
+                            PublishedChannelId = ticketState.PublishedChannelId,
+                            PublishedMessageId = ticketState.PublishedMessageId
+                        });
+                    }
+                }
+            }
+
             return new BotSyncResponse
             {
                 ServerTimeUtc = now,
@@ -352,7 +410,8 @@ public sealed class PortalStateStore
                 PendingLeaveDirectives = pendingLeaveDirectives,
                 AuthoritativeLeave = authoritativeLeave,
                 PendingMessageLogDirectives = pendingMsgDirectives,
-                AuthoritativeMessageLogs = authoritativeMsgLogs
+                AuthoritativeMessageLogs = authoritativeMsgLogs,
+                PendingTicketPanelDirectives = pendingTicketPanelDirectives
             };
         }
         finally
@@ -372,6 +431,7 @@ public sealed class PortalStateStore
             {
                 "leave" => "Bot 套用離開通知設定時回報未知錯誤",
                 "message_logs" => "Bot 套用訊息紀錄設定時回報未知錯誤",
+                "ticket_panel" => "Bot 發布工單面板時回報未知錯誤",
                 _ => "Bot 套用設定時回報未知錯誤"
             };
             var reason = string.IsNullOrWhiteSpace(ack.Reason)
@@ -391,6 +451,15 @@ public sealed class PortalStateStore
                     ack.GuildId,
                     ack.Version,
                     ack.Success,
+                    ack.Success ? null : reason,
+                    now,
+                    ct),
+                "ticket_panel" => await _backend.AckTicketPanelPublishAtomicAsync(
+                    ack.GuildId,
+                    ack.Version,
+                    ack.Success,
+                    ack.ChannelId,
+                    ack.MessageId,
                     ack.Success ? null : reason,
                     now,
                     ct),
@@ -416,6 +485,7 @@ public sealed class PortalStateStore
                 {
                     "leave" => $"[離開通知] {reason}",
                     "message_logs" => $"[訊息紀錄] {reason}",
+                    "ticket_panel" => $"[工單中心] {reason}",
                     _ => reason
                 };
                 await _backend.AppendFailureAsync(
@@ -630,6 +700,184 @@ public sealed class PortalStateStore
         }
     }
 
+    public async Task<SaveTicketSettingsRequest?> GetSavedTicketSettingsAsRequestAsync(
+        string guildId,
+        CancellationToken ct = default)
+    {
+        await _mutex.WaitAsync(ct);
+        try
+        {
+            var existing = await _backend.GetTicketSettingsStateAsync(guildId, ct);
+            if (existing is null)
+            {
+                return null;
+            }
+
+            return new SaveTicketSettingsRequest
+            {
+                PanelLocale = existing.PanelLocale,
+                PanelTitle = existing.PanelTitle,
+                PanelDescription = existing.PanelDescription,
+                PanelChannelId = existing.PanelChannelId,
+                OpenCategoryId = existing.OpenCategoryId,
+                ArchiveCategoryId = existing.ArchiveCategoryId,
+                SupportRoleIds = [..existing.SupportRoleIds],
+                Categories = existing.Categories
+                    .Select(c => new TicketCategoryDto
+                    {
+                        CategoryId = c.CategoryId,
+                        Name = c.Name,
+                        Description = c.Description,
+                        Enabled = c.Enabled,
+                        SortOrder = c.SortOrder
+                    })
+                    .ToList()
+            };
+        }
+        finally
+        {
+            _mutex.Release();
+        }
+    }
+
+    public async Task<GuildTicketCenterViewDto> GetGuildTicketCenterViewAsync(
+        string guildId,
+        string fallbackGuildName,
+        string? filterStatus = null,
+        string? filterCategoryId = null,
+        long? ticketIdFilter = null,
+        GuildTicketResourcesSnapshot? liveResourcesOverride = null,
+        CancellationToken ct = default)
+    {
+        await _mutex.WaitAsync(ct);
+        try
+        {
+            if (ticketIdFilter.HasValue)
+            {
+                if (ticketIdFilter.Value <= 0)
+                {
+                    throw new TicketLookupValidationException(StatusCodes.Status400BadRequest, "無效的工單 ID 格式。");
+                }
+
+                var targetTicket = await _backend.GetTicketByIdAsync(ticketIdFilter.Value, ct);
+                if (targetTicket is null)
+                {
+                    throw new TicketLookupValidationException(StatusCodes.Status404NotFound, "找不到指定的工單。");
+                }
+
+                if (!string.Equals(targetTicket.GuildId, guildId, StringComparison.Ordinal))
+                {
+                    throw new TicketLookupValidationException(
+                        StatusCodes.Status403Forbidden,
+                        "指定的工單不屬於此伺服器，拒絕跨伺服器存取。");
+                }
+            }
+
+            var now = _timeProvider.GetUtcNow();
+            var metadata = await SafeReadMetadataAsync(ct);
+            metadata.Guilds.TryGetValue(guildId, out var guildSnapshot);
+            var botStatus = ResolveBotConnectionStatus(metadata, now);
+            var settingsState = await _backend.GetTicketSettingsStateAsync(guildId, ct);
+            var tickets = await _backend.GetGuildTicketsAsync(guildId, ct);
+
+            return MapGuildTicketCenterView(
+                guildSnapshot,
+                settingsState,
+                tickets,
+                guildId,
+                fallbackGuildName,
+                botStatus,
+                filterStatus,
+                filterCategoryId,
+                ticketIdFilter,
+                liveResourcesOverride);
+        }
+        finally
+        {
+            _mutex.Release();
+        }
+    }
+
+    public async Task<GuildTicketCenterViewDto> SaveTicketSettingsAsync(
+        string guildId,
+        string fallbackGuildName,
+        SaveTicketSettingsRequest request,
+        string userId,
+        GuildTicketResourcesSnapshot? liveResourcesOverride = null,
+        CancellationToken ct = default)
+    {
+        await _mutex.WaitAsync(ct);
+        try
+        {
+            var now = _timeProvider.GetUtcNow();
+            var settingsState = await _backend.SaveTicketSettingsAtomicAsync(
+                guildId,
+                request,
+                userId,
+                now,
+                ct);
+            var tickets = await _backend.GetGuildTicketsAsync(guildId, ct);
+            var metadata = await SafeReadMetadataAsync(ct);
+            metadata.Guilds.TryGetValue(guildId, out var guildSnapshot);
+            var botStatus = ResolveBotConnectionStatus(metadata, now);
+
+            return MapGuildTicketCenterView(
+                guildSnapshot,
+                settingsState,
+                tickets,
+                guildId,
+                fallbackGuildName,
+                botStatus,
+                filterStatus: "active",
+                filterCategoryId: string.Empty,
+                ticketIdFilter: null,
+                liveResourcesOverride);
+        }
+        finally
+        {
+            _mutex.Release();
+        }
+    }
+
+    public async Task<GuildTicketCenterViewDto> RequestTicketPanelPublishAsync(
+        string guildId,
+        string fallbackGuildName,
+        string userId,
+        GuildTicketResourcesSnapshot? liveResourcesOverride = null,
+        CancellationToken ct = default)
+    {
+        await _mutex.WaitAsync(ct);
+        try
+        {
+            var now = _timeProvider.GetUtcNow();
+            var settingsState = await _backend.RequestTicketPanelPublishAtomicAsync(
+                guildId,
+                userId,
+                now,
+                ct);
+            var tickets = await _backend.GetGuildTicketsAsync(guildId, ct);
+            var metadata = await SafeReadMetadataAsync(ct);
+            metadata.Guilds.TryGetValue(guildId, out var guildSnapshot);
+            var botStatus = ResolveBotConnectionStatus(metadata, now);
+
+            return MapGuildTicketCenterView(
+                guildSnapshot,
+                settingsState,
+                tickets,
+                guildId,
+                fallbackGuildName,
+                botStatus,
+                filterStatus: "active",
+                filterCategoryId: string.Empty,
+                ticketIdFilter: null,
+                liveResourcesOverride);
+        }
+        finally
+        {
+            _mutex.Release();
+        }
+    }
+
     public async Task<IReadOnlyList<BotGuildSnapshot>> GetSyncedGuildsAsync(CancellationToken ct = default)
     {
         await _mutex.WaitAsync(ct);
@@ -765,6 +1013,37 @@ public sealed class PortalStateStore
                 "Message log table not yet available during bot sync (UpstreamStatus=404, UpstreamCode={Code}). Continuing welcome/leave sync.",
                 ex.UpstreamErrorCode ?? "-");
             return null;
+        }
+    }
+
+    private async Task<Dictionary<string, GuildTicketSettingsState>?> TryGetAllTicketSettingsStatesForSyncAsync(CancellationToken ct)
+    {
+        try
+        {
+            return await _backend.GetAllTicketSettingsStatesAsync(ct);
+        }
+        catch (SupabaseUpstreamException ex) when (ex.UpstreamStatusCode == 404)
+        {
+            _logger.LogWarning(
+                "Ticket settings table not yet available during bot sync (UpstreamStatus=404, UpstreamCode={Code}). Continuing sync without ticket directives.",
+                ex.UpstreamErrorCode ?? "-");
+            return null;
+        }
+    }
+
+    private async Task TrySyncTicketChannelPresenceForSyncAsync(
+        string guildId,
+        IReadOnlyList<string> liveChannelIds,
+        DateTimeOffset nowUtc,
+        CancellationToken ct)
+    {
+        try
+        {
+            await _backend.SyncTicketChannelPresenceAtomicAsync(guildId, liveChannelIds, nowUtc, ct);
+        }
+        catch (SupabaseUpstreamException ex) when (ex.UpstreamStatusCode == 404)
+        {
+            // Ignore 404 before migration 005_ticket_center_mvp.sql is applied
         }
     }
 
@@ -1014,6 +1293,334 @@ public sealed class PortalStateStore
             AppliedConfig = appliedDto,
             LatestAttempt = attemptDto,
             CurrentStatusText = currentStatusText
+        };
+    }
+
+    private static GuildTicketCenterViewDto MapGuildTicketCenterView(
+        BotGuildSnapshot? guildSnapshot,
+        GuildTicketSettingsState? settingsState,
+        IReadOnlyList<GuildTicketRecord> allTickets,
+        string guildId,
+        string fallbackGuildName,
+        string botConnectionStatus,
+        string? filterStatus,
+        string? filterCategoryId,
+        long? ticketIdFilter,
+        GuildTicketResourcesSnapshot? liveResourcesOverride)
+    {
+        var sourceChannels = liveResourcesOverride?.Channels ?? (IReadOnlyList<GuildChannelInfo>?)guildSnapshot?.Channels ?? [];
+        var sourceCategories = liveResourcesOverride?.Categories ?? (IReadOnlyList<GuildCategoryInfo>?)guildSnapshot?.Categories ?? [];
+        var sourceRoles = liveResourcesOverride?.Roles ?? (IReadOnlyList<GuildRoleInfo>?)guildSnapshot?.Roles ?? [];
+        var botPerms = liveResourcesOverride?.BotPermissions ?? guildSnapshot?.BotPermissions;
+
+        var channelLookup = sourceChannels.ToDictionary(c => c.Id, c => c, StringComparer.Ordinal);
+        var categoryLookup = sourceCategories.ToDictionary(c => c.Id, c => c, StringComparer.Ordinal);
+        var roleLookup = sourceRoles.ToDictionary(r => r.Id, r => r.Name, StringComparer.Ordinal);
+
+        HashSet<string>? liveChannelSet = null;
+        if (guildSnapshot?.LiveChannelIds is { Count: > 0 } rawLive)
+        {
+            liveChannelSet = new HashSet<string>(rawLive, StringComparer.Ordinal);
+        }
+
+        var sendableChannels = sourceChannels
+            .Where(c => c.CanSendWelcomeMessage)
+            .Select(c => new GuildChannelOptionDto { Id = c.Id, Name = c.Name })
+            .ToList();
+
+        var discordCategories = sourceCategories
+            .Select(c => new GuildCategoryOptionDto
+            {
+                Id = c.Id,
+                Name = c.Name,
+                CanManageCategory = c.CanManageCategory
+            })
+            .ToList();
+
+        var guildRoles = sourceRoles
+            .Select(r => new GuildRoleOptionDto { Id = r.Id, Name = r.Name })
+            .ToList();
+
+        var readinessIssues = new List<string>();
+        var canManageCh = botPerms?.CanManageChannels ?? true;
+        var canManageRoles = botPerms?.CanManageRoles ?? true;
+        var canSendPanel = true;
+
+        if (botPerms is not null)
+        {
+            if (!botPerms.CanManageChannels)
+            {
+                readinessIssues.Add("Bot 缺少「管理頻道（Manage Channels）」權限，無法建立或封存私人工單頻道。");
+            }
+
+            if (!botPerms.CanManageRoles)
+            {
+                readinessIssues.Add("Bot 缺少「管理身分組／權限（Manage Roles）」權限，無法設定私人工單頻道權限覆寫。");
+            }
+        }
+
+        if (settingsState is not null && !string.IsNullOrWhiteSpace(settingsState.PanelChannelId))
+        {
+            if (!channelLookup.TryGetValue(settingsState.PanelChannelId, out var pCh))
+            {
+                canSendPanel = false;
+                readinessIssues.Add($"已設定的面板頻道（{settingsState.PanelChannelId}）不存在或非文字頻道。");
+            }
+            else if (!pCh.CanSendWelcomeMessage)
+            {
+                canSendPanel = false;
+                readinessIssues.Add($"Bot 在面板頻道 #{pCh.Name} 缺少檢視、發送訊息或嵌入連結權限。");
+            }
+        }
+
+        var readiness = new TicketBotReadinessDto
+        {
+            Ready = readinessIssues.Count == 0,
+            CanManageChannels = canManageCh,
+            CanManageRoles = canManageRoles,
+            CanSendPanelMessage = canSendPanel,
+            Issues = readinessIssues,
+            FixGuidance = readinessIssues.Count == 0
+                ? string.Empty
+                : "請至 Discord「伺服器設定 → 身分組」為 SuDo 開啟「管理頻道」與「管理身分組／權限」，並確認面板頻道與工單／封存分類允許 Bot 檢視、發送訊息與管理頻道。"
+        };
+
+        var settingsDto = new TicketSettingsViewDto();
+        if (settingsState is null)
+        {
+            settingsDto.IsConfigured = false;
+            settingsDto.PublishStatus = "Unconfigured";
+            settingsDto.PublishStatusText = "尚未設定";
+        }
+        else
+        {
+            channelLookup.TryGetValue(settingsState.PanelChannelId, out var panelChInfo);
+            categoryLookup.TryGetValue(settingsState.OpenCategoryId, out var openCatInfo);
+            categoryLookup.TryGetValue(settingsState.ArchiveCategoryId, out var archiveCatInfo);
+            channelLookup.TryGetValue(settingsState.PublishedChannelId, out var pubChInfo);
+
+            var pubStatusRaw = settingsState.PublishStatus?.Trim() ?? string.Empty;
+            string pubStatus;
+            string pubStatusText;
+            if (string.Equals(pubStatusRaw, "Pending", StringComparison.OrdinalIgnoreCase))
+            {
+                pubStatus = "Pending";
+                pubStatusText = "待處理";
+            }
+            else if (string.Equals(pubStatusRaw, "Failed", StringComparison.OrdinalIgnoreCase))
+            {
+                pubStatus = "Failed";
+                pubStatusText = "發布失敗";
+            }
+            else if (string.Equals(pubStatusRaw, "Published", StringComparison.OrdinalIgnoreCase) ||
+                     !string.IsNullOrWhiteSpace(settingsState.PublishedMessageId))
+            {
+                pubStatus = "Published";
+                pubStatusText = "已發布";
+            }
+            else
+            {
+                pubStatus = "Unpublished";
+                pubStatusText = "尚未發布";
+            }
+
+            var pubChExists = !string.IsNullOrWhiteSpace(settingsState.PublishedChannelId) &&
+                              (liveChannelSet is null || liveChannelSet.Contains(settingsState.PublishedChannelId));
+            var pubUrl = pubChExists && !string.IsNullOrWhiteSpace(settingsState.PublishedMessageId)
+                ? $"https://discord.com/channels/{guildId}/{settingsState.PublishedChannelId}/{settingsState.PublishedMessageId}"
+                : string.Empty;
+
+            settingsDto = new TicketSettingsViewDto
+            {
+                IsConfigured = true,
+                SettingsVersion = settingsState.SettingsVersion,
+                UpdatedAtDisplay = FormatTimestamp(settingsState.SettingsUpdatedAtUtc),
+                PanelLocale = settingsState.PanelLocale,
+                PanelTitle = settingsState.PanelTitle,
+                PanelDescription = settingsState.PanelDescription,
+                PanelChannelId = settingsState.PanelChannelId,
+                PanelChannelName = panelChInfo?.Name ?? string.Empty,
+                OpenCategoryId = settingsState.OpenCategoryId,
+                OpenCategoryName = openCatInfo?.Name ?? string.Empty,
+                ArchiveCategoryId = settingsState.ArchiveCategoryId,
+                ArchiveCategoryName = archiveCatInfo?.Name ?? string.Empty,
+                SupportRoleIds = [..settingsState.SupportRoleIds],
+                SupportRoles = settingsState.SupportRoleIds
+                    .Select(rid => new GuildRoleOptionDto
+                    {
+                        Id = rid,
+                        Name = roleLookup.TryGetValue(rid, out var rName) ? rName : rid
+                    })
+                    .ToList(),
+                Categories = settingsState.Categories
+                    .OrderBy(c => c.SortOrder)
+                    .Select(c => new TicketCategoryDto
+                    {
+                        CategoryId = c.CategoryId,
+                        Name = c.Name,
+                        Description = c.Description,
+                        Enabled = c.Enabled,
+                        SortOrder = c.SortOrder
+                    })
+                    .ToList(),
+                PublishStatus = pubStatus,
+                PublishStatusText = pubStatusText,
+                PublishVersion = settingsState.PublishVersion,
+                PublishFailureReason = settingsState.PublishFailureReason,
+                PublishUpdatedAtDisplay = settingsState.PublishUpdatedAtUtc.HasValue
+                    ? FormatTimestamp(settingsState.PublishUpdatedAtUtc.Value)
+                    : string.Empty,
+                PublishedChannelId = settingsState.PublishedChannelId,
+                PublishedChannelName = pubChInfo?.Name ?? string.Empty,
+                PublishedMessageId = settingsState.PublishedMessageId,
+                PublishedPanelUrl = pubUrl,
+                PublishedAtDisplay = settingsState.PublishedAtUtc.HasValue
+                    ? FormatTimestamp(settingsState.PublishedAtUtc.Value)
+                    : string.Empty
+            };
+        }
+
+        var counts = new TicketQueueSummaryCountsDto();
+        foreach (var t in allTickets)
+        {
+            if (string.Equals(t.Status, "CreateFailed", StringComparison.OrdinalIgnoreCase))
+            {
+                counts.TotalCount++;
+                continue;
+            }
+
+            counts.TotalCount++;
+            switch (t.Status)
+            {
+                case "Creating":
+                case "Open":
+                    counts.OpenCount++;
+                    counts.ActiveCount++;
+                    break;
+                case "Claimed":
+                    counts.ClaimedCount++;
+                    counts.ActiveCount++;
+                    break;
+                case "Archiving":
+                case "ArchiveFailed":
+                    counts.ArchiveFailedCount++;
+                    counts.ActiveCount++;
+                    break;
+                case "Closed":
+                    counts.ClosedCount++;
+                    break;
+            }
+        }
+
+        var normalizedStatusFilter = (filterStatus ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "open" => "open",
+            "claimed" => "claimed",
+            "failed" => "failed",
+            "closed" => "closed",
+            "all" => "all",
+            _ => "active"
+        };
+        var normalizedCategoryFilter = filterCategoryId?.Trim() ?? string.Empty;
+
+        var categoryNameLookup = (settingsState?.Categories ?? [])
+            .ToDictionary(c => c.CategoryId, c => c.Name, StringComparer.Ordinal);
+
+        var filteredItems = new List<TicketQueueItemDto>();
+        foreach (var t in allTickets.OrderByDescending(x => x.TicketNumber))
+        {
+            if (ticketIdFilter.HasValue && t.Id != ticketIdFilter.Value)
+            {
+                continue;
+            }
+
+            if (string.Equals(t.Status, "CreateFailed", StringComparison.OrdinalIgnoreCase) &&
+                normalizedStatusFilter is not ("failed" or "all"))
+            {
+                continue;
+            }
+
+            var statusMatches = normalizedStatusFilter switch
+            {
+                "active" => t.Status is "Creating" or "Open" or "Claimed" or "Archiving" or "ArchiveFailed",
+                "open" => t.Status is "Creating" or "Open",
+                "claimed" => t.Status == "Claimed",
+                "failed" => t.Status is "ArchiveFailed" or "CreateFailed",
+                "closed" => t.Status == "Closed",
+                "all" => true,
+                _ => t.Status is "Creating" or "Open" or "Claimed" or "Archiving" or "ArchiveFailed"
+            };
+            if (!statusMatches)
+            {
+                continue;
+            }
+
+            if (normalizedCategoryFilter.Length > 0 &&
+                !string.Equals(t.CategoryId, normalizedCategoryFilter, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var resolvedCatName = !string.IsNullOrWhiteSpace(t.CategoryName)
+                ? t.CategoryName
+                : (categoryNameLookup.TryGetValue(t.CategoryId, out var cfgCatName) ? cfgCatName : t.CategoryId);
+
+            var chExists = t.ChannelExists &&
+                           !string.IsNullOrWhiteSpace(t.ChannelId) &&
+                           (liveChannelSet is null || liveChannelSet.Contains(t.ChannelId));
+
+            var claimedDisplay = !string.IsNullOrWhiteSpace(t.ClaimedByDisplayName)
+                ? (!string.IsNullOrWhiteSpace(t.ClaimedByUserId)
+                    ? $"{t.ClaimedByDisplayName} ({t.ClaimedByUserId})"
+                    : t.ClaimedByDisplayName!)
+                : (!string.IsNullOrWhiteSpace(t.ClaimedByUserId) ? t.ClaimedByUserId! : "尚未指派");
+
+            var statusText = t.Status switch
+            {
+                "Creating" => "建立中",
+                "Open" => "待接單",
+                "Claimed" => "處理中",
+                "Archiving" => "封存中",
+                "ArchiveFailed" => "封存失敗（待重試）",
+                "CreateFailed" => "建立失敗",
+                "Closed" => "已結案",
+                _ => t.Status
+            };
+
+            filteredItems.Add(new TicketQueueItemDto
+            {
+                TicketId = t.Id,
+                GuildId = t.GuildId,
+                TicketNumber = t.TicketNumber,
+                TicketNumberDisplay = $"#{t.TicketNumber:D4}",
+                CategoryId = t.CategoryId,
+                CategoryName = resolvedCatName,
+                Status = t.Status,
+                StatusText = statusText,
+                CreatedAtDisplay = FormatTimestamp(t.CreatedAtUtc),
+                ClaimedByUserId = t.ClaimedByUserId,
+                ClaimedByDisplay = claimedDisplay,
+                ChannelId = t.ChannelId,
+                ChannelExists = chExists,
+                DiscordChannelUrl = chExists ? $"https://discord.com/channels/{guildId}/{t.ChannelId}" : string.Empty,
+                LastError = t.LastError
+            });
+        }
+
+        return new GuildTicketCenterViewDto
+        {
+            GuildId = guildId,
+            GuildName = guildSnapshot?.Name ?? fallbackGuildName,
+            BotConnectionStatus = botConnectionStatus,
+            SendableChannels = sendableChannels,
+            DiscordCategories = discordCategories,
+            GuildRoles = guildRoles,
+            BotReadiness = readiness,
+            Settings = settingsDto,
+            FilterStatus = normalizedStatusFilter,
+            FilterCategoryId = normalizedCategoryFilter,
+            QueueCounts = counts,
+            Tickets = filteredItems
         };
     }
 }

@@ -37,6 +37,11 @@ internal sealed class FakeDiscordPermissionState
 
     // guildId -> (GuildName, Channels)
     public Dictionary<string, (string Name, List<GuildChannelInfo> Channels)> InstalledGuilds { get; } = new(StringComparer.Ordinal);
+
+    // guildId -> optional Categories, Roles, BotPermissions for Ticket Center tests
+    public Dictionary<string, List<GuildCategoryInfo>> GuildCategories { get; } = new(StringComparer.Ordinal);
+    public Dictionary<string, List<GuildRoleInfo>> GuildRoles { get; } = new(StringComparer.Ordinal);
+    public Dictionary<string, GuildBotPermissionsInfo> GuildBotPerms { get; } = new(StringComparer.Ordinal);
 }
 
 internal sealed class FakeDiscordPermissionService(FakeDiscordPermissionState state) : IDiscordPermissionService
@@ -147,6 +152,102 @@ internal sealed class FakeDiscordPermissionService(FakeDiscordPermissionState st
         }
 
         return Task.FromResult(new ChannelValidationResult(true, null));
+    }
+
+    public Task<GuildTicketResourcesSnapshot?> TryGetLiveGuildTicketResourcesAsync(
+        string guildId,
+        CancellationToken ct = default)
+    {
+        if (!state.InstalledGuilds.TryGetValue(guildId, out var g))
+        {
+            return Task.FromResult<GuildTicketResourcesSnapshot?>(null);
+        }
+
+        state.GuildCategories.TryGetValue(guildId, out var cats);
+        state.GuildRoles.TryGetValue(guildId, out var roles);
+        state.GuildBotPerms.TryGetValue(guildId, out var perms);
+        perms ??= new GuildBotPermissionsInfo
+        {
+            CanManageChannels = true,
+            CanManageRoles = true,
+            CanViewChannels = true,
+            CanSendMessages = true,
+            CanEmbedLinks = true
+        };
+
+        return Task.FromResult<GuildTicketResourcesSnapshot?>(
+            new GuildTicketResourcesSnapshot(g.Channels, cats ?? [], roles ?? [], perms));
+    }
+
+    public async Task<ChannelValidationResult> ValidateTicketSettingsAsync(
+        string guildId,
+        SaveTicketSettingsRequest request,
+        bool requireReadyForPublish,
+        CancellationToken ct = default)
+    {
+        var rawLocale = request.PanelLocale?.Trim() ?? string.Empty;
+        if (rawLocale.Length > 0 && rawLocale is not ("zh-TW" or "en-US" or "ja"))
+        {
+            return new ChannelValidationResult(false, "不支援的面板語系。");
+        }
+
+        if ((request.Categories ?? []).Count == 0)
+        {
+            return new ChannelValidationResult(false, "請至少設定一個工單分類。");
+        }
+
+        if (requireReadyForPublish && !(request.Categories ?? []).Any(c => c.Enabled))
+        {
+            return new ChannelValidationResult(false, "發布前請至少啟用一個工單分類。");
+        }
+
+        var resources = await TryGetLiveGuildTicketResourcesAsync(guildId, ct);
+        if (resources is null)
+        {
+            return new ChannelValidationResult(false, "找不到目標伺服器資源。");
+        }
+
+        if (resources.BotPermissions is { CanManageChannels: false })
+        {
+            return new ChannelValidationResult(false, "Bot 缺少「管理頻道（Manage Channels）」權限，請至伺服器設定開啟。");
+        }
+
+        if (resources.BotPermissions is { CanManageRoles: false })
+        {
+            return new ChannelValidationResult(false, "Bot 缺少「管理身分組／權限（Manage Roles）」權限，請至伺服器設定開啟。");
+        }
+
+        var pCh = resources.Channels.FirstOrDefault(c => c.Id == (request.PanelChannelId?.Trim() ?? string.Empty));
+        if (pCh is null || !pCh.CanSendWelcomeMessage)
+        {
+            return new ChannelValidationResult(false, "面板發布頻道不存在、不屬於此伺服器或 Bot 無權發送訊息。");
+        }
+
+        var openCat = resources.Categories.FirstOrDefault(c => c.Id == (request.OpenCategoryId?.Trim() ?? string.Empty));
+        if (openCat is null || !openCat.CanManageCategory)
+        {
+            return new ChannelValidationResult(false, "工單建立分類不存在、不屬於此伺服器或不是 Discord 頻道分類。");
+        }
+
+        var archCat = resources.Categories.FirstOrDefault(c => c.Id == (request.ArchiveCategoryId?.Trim() ?? string.Empty));
+        if (archCat is null || !archCat.CanManageCategory)
+        {
+            return new ChannelValidationResult(false, "結案封存分類不存在、不屬於此伺服器或不是 Discord 頻道分類。");
+        }
+
+        var roles = ChannelListNormalizer.Normalize(request.SupportRoleIds);
+        if (roles.Count == 0 || roles.Any(r => r == guildId))
+        {
+            return new ChannelValidationResult(false, "請選擇至少一個有效的非 @everyone 客服身分組。");
+        }
+
+        var roleSet = new HashSet<string>(resources.Roles.Select(r => r.Id), StringComparer.Ordinal);
+        if (roles.Any(r => !roleSet.Contains(r)))
+        {
+            return new ChannelValidationResult(false, "客服身分組包含不屬於此伺服器的角色 ID。");
+        }
+
+        return new ChannelValidationResult(true, null);
     }
 }
 
@@ -319,6 +420,7 @@ internal sealed class PortalTestSuite
         await RunTestAsync("WelcomeReadRecovery_SbSecretAuth_DependencyFailure_EmptyState_And_Redaction", TestWelcomeReadRecoveryAndSbSecretAuthAsync);
         await RunTestAsync("ErpLayout_Roles_Navigation_UnsavedPrompt_And_FailureStates", TestErpLayoutWorkspacesAndInteractionsAsync);
         await RunTestAsync("GuildSettingsExpansion_LeaveAndMessageLogs_Permissions_States_SupabaseRestart_And_FrontendRace", TestGuildSettingsExpansionLeaveAndMessageLogsAsync);
+        await RunTestAsync("TicketCenterMvp_Permissions_SavePublishSeparation_QueueFilters_SupabaseRestart_And_FrontendRace", TestTicketCenterMvpAsync);
 
         Console.WriteLine($"Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -3400,11 +3502,665 @@ internal sealed class PortalTestSuite
             $"Batch 1 JS test failed (exit={procRace.ExitCode}): {errRace} {outRace}");
     }
 
+    private async Task TestTicketCenterMvpAsync()
+    {
+        await using var h = await TestServerHarness.StartAsync();
+        await SeedTwoGuildsAsync(h);
+
+        h.Perms.GuildCategories["1001"] =
+        [
+            new GuildCategoryInfo { Id = "4101", Name = "Active Tickets", CanManageCategory = true },
+            new GuildCategoryInfo { Id = "4102", Name = "Archived Tickets", CanManageCategory = true }
+        ];
+        h.Perms.GuildRoles["1001"] =
+        [
+            new GuildRoleInfo { Id = "7101", Name = "Support Staff" }
+        ];
+        h.Perms.GuildCategories["2002"] =
+        [
+            new GuildCategoryInfo { Id = "4201", Name = "Beta Open", CanManageCategory = true },
+            new GuildCategoryInfo { Id = "4202", Name = "Beta Archive", CanManageCategory = true }
+        ];
+        h.Perms.GuildRoles["2002"] =
+        [
+            new GuildRoleInfo { Id = "7201", Name = "Beta Staff" }
+        ];
+
+        const string adminA = "440000000000000001";
+        const string supportOnlyUser = "440000000000000099"; // Holds Discord support role, NOT server Owner/Administrator
+        const string dualAdmin = "440000000000000002";
+        h.Perms.UserManagedGuilds[adminA] = ["1001"];
+        h.Perms.UserManagedGuilds[dualAdmin] = ["1001", "2002"];
+
+        var csrfA = await h.FetchCsrfTokenAsync(adminA);
+
+        // 1. Unauthenticated (401), support-role-only (403), and cross-guild (403) rejections
+        Assert((await h.Client.GetAsync("/api/guilds/1001/tickets")).StatusCode == HttpStatusCode.Unauthorized, "Unauth GET tickets 401");
+        using (var supGet = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/tickets"))
+        {
+            supGet.Headers.Add(TestHeaderAuthHandler.UserIdHeader, supportOnlyUser);
+            Assert((await h.Client.SendAsync(supGet)).StatusCode == HttpStatusCode.Forbidden, "Support-role-only user must NOT access Portal management (403)");
+        }
+        using (var crossGet = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/2002/tickets"))
+        {
+            crossGet.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            Assert((await h.Client.SendAsync(crossGet)).StatusCode == HttpStatusCode.Forbidden, "Admin A denied Guild B tickets (403)");
+        }
+
+        // 2. Publish before saving settings -> 400
+        using (var earlyPub = new HttpRequestMessage(HttpMethod.Post, "/api/guilds/1001/tickets/publish"))
+        {
+            earlyPub.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            earlyPub.Headers.Add("RequestVerificationToken", csrfA);
+            Assert((await h.Client.SendAsync(earlyPub)).StatusCode == HttpStatusCode.BadRequest, "Publish before saving settings must return 400");
+        }
+
+        // 3. Cross-guild channel / category / role IDs, text channel in category slot, @everyone role, and missing Bot permission -> 400
+        var validCategories = new List<TicketCategoryDto>
+        {
+            new() { CategoryId = "general", Name = "一般諮詢", Description = "常見問題", Enabled = true, SortOrder = 1 },
+            new() { CategoryId = "billing", Name = "帳務支援", Description = "訂單查詢", Enabled = true, SortOrder = 2 }
+        };
+
+        async Task<HttpResponseMessage> PutSettingsAsync(string uid, string tok, string gid, SaveTicketSettingsRequest req)
+        {
+            using var msg = new HttpRequestMessage(HttpMethod.Put, $"/api/guilds/{gid}/tickets/settings");
+            msg.Headers.Add(TestHeaderAuthHandler.UserIdHeader, uid);
+            msg.Headers.Add("RequestVerificationToken", tok);
+            msg.Content = JsonContent.Create(req);
+            return await h.Client.SendAsync(msg);
+        }
+
+        // Cross-guild role (7201 belongs to Guild 2002, not 1001)
+        using (var badRoleResp = await PutSettingsAsync(adminA, csrfA, "1001", new SaveTicketSettingsRequest
+        {
+            PanelLocale = "zh-TW",
+            PanelChannelId = "1101",
+            OpenCategoryId = "4101",
+            ArchiveCategoryId = "4102",
+            SupportRoleIds = ["7201"],
+            Categories = validCategories
+        }))
+        {
+            Assert(badRoleResp.StatusCode == HttpStatusCode.BadRequest, "Cross-guild support role must return 400");
+        }
+
+        // Passing a text channel ID (1101) into openCategoryId (must be Discord CategoryChannel!)
+        using (var textAsCatResp = await PutSettingsAsync(adminA, csrfA, "1001", new SaveTicketSettingsRequest
+        {
+            PanelLocale = "zh-TW",
+            PanelChannelId = "1101",
+            OpenCategoryId = "1101",
+            ArchiveCategoryId = "4102",
+            SupportRoleIds = ["7101"],
+            Categories = validCategories
+        }))
+        {
+            Assert(textAsCatResp.StatusCode == HttpStatusCode.BadRequest, "Text channel ID passed as Discord category must return 400");
+        }
+
+        // Missing Bot Manage Channels permission -> 400 with actionable message
+        h.Perms.GuildBotPerms["1001"] = new GuildBotPermissionsInfo { CanManageChannels = false, CanManageRoles = true };
+        using (var missingPermResp = await PutSettingsAsync(adminA, csrfA, "1001", new SaveTicketSettingsRequest
+        {
+            PanelLocale = "zh-TW",
+            PanelChannelId = "1101",
+            OpenCategoryId = "4101",
+            ArchiveCategoryId = "4102",
+            SupportRoleIds = ["7101"],
+            Categories = validCategories
+        }))
+        {
+            Assert(missingPermResp.StatusCode == HttpStatusCode.BadRequest, "Missing Bot Manage Channels must return 400");
+            var errJson = await missingPermResp.Content.ReadAsStringAsync();
+            Assert(errJson.Contains("Manage Channels"), "Error must explain missing Manage Channels permission");
+        }
+        h.Perms.GuildBotPerms.Remove("1001");
+
+        // 4. Separated Save vs Publish lifecycle:
+        //    - PUT /settings saves v1 with PublishStatus = Unpublished and emits ZERO PendingTicketPanelDirectives
+        using (var saveOkResp = await PutSettingsAsync(adminA, csrfA, "1001", new SaveTicketSettingsRequest
+        {
+            PanelLocale = "zh-TW",
+            PanelTitle = "Alpha 客服工單",
+            PanelDescription = "點擊按鈕開單",
+            PanelChannelId = "1101",
+            OpenCategoryId = "4101",
+            ArchiveCategoryId = "4102",
+            SupportRoleIds = ["7101"],
+            Categories = validCategories
+        }))
+        {
+            Assert(saveOkResp.StatusCode == HttpStatusCode.OK, "Valid ticket settings save returns 200");
+            var savedView = await saveOkResp.Content.ReadFromJsonAsync<GuildTicketCenterViewDto>();
+            Assert(savedView!.Settings.IsConfigured, "Settings marked IsConfigured");
+            Assert(savedView.Settings.PublishStatus == "Unpublished", "Save alone must NOT publish (Unpublished)");
+        }
+
+        using (var syncNoPub = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/sync"))
+        {
+            syncNoPub.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            syncNoPub.Content = JsonContent.Create(new BotSyncRequest
+            {
+                IsConnected = true,
+                Guilds = [new BotGuildSnapshot { Id = "1001", Name = "Alpha Server", Channels = h.Perms.InstalledGuilds["1001"].Channels }]
+            });
+            var syncBody = await (await h.Client.SendAsync(syncNoPub)).Content.ReadFromJsonAsync<BotSyncResponse>();
+            Assert(syncBody!.PendingTicketPanelDirectives.Count == 0, "Save without Publish must emit 0 PendingTicketPanelDirectives");
+        }
+
+        //    - POST /publish sets PublishStatus = Pending (pv1) -> Bot sync receives directive -> Bot ACK fail -> retry -> Bot ACK Published!
+        using (var pubReq1 = new HttpRequestMessage(HttpMethod.Post, "/api/guilds/1001/tickets/publish"))
+        {
+            pubReq1.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            pubReq1.Headers.Add("RequestVerificationToken", csrfA);
+            var pubResp1 = await h.Client.SendAsync(pubReq1);
+            Assert(pubResp1.StatusCode == HttpStatusCode.OK, "POST /publish returns 200");
+            var pubView1 = await pubResp1.Content.ReadFromJsonAsync<GuildTicketCenterViewDto>();
+            Assert(pubView1!.Settings.PublishStatus == "Pending" && pubView1.Settings.PublishVersion == 1, "Publish queues pv1 Pending");
+        }
+
+        using (var syncWithPub = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/sync"))
+        {
+            syncWithPub.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            syncWithPub.Content = JsonContent.Create(new BotSyncRequest
+            {
+                IsConnected = true,
+                Guilds = [new BotGuildSnapshot { Id = "1001", Name = "Alpha Server", Channels = h.Perms.InstalledGuilds["1001"].Channels }]
+            });
+            var syncBody = await (await h.Client.SendAsync(syncWithPub)).Content.ReadFromJsonAsync<BotSyncResponse>();
+            Assert(syncBody!.PendingTicketPanelDirectives.Count == 1, "Publish emits 1 PendingTicketPanelDirective");
+            Assert(syncBody.PendingTicketPanelDirectives[0].PublishVersion == 1, "Directive publishVersion is 1");
+        }
+
+        // Bot reports publish failure on pv1 -> status becomes Failed, then retry pv2 -> ACK success -> Published!
+        using (var ackFail = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/ack"))
+        {
+            ackFail.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            ackFail.Content = JsonContent.Create(new BotAckRequest
+            {
+                Kind = "ticket_panel",
+                GuildId = "1001",
+                Version = 1,
+                Success = false,
+                Reason = "頻道權限不足"
+            });
+            Assert((await h.Client.SendAsync(ackFail)).StatusCode == HttpStatusCode.OK, "ACK fail 200");
+        }
+
+        using (var pubRetry = new HttpRequestMessage(HttpMethod.Post, "/api/guilds/1001/tickets/publish"))
+        {
+            pubRetry.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            pubRetry.Headers.Add("RequestVerificationToken", csrfA);
+            var retryView = await (await h.Client.SendAsync(pubRetry)).Content.ReadFromJsonAsync<GuildTicketCenterViewDto>();
+            Assert(retryView!.Settings.PublishVersion == 2 && retryView.Settings.PublishStatus == "Pending", "Retry queues pv2 Pending");
+        }
+
+        using (var ackOk = new HttpRequestMessage(HttpMethod.Post, "/internal/bot/ack"))
+        {
+            ackOk.Headers.Add(PortalAppHost.BotSecretHeaderName, TestServerHarness.SharedSecret);
+            ackOk.Content = JsonContent.Create(new BotAckRequest
+            {
+                Kind = "ticket_panel",
+                GuildId = "1001",
+                Version = 2,
+                Success = true,
+                ChannelId = "1101",
+                MessageId = "990011"
+            });
+            Assert((await h.Client.SendAsync(ackOk)).StatusCode == HttpStatusCode.OK, "ACK ok 200");
+        }
+
+        // 5. Seed tickets on Guild A & Guild B to verify queue filters, cross-guild ticketId rejection, and deleted channel display!
+        var fileBackend = (FileWelcomePersistenceBackend)h.App.Services.GetRequiredService<IWelcomePersistenceBackend>();
+        var now = h.Time.GetUtcNow();
+        await fileBackend.UpsertTicketRecordAsync(new GuildTicketRecord
+        {
+            Id = 101,
+            GuildId = "1001",
+            TicketNumber = 1,
+            RequesterUserId = "2001",
+            CategoryId = "general",
+            CategoryName = "一般諮詢",
+            Status = "Open",
+            ChannelId = "5501",
+            ChannelExists = true,
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now
+        });
+        await fileBackend.UpsertTicketRecordAsync(new GuildTicketRecord
+        {
+            Id = 102,
+            GuildId = "1001",
+            TicketNumber = 2,
+            RequesterUserId = "2002",
+            CategoryId = "billing",
+            CategoryName = "帳務支援",
+            Status = "Claimed",
+            ClaimedByUserId = "3101",
+            ClaimedByDisplayName = "StaffOne",
+            ChannelId = "5502",
+            ChannelExists = true,
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now
+        });
+        await fileBackend.UpsertTicketRecordAsync(new GuildTicketRecord
+        {
+            Id = 103,
+            GuildId = "1001",
+            TicketNumber = 3,
+            RequesterUserId = "2003",
+            CategoryId = "general",
+            CategoryName = "一般諮詢",
+            Status = "Closed",
+            ClaimedByUserId = "3101",
+            ClaimedByDisplayName = "StaffOne",
+            ChannelId = "5503",
+            ChannelExists = false,
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now
+        });
+        await fileBackend.UpsertTicketRecordAsync(new GuildTicketRecord
+        {
+            Id = 201,
+            GuildId = "2002",
+            TicketNumber = 1,
+            RequesterUserId = "2099",
+            CategoryId = "beta_cat",
+            CategoryName = "Beta Support",
+            Status = "Open",
+            ChannelId = "6601",
+            ChannelExists = true,
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now
+        });
+
+        // Cross-guild ticketId query (?ticketId=201 against guild 1001) MUST be rejected with 403!
+        using (var crossTicketReq = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/tickets?ticketId=201"))
+        {
+            crossTicketReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            Assert((await h.Client.SendAsync(crossTicketReq)).StatusCode == HttpStatusCode.Forbidden, "Cross-guild ticketId must return 403");
+        }
+
+        // Default filter (`active`) returns #0002 and #0001 (excludes Closed #0003 and Beta #201)
+        using (var defaultQueueReq = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/tickets"))
+        {
+            defaultQueueReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var qView = await (await h.Client.SendAsync(defaultQueueReq)).Content.ReadFromJsonAsync<GuildTicketCenterViewDto>();
+            Assert(qView!.Settings.PublishStatus == "Published" && qView.Settings.PublishedMessageId == "990011", "Panel shows Published");
+            Assert(qView.Tickets.Count == 2, "Default active filter returns 2 active tickets");
+            Assert(qView.Tickets[0].TicketNumberDisplay == "#0002" && qView.Tickets[0].ClaimedByDisplay.Contains("StaffOne"), "#0002 shows StaffOne");
+            Assert(qView.QueueCounts.ClosedCount == 1 && qView.QueueCounts.ActiveCount == 2, "Queue summary counts accurate");
+        }
+
+        // Closed filter shows #0003 with ChannelExists == false (empty DiscordChannelUrl -> UI renders `頻道已不存在`)
+        using (var closedQueueReq = new HttpRequestMessage(HttpMethod.Get, "/api/guilds/1001/tickets?status=closed"))
+        {
+            closedQueueReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, adminA);
+            var closedView = await (await h.Client.SendAsync(closedQueueReq)).Content.ReadFromJsonAsync<GuildTicketCenterViewDto>();
+            Assert(closedView!.Tickets.Count == 1 && closedView.Tickets[0].TicketNumberDisplay == "#0003", "Closed filter returns #0003");
+            Assert(!closedView.Tickets[0].ChannelExists && string.IsNullOrEmpty(closedView.Tickets[0].DiscordChannelUrl), "Deleted channel flagged");
+        }
+
+        // 6. Supabase persistence & restart recovery test via InMemoryPostgRestHandler
+        var fakePg = new InMemoryPostgRestHandler { ExpectedApiKey = "sb_secret_ticket_pg" };
+        var sbOpts = Options.Create(new SupabaseOptions { Url = "https://supabase.test", ServiceRoleKey = "sb_secret_ticket_pg" });
+        var rtOpts = Options.Create(new PortalRuntimeOptions { MaxFailureRecords = 50 });
+        var sbStore1 = new PortalStateStore(
+            new SupabaseWelcomePersistenceBackend(new SingleClientFactory(new HttpClient(fakePg)), sbOpts),
+            rtOpts,
+            h.Time,
+            LoggerFactory.Create(_ => { }).CreateLogger<PortalStateStore>());
+
+        await sbStore1.SaveTicketSettingsAsync("1001", "Alpha", new SaveTicketSettingsRequest
+        {
+            PanelLocale = "ja",
+            PanelTitle = "サポート窓口",
+            PanelChannelId = "1101",
+            OpenCategoryId = "4101",
+            ArchiveCategoryId = "4102",
+            SupportRoleIds = ["7101"],
+            Categories = validCategories
+        }, "9001");
+        await sbStore1.RequestTicketPanelPublishAsync("1001", "Alpha", "9001");
+        await sbStore1.ProcessBotAckAsync(new BotAckRequest
+        {
+            Kind = "ticket_panel",
+            GuildId = "1001",
+            Version = 1,
+            Success = true,
+            ChannelId = "1101",
+            MessageId = "888777"
+        });
+
+        // Fresh PortalStateStore after service restart preserves published panel & settings!
+        var sbStore2 = new PortalStateStore(
+            new SupabaseWelcomePersistenceBackend(new SingleClientFactory(new HttpClient(fakePg)), sbOpts),
+            rtOpts,
+            h.Time,
+            LoggerFactory.Create(_ => { }).CreateLogger<PortalStateStore>());
+        var recoveredTicketView = await sbStore2.GetGuildTicketCenterViewAsync("1001", "Alpha");
+        Assert(recoveredTicketView.Settings.PanelLocale == "ja", "Panel locale ja survived restart");
+        Assert(recoveredTicketView.Settings.PublishStatus == "Published" && recoveredTicketView.Settings.PublishedMessageId == "888777", "Published panel survived restart");
+
+        // 7. Frontend JS test: Ticket Center guild-switch delayed-response race, error recovery, queue rendering & save/publish separation!
+        var dualCsrf = await h.FetchCsrfTokenAsync(dualAdmin);
+        string portalHtml;
+        using (var pageReq = new HttpRequestMessage(HttpMethod.Get, "/?mode=server&tab=ticket-center"))
+        {
+            pageReq.Headers.Add(TestHeaderAuthHandler.UserIdHeader, dualAdmin);
+            var pageResp = await h.Client.SendAsync(pageReq);
+            Assert(pageResp.StatusCode == HttpStatusCode.OK, "GET /?mode=server&tab=ticket-center returns 200");
+            portalHtml = await pageResp.Content.ReadAsStringAsync();
+            Assert(portalHtml.Contains("nav-server-ticket-center") && portalHtml.Contains("工單中心"), "Sidebar includes 工單中心");
+        }
+
+        var serverUri = h.Client.BaseAddress!;
+        var cookieHeader = string.Join(
+            "; ",
+            ((HttpClientHandler)GetFieldHandler(h)).CookieContainer
+                .GetCookies(serverUri)
+                .Cast<Cookie>()
+                .Select(c => $"{c.Name}={c.Value}"));
+        var scriptMatch = Regex.Match(portalHtml, @"<script>\s*([\s\S]*?)\s*</script>", RegexOptions.RightToLeft);
+        Assert(scriptMatch.Success, "Inline script found");
+        var portalScript = scriptMatch.Groups[1].Value;
+
+        var ticketRaceJs = $$"""
+            const baseUrl = {{JsonSerializer.Serialize(serverUri.ToString().TrimEnd('/'))}};
+            const authUserId = {{JsonSerializer.Serialize(dualAdmin)}};
+            const csrfTokenValue = {{JsonSerializer.Serialize(dualCsrf)}};
+            const cookieHeader = {{JsonSerializer.Serialize(cookieHeader)}};
+
+            class MockElement {
+              constructor(tagName, id = '') {
+                this.tagName = tagName.toUpperCase();
+                this.id = id;
+                this.className = '';
+                this.textContent = '';
+                this._value = '';
+                this.checked = false;
+                this.disabled = false;
+                this.style = { opacity: '1' };
+                this.children = [];
+                this._listeners = new Map();
+                this._attrs = new Map();
+                const self = this;
+                this.classList = {
+                  add(...tokens) {
+                    const set = new Set(self.className.split(/\s+/).filter(Boolean));
+                    for (const t of tokens) set.add(t);
+                    self.className = [...set].join(' ');
+                  },
+                  remove(...tokens) {
+                    const set = new Set(self.className.split(/\s+/).filter(Boolean));
+                    for (const t of tokens) set.delete(t);
+                    self.className = [...set].join(' ');
+                  },
+                  toggle(token, force) {
+                    const has = self.classList.contains(token);
+                    const add = force !== undefined ? Boolean(force) : !has;
+                    if (add) self.classList.add(token); else self.classList.remove(token);
+                  },
+                  contains(token) {
+                    return self.className.split(/\s+/).filter(Boolean).includes(token);
+                  }
+                };
+              }
+              set innerHTML(val) {
+                this._innerHTML = String(val);
+                if (val === '') this.children = [];
+              }
+              get innerHTML() { return this._innerHTML || ''; }
+              get value() {
+                if (this.tagName === 'SELECT') {
+                  if (this.children.some(c => c.value === this._value)) return this._value;
+                  return this.children.length > 0 ? this.children[0].value : '';
+                }
+                return this._value;
+              }
+              set value(v) { this._value = String(v ?? ''); }
+              appendChild(child) {
+                this.children.push(child);
+                if (this.tagName === 'SELECT' && this.children.length === 1 && this._value === '') {
+                  this._value = child.value;
+                }
+                return child;
+              }
+              setAttribute(k, v) { this._attrs.set(k, String(v)); }
+              getAttribute(k) { return this._attrs.get(k) ?? null; }
+              removeAttribute(k) { this._attrs.delete(k); }
+              addEventListener(type, fn) {
+                if (!this._listeners.has(type)) this._listeners.set(type, []);
+                this._listeners.get(type).push(fn);
+              }
+              async dispatchAsync(type) {
+                const list = this._listeners.get(type) || [];
+                const ev = { type, preventDefault() {} };
+                for (const fn of list) await fn(ev);
+              }
+            }
+
+            const elements = new Map();
+            function reg(tag, id, init) {
+              const el = new MockElement(tag, id);
+              if (init) init(el);
+              elements.set(id, el);
+              return el;
+            }
+
+            reg('main', 'main-content', el => el.setAttribute('data-initial-tab', 'ticket-center'));
+            const guildSelect = reg('select', 'guild-select', el => {
+              const o0 = new MockElement('option'); o0.value = ''; el.appendChild(o0);
+              const oA = new MockElement('option'); oA.value = '1001'; oA.setAttribute('data-guild-name', 'Alpha Server'); el.appendChild(oA);
+              const oB = new MockElement('option'); oB.value = '2002'; oB.setAttribute('data-guild-name', 'Beta Server'); el.appendChild(oB);
+            });
+            reg('section', 'guild-settings-panel', el => { el.className = 'hidden'; });
+            reg('h1', 'panel-guild-title');
+            reg('span', 'unsaved-indicator', el => { el.className = 'badge hidden'; });
+            reg('span', 'apply-status-badge');
+            reg('span', 'apply-version-label');
+            reg('div', 'ui-alert', el => { el.className = 'alert hidden'; });
+            reg('div', 'failure-box', el => { el.className = 'alert alert-error hidden'; });
+            reg('span', 'applied-summary-text');
+            reg('input', 'enabled-true', el => { el.checked = true; });
+            reg('input', 'enabled-false');
+            reg('div', 'welcome-fields');
+            reg('select', 'channel-select');
+            reg('textarea', 'welcome-message');
+            reg('form', 'welcome-form');
+            reg('button', 'save-welcome-btn', el => { el.disabled = true; });
+            reg('button', 'reload-guild-btn', el => { el.disabled = true; });
+
+            // Ticket Center elements
+            reg('form', 'ticket-settings-form');
+            reg('div', 'ticket-alert', el => { el.className = 'alert hidden'; });
+            reg('div', 'ticket-failure-box', el => { el.className = 'alert alert-error hidden'; });
+            reg('div', 'ticket-bot-perm-box', el => { el.className = 'alert alert-warn hidden'; });
+            reg('select', 'ticket-filter-status', el => {
+              for (const v of ['active', 'open', 'claimed', 'failed', 'closed', 'all']) {
+                const o = new MockElement('option'); o.value = v; el.appendChild(o);
+              }
+              el.value = 'active';
+            });
+            reg('select', 'ticket-filter-category');
+            reg('tbody', 'ticket-queue-tbody');
+            reg('span', 'ticket-count-active');
+            reg('span', 'ticket-count-open');
+            reg('span', 'ticket-count-claimed');
+            reg('span', 'ticket-count-closed');
+            reg('button', 'reload-ticket-btn', el => { el.disabled = true; });
+            reg('button', 'reload-ticket-form-btn', el => { el.disabled = true; });
+            reg('select', 'ticket-locale-select', el => {
+              for (const v of ['zh-TW', 'en-US', 'ja']) {
+                const o = new MockElement('option'); o.value = v; el.appendChild(o);
+              }
+              el.value = 'zh-TW';
+            });
+            reg('input', 'ticket-title-input');
+            reg('span', 'ticket-title-count');
+            reg('textarea', 'ticket-desc-input');
+            reg('span', 'ticket-desc-count');
+            reg('select', 'ticket-panel-channel-select');
+            reg('select', 'ticket-open-category-select');
+            reg('select', 'ticket-archive-category-select');
+            reg('div', 'ticket-roles-list');
+            reg('span', 'ticket-roles-count');
+            reg('button', 'ticket-clear-roles-btn', el => { el.disabled = true; });
+            reg('div', 'ticket-categories-editor');
+            reg('button', 'ticket-add-cat-btn', el => { el.disabled = true; });
+            reg('button', 'save-ticket-settings-btn', el => { el.disabled = true; });
+            reg('button', 'publish-ticket-panel-btn', el => { el.disabled = true; });
+            reg('button', 'retry-ticket-publish-btn', el => { el.disabled = true; });
+            reg('div', 'ticket-retry-wrap', el => { el.className = 'hidden'; });
+            reg('span', 'ticket-publish-badge');
+            reg('dd', 'ticket-settings-ver-val');
+            reg('dd', 'ticket-publish-ver-val');
+            reg('dd', 'ticket-panel-ch-val');
+            reg('dd', 'ticket-published-link-val');
+            reg('dd', 'ticket-updated-at-val');
+            reg('p', 'ticket-publish-next-step');
+
+            const csrfMeta = new MockElement('meta');
+            csrfMeta.setAttribute('content', csrfTokenValue);
+
+            globalThis.document = {
+              documentElement: new MockElement('html'),
+              getElementById(id) { return elements.get(id) ?? null; },
+              querySelector(sel) { return sel === 'meta[name="csrf-token"]' ? csrfMeta : null; },
+              createElement(tag) { return new MockElement(tag); }
+            };
+
+            let holdTicketA = null;
+            let resolveTicketA = null;
+            let startedTicketA = null;
+            const ticketAReady = new Promise(r => { startedTicketA = r; });
+            holdTicketA = new Promise(r => { resolveTicketA = r; });
+            let failNextBRead = true;
+            const mutations = [];
+
+            const realFetch = globalThis.fetch;
+            globalThis.fetch = async function (input, init = {}) {
+              const relUrl = String(input);
+              const method = (init.method || 'GET').toUpperCase();
+              const headers = Object.assign({}, init.headers || {}, {
+                'X-Test-User-Id': authUserId,
+                'Cookie': cookieHeader
+              });
+
+              if (method !== 'GET') {
+                mutations.push({ method, url: relUrl, body: init.body ? JSON.parse(init.body) : null });
+                return await realFetch(baseUrl + relUrl, { method, headers, body: init.body });
+              }
+
+              if (relUrl.includes('/2002/tickets') && failNextBRead) {
+                failNextBRead = false;
+                return { ok: false, status: 503, async json() { return { error: 'Simulated 503' }; } };
+              }
+
+              const resp = await realFetch(baseUrl + relUrl, { method, headers });
+              const text = await resp.text();
+
+              if (relUrl.includes('/1001/tickets') && holdTicketA) {
+                startedTicketA();
+                await holdTicketA;
+                holdTicketA = null;
+              }
+
+              return { ok: resp.ok, status: resp.status, async json() { return JSON.parse(text); } };
+            };
+
+            const realSetInterval = globalThis.setInterval;
+            globalThis.setInterval = (fn, ms) => {
+              const t = realSetInterval(fn, ms);
+              if (t && typeof t.unref === 'function') t.unref();
+              return t;
+            };
+
+            {{portalScript}}
+
+            async function flush() {
+              for (let i = 0; i < 12; i++) await new Promise(r => setTimeout(r, 5));
+            }
+            function assert(c, m) {
+              if (!c) { console.error('TICKET_UI_FAIL: ' + m); process.exit(1); }
+            }
+
+            // 1. Select Guild A (1001), then rapidly switch to Guild B (2002) while A's /tickets response is held
+            guildSelect.value = '1001';
+            guildSelect.dispatchAsync('change');
+            await ticketAReady;
+            assert(elements.get('save-ticket-settings-btn').disabled === true, 'Save disabled while loading');
+
+            guildSelect.value = '2002';
+            guildSelect.dispatchAsync('change');
+            await flush();
+
+            // First B read simulated 503 -> shows 讀取失敗 and keeps Save & Publish disabled
+            assert(elements.get('ticket-publish-badge').textContent === '讀取失敗', '503 shows 讀取失敗');
+            assert(elements.get('save-ticket-settings-btn').disabled === true, 'Save disabled on 503');
+
+            // Click Reload on Ticket Center -> recovers Guild B (showing Beta Support ticket #0001)
+            await elements.get('reload-ticket-btn').dispatchAsync('click');
+            await flush();
+            assert(elements.get('ticket-queue-tbody').innerHTML.includes('Beta Support'), 'Queue shows Guild B ticket');
+            assert(elements.get('save-ticket-settings-btn').disabled === false, 'Save enabled after B loads');
+            assert(elements.get('publish-ticket-panel-btn').disabled === true, 'Publish disabled before B is configured');
+
+            // 2. Now release Guild A's stale response -> MUST NOT overwrite Guild B's queue or settings!
+            resolveTicketA();
+            await flush();
+            assert(!elements.get('ticket-queue-tbody').innerHTML.includes('StaffOne'), 'Stale Guild A ticket queue ignored');
+            assert(elements.get('ticket-queue-tbody').innerHTML.includes('Beta Support'), 'Guild B ticket queue preserved');
+            assert(elements.get('ticket-title-input').value === '', 'Stale Guild A title did not overwrite Guild B form');
+
+            // 3. Configure Guild B settings, Save (PUT /2002/tickets/settings), then Publish (POST /2002/tickets/publish)
+            elements.get('ticket-title-input').value = 'Beta Support Desk';
+            elements.get('ticket-panel-channel-select').value = '2201';
+            elements.get('ticket-open-category-select').value = '4201';
+            elements.get('ticket-archive-category-select').value = '4202';
+            const roleCb = elements.get('ticket-roles-list').children[0]._checkbox;
+            roleCb.checked = true;
+            await roleCb.dispatchAsync('change');
+
+            await elements.get('ticket-settings-form').dispatchAsync('submit');
+            await flush();
+            assert(mutations.length === 1 && mutations[0].url === '/api/guilds/2002/tickets/settings', 'PUT targeted Guild B 2002');
+            assert(elements.get('publish-ticket-panel-btn').disabled === false, 'Publish button enabled after saving Guild B settings');
+
+            await elements.get('publish-ticket-panel-btn').dispatchAsync('click');
+            await flush();
+            assert(mutations.length === 2 && mutations[1].url === '/api/guilds/2002/tickets/publish', 'POST publish targeted Guild B 2002');
+            assert(elements.get('ticket-publish-badge').textContent === '待處理', 'Badge transitions to 待處理 after publish request');
+
+            console.log('TICKET_UI_RACE_OK');
+            process.exit(0);
+            """;
+
+        var psi = new ProcessStartInfo("node", "--input-type=module -")
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        using var proc = Process.Start(psi)!;
+        await proc.StandardInput.WriteAsync(ticketRaceJs);
+        proc.StandardInput.Close();
+        var outStr = await proc.StandardOutput.ReadToEndAsync();
+        var errStr = await proc.StandardError.ReadToEndAsync();
+        await proc.WaitForExitAsync();
+        Assert(proc.ExitCode == 0 && outStr.Contains("TICKET_UI_RACE_OK", StringComparison.Ordinal),
+            $"Ticket Center JS race test failed (exit={proc.ExitCode}): {errStr} {outStr}");
+    }
+
     private sealed class InMemoryPostgRestHandler : HttpMessageHandler
     {
         private readonly object _gate = new();
         private readonly Dictionary<string, MutableRow> _welcomeRows = new(StringComparer.Ordinal);
         private readonly Dictionary<string, MutableMsgLogRow> _msgLogRows = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, MutableTicketSettingsRow> _ticketSettingsRows = new(StringComparer.Ordinal);
+        private readonly List<MutableTicketRow> _ticketRows = [];
         private readonly List<JsonElement> _failureRows = [];
 
         public int RawWelcomeTableUpsertCount { get; private set; }
@@ -3446,6 +4202,58 @@ internal sealed class PortalTestSuite
             public string? LeaveLatestFailureReason { get; set; }
             public DateTimeOffset? LeaveLatestUpdatedAt { get; set; }
             public string? LeaveLatestUpdatedBy { get; set; }
+            public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+        }
+
+        private sealed class MutableTicketSettingsRow
+        {
+            public string GuildId { get; set; } = string.Empty;
+            public string PanelLocale { get; set; } = "zh-TW";
+            public string PanelTitle { get; set; } = string.Empty;
+            public string PanelDescription { get; set; } = string.Empty;
+            public string PanelChannelId { get; set; } = string.Empty;
+            public string OpenCategoryId { get; set; } = string.Empty;
+            public string ArchiveCategoryId { get; set; } = string.Empty;
+            public List<string> SupportRoleIds { get; set; } = [];
+            public List<TicketCategoryDto> Categories { get; set; } = [];
+            public long SettingsVersion { get; set; }
+            public DateTimeOffset SettingsUpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+            public string SettingsUpdatedBy { get; set; } = string.Empty;
+            public long NextPublishVersion { get; set; } = 1;
+            public long? PublishVersion { get; set; }
+            public string? PublishStatus { get; set; }
+            public string? PublishFailureReason { get; set; }
+            public DateTimeOffset? PublishUpdatedAt { get; set; }
+            public string? PublishUpdatedBy { get; set; }
+            public string PublishedChannelId { get; set; } = string.Empty;
+            public string PublishedMessageId { get; set; } = string.Empty;
+            public long? PublishedVersion { get; set; }
+            public DateTimeOffset? PublishedAt { get; set; }
+            public long NextTicketNumber { get; set; } = 1;
+            public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+        }
+
+        private sealed class MutableTicketRow
+        {
+            public long Id { get; set; }
+            public string GuildId { get; set; } = string.Empty;
+            public long TicketNumber { get; set; }
+            public string RequesterUserId { get; set; } = string.Empty;
+            public string RequesterDisplayName { get; set; } = string.Empty;
+            public string CategoryId { get; set; } = string.Empty;
+            public string CategoryName { get; set; } = string.Empty;
+            public string Status { get; set; } = "Open";
+            public string ChannelId { get; set; } = string.Empty;
+            public string ControlMessageId { get; set; } = string.Empty;
+            public bool ChannelExists { get; set; } = true;
+            public string? ClaimedByUserId { get; set; }
+            public string? ClaimedByDisplayName { get; set; }
+            public DateTimeOffset? ClaimedAt { get; set; }
+            public string? ClosedByUserId { get; set; }
+            public string? ClosedByDisplayName { get; set; }
+            public DateTimeOffset? ClosedAt { get; set; }
+            public string? LastError { get; set; }
+            public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
             public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
         }
 
@@ -3557,6 +4365,42 @@ internal sealed class PortalTestSuite
                     }
 
                     return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(_msgLogRows.Values.ToArray(), SnakeOpts));
+                }
+            }
+
+            if (path == "/rest/v1/guild_ticket_settings" && request.Method == HttpMethod.Get)
+            {
+                lock (_gate)
+                {
+                    var m = Regex.Match(uri.Query, @"guild_id=eq\.([^&]+)");
+                    if (m.Success)
+                    {
+                        var gid = Uri.UnescapeDataString(m.Groups[1].Value);
+                        var arr = _ticketSettingsRows.TryGetValue(gid, out var row) ? new[] { row } : [];
+                        return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(arr, SnakeOpts));
+                    }
+
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(_ticketSettingsRows.Values.ToArray(), SnakeOpts));
+                }
+            }
+
+            if (path == "/rest/v1/guild_tickets" && request.Method == HttpMethod.Get)
+            {
+                lock (_gate)
+                {
+                    IEnumerable<MutableTicketRow> q = _ticketRows;
+                    var mId = Regex.Match(uri.Query, @"(?:^|&)id=eq\.(\d+)");
+                    if (mId.Success && long.TryParse(mId.Groups[1].Value, out var tid))
+                    {
+                        q = q.Where(t => t.Id == tid);
+                    }
+                    var mGid = Regex.Match(uri.Query, @"guild_id=eq\.([^&]+)");
+                    if (mGid.Success)
+                    {
+                        var gid = Uri.UnescapeDataString(mGid.Groups[1].Value);
+                        q = q.Where(t => t.GuildId == gid);
+                    }
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(q.OrderByDescending(t => t.TicketNumber).ToArray(), SnakeOpts));
                 }
             }
 
@@ -3965,6 +4809,114 @@ internal sealed class PortalTestSuite
                     row.UpdatedAt = now;
 
                     return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
+                }
+
+                case "save_guild_ticket_settings":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    if (!_ticketSettingsRows.TryGetValue(gid, out var row))
+                    {
+                        row = new MutableTicketSettingsRow { GuildId = gid };
+                        _ticketSettingsRows[gid] = row;
+                    }
+                    row.PanelLocale = TicketCategoryListNormalizer.NormalizePanelLocale(args.GetProperty("p_panel_locale").GetString());
+                    row.PanelTitle = args.GetProperty("p_panel_title").GetString() ?? string.Empty;
+                    row.PanelDescription = args.GetProperty("p_panel_description").GetString() ?? string.Empty;
+                    row.PanelChannelId = args.GetProperty("p_panel_channel_id").GetString() ?? string.Empty;
+                    row.OpenCategoryId = args.GetProperty("p_open_category_id").GetString() ?? string.Empty;
+                    row.ArchiveCategoryId = args.GetProperty("p_archive_category_id").GetString() ?? string.Empty;
+                    row.SupportRoleIds = args.TryGetProperty("p_support_role_ids", out var sr) && sr.ValueKind == JsonValueKind.Array
+                        ? ChannelListNormalizer.Normalize(sr.EnumerateArray().Select(e => e.GetString() ?? string.Empty))
+                        : [];
+                    var rawCats = new List<TicketCategoryDto>();
+                    if (args.TryGetProperty("p_categories", out var cp) && cp.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var el in cp.EnumerateArray())
+                        {
+                            rawCats.Add(new TicketCategoryDto
+                            {
+                                CategoryId = el.TryGetProperty("category_id", out var cid) ? (cid.GetString() ?? string.Empty) : string.Empty,
+                                Name = el.TryGetProperty("name", out var nm) ? (nm.GetString() ?? string.Empty) : string.Empty,
+                                Description = el.TryGetProperty("description", out var ds) ? (ds.GetString() ?? string.Empty) : string.Empty,
+                                Enabled = !el.TryGetProperty("enabled", out var en) || en.GetBoolean()
+                            });
+                        }
+                    }
+                    row.Categories = TicketCategoryListNormalizer.Normalize(rawCats);
+                    row.SettingsVersion += 1;
+                    row.SettingsUpdatedAt = now;
+                    row.SettingsUpdatedBy = args.GetProperty("p_updated_by").GetString() ?? string.Empty;
+                    row.UpdatedAt = now;
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
+                }
+
+                case "request_ticket_panel_publish":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    if (!_ticketSettingsRows.TryGetValue(gid, out var row))
+                    {
+                        return JsonResponse(HttpStatusCode.BadRequest, """{"code":"P0001","message":"Not configured"}""");
+                    }
+                    var pver = Math.Max(row.NextPublishVersion, Math.Max((row.PublishVersion ?? 0L) + 1L, (row.PublishedVersion ?? 0L) + 1L));
+                    row.NextPublishVersion = pver + 1L;
+                    row.PublishVersion = pver;
+                    row.PublishStatus = "Pending";
+                    row.PublishFailureReason = null;
+                    row.PublishUpdatedAt = now;
+                    row.PublishUpdatedBy = args.GetProperty("p_requested_by").GetString() ?? string.Empty;
+                    row.UpdatedAt = now;
+                    return JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new[] { row }, SnakeOpts));
+                }
+
+                case "ack_ticket_panel_publish":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    var pver = args.GetProperty("p_publish_version").GetInt64();
+                    var ok = args.GetProperty("p_success").GetBoolean();
+                    if (!_ticketSettingsRows.TryGetValue(gid, out var row) || row.PublishVersion != pver || row.PublishStatus != "Pending")
+                    {
+                        return JsonResponse(HttpStatusCode.OK, "false");
+                    }
+                    if (ok)
+                    {
+                        row.PublishStatus = "Published";
+                        row.PublishFailureReason = null;
+                        row.PublishUpdatedAt = now;
+                        row.PublishedChannelId = args.GetProperty("p_channel_id").GetString() ?? string.Empty;
+                        row.PublishedMessageId = args.GetProperty("p_message_id").GetString() ?? string.Empty;
+                        row.PublishedVersion = pver;
+                        row.PublishedAt = now;
+                    }
+                    else
+                    {
+                        row.PublishStatus = "Failed";
+                        row.PublishFailureReason = args.TryGetProperty("p_reason", out var rp) && rp.ValueKind == JsonValueKind.String
+                            ? rp.GetString()
+                            : "Bot 發布工單面板時回報未知錯誤";
+                        row.PublishUpdatedAt = now;
+                    }
+                    row.UpdatedAt = now;
+                    return JsonResponse(HttpStatusCode.OK, "true");
+                }
+
+                case "sync_guild_ticket_channel_presence":
+                {
+                    var gid = args.GetProperty("p_guild_id").GetString()!;
+                    var live = args.TryGetProperty("p_live_channel_ids", out var lp) && lp.ValueKind == JsonValueKind.Array
+                        ? new HashSet<string>(lp.EnumerateArray().Select(e => e.GetString() ?? string.Empty), StringComparer.Ordinal)
+                        : new HashSet<string>(StringComparer.Ordinal);
+                    var count = 0;
+                    foreach (var t in _ticketRows.Where(x => x.GuildId == gid && !string.IsNullOrEmpty(x.ChannelId)))
+                    {
+                        var ex = live.Contains(t.ChannelId);
+                        if (t.ChannelExists != ex)
+                        {
+                            t.ChannelExists = ex;
+                            t.UpdatedAt = now;
+                            count++;
+                        }
+                    }
+                    return JsonResponse(HttpStatusCode.OK, count.ToString());
                 }
 
                 default:

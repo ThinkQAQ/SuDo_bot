@@ -621,6 +621,7 @@ public static class PortalPageRenderer
         {
             "welcome" or "welcome-leave" => "welcome",
             "message-logs" => "message-logs",
+            "ticket-center" or "tickets" => "ticket-center",
             _ => "overview"
         };
         var sb = new StringBuilder();
@@ -661,10 +662,12 @@ public static class PortalPageRenderer
         var overviewHidden = normalizedTab == "overview" ? string.Empty : " hidden";
         var welcomeHidden = normalizedTab == "welcome" ? string.Empty : " hidden";
         var msgLogsHidden = normalizedTab == "message-logs" ? string.Empty : " hidden";
+        var ticketCenterHidden = normalizedTab == "ticket-center" ? string.Empty : " hidden";
         var pageTitle = normalizedTab switch
         {
             "welcome" => "歡迎與離開",
             "message-logs" => "訊息紀錄",
+            "ticket-center" => "工單中心",
             _ => "伺服器總覽"
         };
 
@@ -690,6 +693,7 @@ public static class PortalPageRenderer
         sb.AppendLine("""      <div class="sidebar-group-label">社群設定</div>""");
         AppendServerNavButton(sb, "nav-server-welcome", "welcome", "歡迎與離開", normalizedTab == "welcome");
         sb.AppendLine("""      <div class="sidebar-group-label">管理工具</div>""");
+        AppendServerNavButton(sb, "nav-server-ticket-center", "ticket-center", "工單中心", normalizedTab == "ticket-center");
         AppendServerNavButton(sb, "nav-server-message-logs", "message-logs", "訊息紀錄", normalizedTab == "message-logs");
 
         sb.AppendLine($"""
@@ -749,6 +753,16 @@ public static class PortalPageRenderer
                         <div class="actions-inline">
                           <button type="button" class="btn btn-secondary" id="overview-reload-btn">重新讀取</button>
                           <button type="button" class="btn btn-primary" id="goto-welcome-btn">前往歡迎與離開</button>
+                        </div>
+                      </section>
+                      <section class="erp-card module-entry-card">
+                        <div>
+                          <div class="card-eyebrow">管理工具</div>
+                          <h2>工單中心</h2>
+                          <p id="overview-ticket-summary" class="muted small section-sub">尚未選擇伺服器</p>
+                        </div>
+                        <div class="actions-inline">
+                          <button type="button" class="btn btn-primary" id="goto-tickets-btn">前往工單中心</button>
                         </div>
                       </section>
                       <section class="erp-card module-entry-card">
@@ -1016,6 +1030,193 @@ public static class PortalPageRenderer
                       </aside>
                     </div>
                   </div>
+            """);
+
+        sb.AppendLine($"""
+                  <div id="server-tab-ticket-center" class="erp-view{ticketCenterHidden}" aria-labelledby="nav-server-ticket-center">
+            """);
+
+        sb.AppendLine("""
+                    <div id="ticket-alert" class="alert hidden" role="status" aria-live="polite"></div>
+                    <div id="ticket-failure-box" class="alert alert-error hidden" role="alert"></div>
+                    <div id="ticket-bot-perm-box" class="alert alert-warn hidden" role="alert"></div>
+
+                    <section class="erp-card erp-card-table" aria-label="工單佇列">
+                      <div class="table-card-header">
+                        <div>
+                          <h2>工單佇列</h2>
+                          <span class="muted small">僅顯示處理進度與操作中繼資料，完整對話保留於 Discord 私人工單頻道</span>
+                        </div>
+                        <div class="actions-inline">
+                          <div class="ticket-kpi-pills">
+                            <span class="badge badge-warn" id="ticket-count-active">未結案 0</span>
+                            <span class="badge badge-neutral" id="ticket-count-open">待接單 0</span>
+                            <span class="badge badge-ok" id="ticket-count-claimed">處理中 0</span>
+                            <span class="badge badge-readonly" id="ticket-count-closed">已結案 0</span>
+                          </div>
+                          <button type="button" class="btn btn-secondary btn-sm" id="reload-ticket-btn" disabled>重新讀取</button>
+                        </div>
+                      </div>
+                      <div class="ticket-filter-bar">
+                        <div class="ticket-filter-item">
+                          <label class="field-label small" for="ticket-filter-status">狀態篩選</label>
+                          <select id="ticket-filter-status" class="input" disabled>
+                            <option value="active" selected>未結案（預設）</option>
+                            <option value="open">待接單</option>
+                            <option value="claimed">處理中</option>
+                            <option value="failed">需重試／異常</option>
+                            <option value="closed">已結案</option>
+                            <option value="all">全部狀態</option>
+                          </select>
+                        </div>
+                        <div class="ticket-filter-item">
+                          <label class="field-label small" for="ticket-filter-category">工單分類篩選</label>
+                          <select id="ticket-filter-category" class="input" disabled>
+                            <option value="">全部分類</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div class="table-wrap">
+                        <table class="erp-table">
+                          <thead>
+                            <tr>
+                              <th scope="col">工單編號</th>
+                              <th scope="col">分類</th>
+                              <th scope="col">狀態</th>
+                              <th scope="col">建立時間</th>
+                              <th scope="col">負責人</th>
+                              <th scope="col">Discord 頻道</th>
+                            </tr>
+                          </thead>
+                          <tbody id="ticket-queue-tbody">
+                            <tr><td colspan="6" class="muted">請先選擇伺服器以載入工單佇列。</td></tr>
+                          </tbody>
+                        </table>
+                      </div>
+                    </section>
+
+                    <div class="welcome-split-grid section-stack-gap">
+                      <section class="erp-card welcome-main-card">
+                        <div class="card-tint-header">
+                          <h2>面板設定</h2>
+                          <p class="muted small section-sub">設定儲存與 Discord 發布分開：先儲存設定，確認無誤後點擊「發布／更新面板」同步至 Discord。工單分類與 Discord 頻道分類為不同欄位。</p>
+                        </div>
+
+                        <form id="ticket-settings-form" class="card-body-padded">
+                          <div class="form-group">
+                            <label class="field-label" for="ticket-locale-select">公開面板與共用訊息語系</label>
+                            <select id="ticket-locale-select" class="input" disabled>
+                              <option value="zh-TW">繁體中文（預設）</option>
+                              <option value="en-US">English</option>
+                              <option value="ja">日本語</option>
+                            </select>
+                            <div class="field-hint muted small">影響公開開單面板、工單卡片按鈕與頻道共用通知；個人表單與回覆依操作者 Discord 語言自動切換。</div>
+                          </div>
+
+                          <div class="form-group">
+                            <div class="field-label-row">
+                              <label class="field-label" for="ticket-title-input">面板標題（選填）</label>
+                              <span class="muted small mono" id="ticket-title-count">0 / 120</span>
+                            </div>
+                            <input type="text" id="ticket-title-input" class="input" maxlength="120" placeholder="留空將使用所選語系的預設標題（例：客服工單中心）" disabled />
+                          </div>
+
+                          <div class="form-group">
+                            <div class="field-label-row">
+                              <label class="field-label" for="ticket-desc-input">面板說明（選填）</label>
+                              <span class="muted small mono" id="ticket-desc-count">0 / 2000</span>
+                            </div>
+                            <textarea id="ticket-desc-input" class="input" rows="3" maxlength="2000" placeholder="留空將使用所選語系的預設說明文字" disabled></textarea>
+                          </div>
+
+                          <div class="form-group">
+                            <label class="field-label" for="ticket-panel-channel-select">面板發布文字頻道</label>
+                            <select id="ticket-panel-channel-select" class="input" disabled></select>
+                            <div class="field-hint muted small">僅列出 Bot 具備檢視與發送訊息權限的文字頻道；同頻道重發會原地更新原面板，更換頻道或原訊息被刪除重發後舊面板自動失效。</div>
+                          </div>
+
+                          <div class="grid-two">
+                            <div class="form-group">
+                              <label class="field-label" for="ticket-open-category-select">工單建立 Discord 頻道分類</label>
+                              <select id="ticket-open-category-select" class="input" disabled></select>
+                              <div class="field-hint muted small">新開立的私人工單文字頻道（如 <code>ticket-0001</code>）將建立於此 Discord 分類下。</div>
+                            </div>
+                            <div class="form-group">
+                              <label class="field-label" for="ticket-archive-category-select">結案封存 Discord 頻道分類</label>
+                              <select id="ticket-archive-category-select" class="input" disabled></select>
+                              <div class="field-hint muted small">結案時將頻道移至此封存分類並移除申請者存取（可依伺服器政策定期人工清理）。</div>
+                            </div>
+                          </div>
+
+                          <div class="form-group">
+                            <div class="field-label-row">
+                              <span class="field-label" id="ticket-roles-label">客服身分組（授權在 Discord 接單與結案）</span>
+                              <div class="actions-inline">
+                                <span class="muted small mono" id="ticket-roles-count">已選 0 個身分組</span>
+                                <button type="button" class="btn btn-secondary btn-sm" id="ticket-clear-roles-btn" disabled>清除全部</button>
+                              </div>
+                            </div>
+                            <div id="ticket-roles-list" class="exclude-checklist" role="group" aria-labelledby="ticket-roles-label">
+                              <div class="muted small">請先選擇伺服器以載入身分組清單。</div>
+                            </div>
+                            <div class="field-hint muted small">獲選身分組可在 Discord 檢視私人工單、接單與結案；僅具備客服身分組不會因此取得 Portal 管理後台權限。</div>
+                          </div>
+
+                          <div class="form-group">
+                            <div class="field-label-row">
+                              <span class="field-label">工單分類（成員開單選擇的問題類型）</span>
+                              <button type="button" class="btn btn-secondary btn-sm" id="ticket-add-cat-btn" disabled>+ 新增工單分類</button>
+                            </div>
+                            <div id="ticket-categories-editor" class="ticket-cat-list">
+                              <div class="muted small">請先選擇伺服器以設定工單分類。</div>
+                            </div>
+                            <div class="field-hint muted small">可自訂分類名稱、說明、啟停與順序；停用分類僅停止新開該類工單，既有處理中工單不受影響。</div>
+                          </div>
+
+                          <div class="actions form-actions-bar">
+                            <button type="submit" class="btn btn-primary" id="save-ticket-settings-btn" disabled>儲存面板設定</button>
+                            <button type="button" class="btn btn-discord" id="publish-ticket-panel-btn" disabled>發布／更新面板</button>
+                            <button type="button" class="btn btn-secondary" id="reload-ticket-form-btn" disabled>重新讀取</button>
+                          </div>
+                        </form>
+                      </section>
+
+                      <aside id="ticket-publish-summary" class="erp-card welcome-side-card" aria-label="面板發布狀態摘要">
+                        <div class="erp-section-header side-card-header">
+                          <h2>面板發布狀態</h2>
+                          <span id="ticket-publish-badge" class="badge badge-neutral">尚未選擇</span>
+                        </div>
+
+                        <dl class="meta-list">
+                          <div class="meta-row">
+                            <dt>設定版本</dt>
+                            <dd class="mono" id="ticket-settings-ver-val">尚無版本</dd>
+                          </div>
+                          <div class="meta-row">
+                            <dt>發布版本</dt>
+                            <dd class="mono" id="ticket-publish-ver-val">尚未發布</dd>
+                          </div>
+                          <div class="meta-row">
+                            <dt>目標面板頻道</dt>
+                            <dd id="ticket-panel-ch-val">尚未設定</dd>
+                          </div>
+                          <div class="meta-row">
+                            <dt>線上有效面板</dt>
+                            <dd id="ticket-published-link-val">尚未發布</dd>
+                          </div>
+                          <div class="meta-row">
+                            <dt>最後更新</dt>
+                            <dd class="mono small" id="ticket-updated-at-val">尚無紀錄</dd>
+                          </div>
+                        </dl>
+
+                        <p class="side-next-step muted small" id="ticket-publish-next-step">請先從頂部選取要管理的 Discord 伺服器。</p>
+                        <div class="actions hidden" id="ticket-retry-wrap">
+                          <button type="button" class="btn btn-primary btn-sm" id="retry-ticket-publish-btn">重新嘗試發布</button>
+                        </div>
+                      </aside>
+                    </div>
+                  </div>
                 </section>
               </main>
             </div>
@@ -1084,6 +1285,7 @@ public static class PortalPageRenderer
               const overviewBotBadge = document.getElementById('overview-bot-badge');
               const overviewChannelStats = document.getElementById('overview-channel-stats');
               const overviewMsglogSummary = document.getElementById('overview-msglog-summary');
+              const overviewTicketSummary = document.getElementById('overview-ticket-summary');
               const appliedSummaryText = document.getElementById('applied-summary-text');
 
               const enabledTrue = document.getElementById('enabled-true');
@@ -1098,6 +1300,7 @@ public static class PortalPageRenderer
               const overviewReloadBtn = document.getElementById('overview-reload-btn');
               const gotoWelcomeBtn = document.getElementById('goto-welcome-btn');
               const gotoMsglogsBtn = document.getElementById('goto-msglogs-btn');
+              const gotoTicketsBtn = document.getElementById('goto-tickets-btn');
 
               // Leave notification controls
               const leaveForm = document.getElementById('leave-form');
@@ -1139,9 +1342,50 @@ public static class PortalPageRenderer
               const navOverview = document.getElementById('nav-server-overview');
               const navWelcome = document.getElementById('nav-server-welcome');
               const navMsglogs = document.getElementById('nav-server-message-logs');
+              const navTickets = document.getElementById('nav-server-ticket-center');
               const tabOverview = document.getElementById('server-tab-overview');
               const tabWelcome = document.getElementById('server-tab-welcome');
               const tabMsglogs = document.getElementById('server-tab-message-logs');
+              const tabTickets = document.getElementById('server-tab-ticket-center');
+
+              // Ticket center controls
+              const ticketForm = document.getElementById('ticket-settings-form');
+              const ticketAlert = document.getElementById('ticket-alert');
+              const ticketFailureBox = document.getElementById('ticket-failure-box');
+              const ticketBotPermBox = document.getElementById('ticket-bot-perm-box');
+              const ticketFilterStatus = document.getElementById('ticket-filter-status');
+              const ticketFilterCategory = document.getElementById('ticket-filter-category');
+              const ticketQueueTbody = document.getElementById('ticket-queue-tbody');
+              const ticketCountActive = document.getElementById('ticket-count-active');
+              const ticketCountOpen = document.getElementById('ticket-count-open');
+              const ticketCountClaimed = document.getElementById('ticket-count-claimed');
+              const ticketCountClosed = document.getElementById('ticket-count-closed');
+              const reloadTicketBtn = document.getElementById('reload-ticket-btn');
+              const reloadTicketFormBtn = document.getElementById('reload-ticket-form-btn');
+              const ticketLocaleSelect = document.getElementById('ticket-locale-select');
+              const ticketTitleInput = document.getElementById('ticket-title-input');
+              const ticketTitleCount = document.getElementById('ticket-title-count');
+              const ticketDescInput = document.getElementById('ticket-desc-input');
+              const ticketDescCount = document.getElementById('ticket-desc-count');
+              const ticketPanelChannelSelect = document.getElementById('ticket-panel-channel-select');
+              const ticketOpenCategorySelect = document.getElementById('ticket-open-category-select');
+              const ticketArchiveCategorySelect = document.getElementById('ticket-archive-category-select');
+              const ticketRolesList = document.getElementById('ticket-roles-list');
+              const ticketRolesCount = document.getElementById('ticket-roles-count');
+              const ticketClearRolesBtn = document.getElementById('ticket-clear-roles-btn');
+              const ticketCategoriesEditor = document.getElementById('ticket-categories-editor');
+              const ticketAddCatBtn = document.getElementById('ticket-add-cat-btn');
+              const saveTicketSettingsBtn = document.getElementById('save-ticket-settings-btn');
+              const publishTicketPanelBtn = document.getElementById('publish-ticket-panel-btn');
+              const retryTicketPublishBtn = document.getElementById('retry-ticket-publish-btn');
+              const ticketRetryWrap = document.getElementById('ticket-retry-wrap');
+              const ticketPublishBadge = document.getElementById('ticket-publish-badge');
+              const ticketSettingsVerVal = document.getElementById('ticket-settings-ver-val');
+              const ticketPublishVerVal = document.getElementById('ticket-publish-ver-val');
+              const ticketPanelChVal = document.getElementById('ticket-panel-ch-val');
+              const ticketPublishedLinkVal = document.getElementById('ticket-published-link-val');
+              const ticketUpdatedAtVal = document.getElementById('ticket-updated-at-val');
+              const ticketPublishNextStep = document.getElementById('ticket-publish-next-step');
 
               const unsavedModal = document.getElementById('unsaved-confirm-modal');
               const cancelSwitchBtn = document.getElementById('cancel-switch-btn');
@@ -1151,21 +1395,32 @@ public static class PortalPageRenderer
               let currentGuildId = '';
               let loadedGuildId = '';
               let loadedMsglogGuildId = '';
+              let loadedTicketGuildId = '';
               let selectionVersion = 0;
               let latestRequestSeq = 0;
               let latestMsglogReqSeq = 0;
+              let latestTicketReqSeq = 0;
               let isLoadingForm = false;
               let isLoadingMsglog = false;
+              let isLoadingTicket = false;
               let isSaving = false;
               let isSavingLeave = false;
               let isSavingMsglog = false;
+              let isSavingTicketSettings = false;
+              let isPublishingTicketPanel = false;
               let activeFetchController = null;
               let activeMsglogController = null;
+              let activeTicketController = null;
               let pollTimer = null;
               let msglogPollTimer = null;
+              let ticketPollTimer = null;
               let baselineState = null;
               let leaveBaselineState = null;
               let msglogBaselineState = null;
+              let ticketBaselineState = null;
+              let ticketSettingsConfigured = false;
+              let ticketDraftCategories = [];
+              let ticketCatIdSeed = 1;
               let pendingSwitchGuildId = null;
 
               function getSelectedGuildName(guildId) {
@@ -1248,8 +1503,57 @@ public static class PortalPageRenderer
                 );
               }
 
+              function getCheckedSupportRoleIds() {
+                if (!ticketRolesList) return [];
+                if (Array.isArray(ticketRolesList.children)) {
+                  const ids = [];
+                  for (const row of ticketRolesList.children) {
+                    const cb = row && row._checkbox ? row._checkbox : (row && typeof row.querySelector === 'function' ? row.querySelector('input[type="checkbox"]') : null);
+                    if (cb && cb.checked && cb.value) ids.push(String(cb.value));
+                  }
+                  if (ids.length > 0 || typeof ticketRolesList.querySelectorAll !== 'function') {
+                    return ids.sort();
+                  }
+                }
+                if (typeof ticketRolesList.querySelectorAll === 'function') {
+                  const ids = [];
+                  for (const b of ticketRolesList.querySelectorAll('input[type="checkbox"]')) {
+                    if (b && b.checked && b.value) ids.push(String(b.value));
+                  }
+                  return ids.sort();
+                }
+                return [];
+              }
+
+              function serializeTicketDraftState() {
+                const catsNorm = (Array.isArray(ticketDraftCategories) ? ticketDraftCategories : []).map((c, idx) => ({
+                  categoryId: String(c.categoryId || ''),
+                  name: String(c.name || '').trim(),
+                  description: String(c.description || '').trim(),
+                  enabled: Boolean(c.enabled),
+                  sortOrder: idx + 1
+                }));
+                return JSON.stringify({
+                  panelLocale: String((ticketLocaleSelect && ticketLocaleSelect.value) || 'zh-TW'),
+                  panelTitle: String((ticketTitleInput && ticketTitleInput.value) || '').trim(),
+                  panelDescription: String((ticketDescInput && ticketDescInput.value) || '').trim(),
+                  panelChannelId: String((ticketPanelChannelSelect && ticketPanelChannelSelect.value) || ''),
+                  openCategoryId: String((ticketOpenCategorySelect && ticketOpenCategorySelect.value) || ''),
+                  archiveCategoryId: String((ticketArchiveCategorySelect && ticketArchiveCategorySelect.value) || ''),
+                  supportRoleIds: getCheckedSupportRoleIds(),
+                  categories: catsNorm
+                });
+              }
+
+              function computeTicketDirty() {
+                if (!ticketForm || !ticketBaselineState || !currentGuildId || loadedTicketGuildId !== currentGuildId || isLoadingTicket) {
+                  return false;
+                }
+                return serializeTicketDraftState() !== ticketBaselineState;
+              }
+
               function computeDirty() {
-                return computeWelcomeDirty() || computeLeaveDirty() || computeMsglogDirty();
+                return computeWelcomeDirty() || computeLeaveDirty() || computeMsglogDirty() || computeTicketDirty();
               }
 
               function updateDirtyIndicator() {
@@ -1260,6 +1564,12 @@ public static class PortalPageRenderer
                 if (msgCharCount) {
                   msgCharCount.textContent = `${String(messageInput.value || '').length} / 2000`;
                 }
+                if (ticketTitleCount && ticketTitleInput) {
+                  ticketTitleCount.textContent = `${String(ticketTitleInput.value || '').length} / 120`;
+                }
+                if (ticketDescCount && ticketDescInput) {
+                  ticketDescCount.textContent = `${String(ticketDescInput.value || '').length} / 2000`;
+                }
                 if (msglogIgnoredCount) {
                   const checkedIds = getCheckedIgnoredChannelIds();
                   msglogIgnoredCount.textContent = `已選 ${checkedIds.length} 個頻道`;
@@ -1267,6 +1577,18 @@ public static class PortalPageRenderer
                     const readyMsg = Boolean(currentGuildId) && loadedMsglogGuildId === currentGuildId && !isLoadingMsglog && !isSavingMsglog;
                     msglogClearIgnoredBtn.disabled = !readyMsg || checkedIds.length === 0;
                   }
+                }
+                if (ticketRolesCount) {
+                  const roleIds = getCheckedSupportRoleIds();
+                  ticketRolesCount.textContent = `已選 ${roleIds.length} 個身分組`;
+                  if (ticketClearRolesBtn) {
+                    const readyTkt = Boolean(currentGuildId) && loadedTicketGuildId === currentGuildId && !isLoadingTicket && !isSavingTicketSettings && !isPublishingTicketPanel;
+                    ticketClearRolesBtn.disabled = !readyTkt || roleIds.length === 0;
+                  }
+                }
+                if (publishTicketPanelBtn) {
+                  const readyTkt = Boolean(currentGuildId) && loadedTicketGuildId === currentGuildId && !isLoadingTicket && !isSavingTicketSettings && !isPublishingTicketPanel;
+                  publishTicketPanelBtn.disabled = !readyTkt || !ticketSettingsConfigured || computeTicketDirty();
                 }
               }
 
@@ -1284,6 +1606,13 @@ public static class PortalPageRenderer
                 }
               }
 
+              function stopTicketPolling() {
+                if (ticketPollTimer) {
+                  clearInterval(ticketPollTimer);
+                  ticketPollTimer = null;
+                }
+              }
+
               function cancelInFlightFetch() {
                 if (activeFetchController) {
                   try { activeFetchController.abort(); } catch (_) {}
@@ -1295,6 +1624,13 @@ public static class PortalPageRenderer
                 if (activeMsglogController) {
                   try { activeMsglogController.abort(); } catch (_) {}
                   activeMsglogController = null;
+                }
+              }
+
+              function cancelInFlightTicketFetch() {
+                if (activeTicketController) {
+                  try { activeTicketController.abort(); } catch (_) {}
+                  activeTicketController = null;
                 }
               }
 
@@ -1315,13 +1651,19 @@ public static class PortalPageRenderer
               }
 
               function switchServerTab(tabKey) {
-                activeTab = tabKey === 'welcome' ? 'welcome' : (tabKey === 'message-logs' ? 'message-logs' : 'overview');
+                activeTab = tabKey === 'welcome'
+                  ? 'welcome'
+                  : (tabKey === 'message-logs'
+                    ? 'message-logs'
+                    : (tabKey === 'ticket-center' ? 'ticket-center' : 'overview'));
                 const isOverview = activeTab === 'overview';
                 const isWelcome = activeTab === 'welcome';
                 const isMsglogs = activeTab === 'message-logs';
+                const isTickets = activeTab === 'ticket-center';
                 if (tabOverview) tabOverview.classList.toggle('hidden', !isOverview);
                 if (tabWelcome) tabWelcome.classList.toggle('hidden', !isWelcome);
                 if (tabMsglogs) tabMsglogs.classList.toggle('hidden', !isMsglogs);
+                if (tabTickets) tabTickets.classList.toggle('hidden', !isTickets);
                 if (navOverview) {
                   navOverview.classList.toggle('active', isOverview);
                   if (isOverview) navOverview.setAttribute('aria-current', 'page');
@@ -1337,8 +1679,15 @@ public static class PortalPageRenderer
                   if (isMsglogs) navMsglogs.setAttribute('aria-current', 'page');
                   else navMsglogs.removeAttribute('aria-current');
                 }
+                if (navTickets) {
+                  navTickets.classList.toggle('active', isTickets);
+                  if (isTickets) navTickets.setAttribute('aria-current', 'page');
+                  else navTickets.removeAttribute('aria-current');
+                }
                 if (serverBreadcrumbCurrent) {
-                  serverBreadcrumbCurrent.textContent = isOverview ? '伺服器總覽' : (isWelcome ? '歡迎與離開' : '訊息紀錄');
+                  serverBreadcrumbCurrent.textContent = isOverview
+                    ? '伺服器總覽'
+                    : (isWelcome ? '歡迎與離開' : (isTickets ? '工單中心' : '訊息紀錄'));
                 }
                 if (typeof globalThis.history?.replaceState === 'function') {
                   try {
@@ -1348,6 +1697,9 @@ public static class PortalPageRenderer
                 setSidebarOpen(false);
                 if (isMsglogs && currentGuildId && msglogForm && loadedMsglogGuildId !== currentGuildId && !isLoadingMsglog) {
                   loadGuildMessageLogs(currentGuildId, true);
+                }
+                if (isTickets && currentGuildId && ticketForm && loadedTicketGuildId !== currentGuildId && !isLoadingTicket) {
+                  loadGuildTickets(currentGuildId, true, false);
                 }
               }
 
@@ -1369,11 +1721,20 @@ public static class PortalPageRenderer
                   switchServerTab('message-logs');
                 });
               }
+              if (navTickets) {
+                navTickets.addEventListener('click', (ev) => {
+                  ev.preventDefault();
+                  switchServerTab('ticket-center');
+                });
+              }
               if (gotoWelcomeBtn) {
                 gotoWelcomeBtn.addEventListener('click', () => switchServerTab('welcome'));
               }
               if (gotoMsglogsBtn) {
                 gotoMsglogsBtn.addEventListener('click', () => switchServerTab('message-logs'));
+              }
+              if (gotoTicketsBtn) {
+                gotoTicketsBtn.addEventListener('click', () => switchServerTab('ticket-center'));
               }
 
               function updateControlsState() {
@@ -1381,7 +1742,7 @@ public static class PortalPageRenderer
                 saveBtn.disabled = !readyForEdit;
                 reloadBtn.disabled = !currentGuildId || isLoadingForm || isSaving || isSavingLeave;
                 if (overviewReloadBtn) {
-                  overviewReloadBtn.disabled = !currentGuildId || isLoadingForm || isSaving || isSavingLeave || isLoadingMsglog || isSavingMsglog;
+                  overviewReloadBtn.disabled = !currentGuildId || isLoadingForm || isSaving || isSavingLeave || isLoadingMsglog || isSavingMsglog || isLoadingTicket || isSavingTicketSettings || isPublishingTicketPanel;
                 }
                 enabledTrue.disabled = !readyForEdit;
                 enabledFalse.disabled = !readyForEdit;
@@ -1419,6 +1780,49 @@ public static class PortalPageRenderer
                   }
                 }
 
+                if (ticketForm) {
+                  const readyTkt = Boolean(currentGuildId) && loadedTicketGuildId === currentGuildId && !isLoadingTicket && !isSavingTicketSettings && !isPublishingTicketPanel;
+                  if (saveTicketSettingsBtn) saveTicketSettingsBtn.disabled = !readyTkt;
+                  if (publishTicketPanelBtn) publishTicketPanelBtn.disabled = !readyTkt || !ticketSettingsConfigured || computeTicketDirty();
+                  if (retryTicketPublishBtn) retryTicketPublishBtn.disabled = !readyTkt || !ticketSettingsConfigured || computeTicketDirty();
+                  const canReloadTkt = Boolean(currentGuildId) && !isLoadingTicket && !isSavingTicketSettings && !isPublishingTicketPanel;
+                  if (reloadTicketBtn) reloadTicketBtn.disabled = !canReloadTkt;
+                  if (reloadTicketFormBtn) reloadTicketFormBtn.disabled = !canReloadTkt;
+                  if (ticketFilterStatus) ticketFilterStatus.disabled = !canReloadTkt || loadedTicketGuildId !== currentGuildId;
+                  if (ticketFilterCategory) ticketFilterCategory.disabled = !canReloadTkt || loadedTicketGuildId !== currentGuildId;
+                  if (ticketLocaleSelect) ticketLocaleSelect.disabled = !readyTkt;
+                  if (ticketTitleInput) ticketTitleInput.disabled = !readyTkt;
+                  if (ticketDescInput) ticketDescInput.disabled = !readyTkt;
+                  if (ticketPanelChannelSelect) ticketPanelChannelSelect.disabled = !readyTkt;
+                  if (ticketOpenCategorySelect) ticketOpenCategorySelect.disabled = !readyTkt;
+                  if (ticketArchiveCategorySelect) ticketArchiveCategorySelect.disabled = !readyTkt;
+                  if (ticketAddCatBtn) ticketAddCatBtn.disabled = !readyTkt || ticketDraftCategories.length >= 25;
+                  if (ticketRolesList && Array.isArray(ticketRolesList.children)) {
+                    for (const row of ticketRolesList.children) {
+                      const cb = row && row._checkbox ? row._checkbox : (row && typeof row.querySelector === 'function' ? row.querySelector('input[type="checkbox"]') : null);
+                      if (cb) cb.disabled = !readyTkt;
+                    }
+                  } else if (ticketRolesList && typeof ticketRolesList.querySelectorAll === 'function') {
+                    for (const cb of ticketRolesList.querySelectorAll('input[type="checkbox"]')) {
+                      cb.disabled = !readyTkt;
+                    }
+                  }
+                  if (ticketCategoriesEditor && Array.isArray(ticketCategoriesEditor.children)) {
+                    for (const card of ticketCategoriesEditor.children) {
+                      if (card && Array.isArray(card._controls)) {
+                        for (const ctrl of card._controls) {
+                          if (ctrl) ctrl.disabled = !readyTkt || Boolean(ctrl._forceDisabled);
+                        }
+                      }
+                    }
+                  }
+                  if (ticketCategoriesEditor && typeof ticketCategoriesEditor.querySelectorAll === 'function') {
+                    for (const ctrl of ticketCategoriesEditor.querySelectorAll('input, button')) {
+                      ctrl.disabled = !readyTkt || Boolean(ctrl._forceDisabled);
+                    }
+                  }
+                }
+
                 updateDirtyIndicator();
               }
 
@@ -1446,6 +1850,63 @@ public static class PortalPageRenderer
                     }
                   }
                   updateDirtyIndicator();
+                });
+              }
+
+              if (ticketLocaleSelect) ticketLocaleSelect.addEventListener('change', updateDirtyIndicator);
+              if (ticketTitleInput) ticketTitleInput.addEventListener('input', updateDirtyIndicator);
+              if (ticketDescInput) ticketDescInput.addEventListener('input', updateDirtyIndicator);
+              if (ticketPanelChannelSelect) ticketPanelChannelSelect.addEventListener('change', updateDirtyIndicator);
+              if (ticketOpenCategorySelect) ticketOpenCategorySelect.addEventListener('change', updateDirtyIndicator);
+              if (ticketArchiveCategorySelect) ticketArchiveCategorySelect.addEventListener('change', updateDirtyIndicator);
+              if (ticketClearRolesBtn) {
+                ticketClearRolesBtn.addEventListener('click', () => {
+                  if (!ticketRolesList) return;
+                  if (Array.isArray(ticketRolesList.children)) {
+                    for (const row of ticketRolesList.children) {
+                      const cb = row && row._checkbox ? row._checkbox : (row && typeof row.querySelector === 'function' ? row.querySelector('input[type="checkbox"]') : null);
+                      if (cb) cb.checked = false;
+                    }
+                  }
+                  if (typeof ticketRolesList.querySelectorAll === 'function') {
+                    for (const cb of ticketRolesList.querySelectorAll('input[type="checkbox"]')) {
+                      cb.checked = false;
+                    }
+                  }
+                  updateDirtyIndicator();
+                });
+              }
+              if (ticketAddCatBtn) {
+                ticketAddCatBtn.addEventListener('click', () => {
+                  if (ticketDraftCategories.length >= 25) return;
+                  let nextId = `cat_${ticketCatIdSeed++}`;
+                  const used = new Set(ticketDraftCategories.map(c => c.categoryId));
+                  while (used.has(nextId)) {
+                    nextId = `cat_${ticketCatIdSeed++}`;
+                  }
+                  ticketDraftCategories.push({
+                    categoryId: nextId,
+                    name: '',
+                    description: '',
+                    enabled: true,
+                    sortOrder: ticketDraftCategories.length + 1
+                  });
+                  renderTicketCategoriesEditor();
+                  updateControlsState();
+                });
+              }
+              if (ticketFilterStatus) {
+                ticketFilterStatus.addEventListener('change', () => {
+                  if (currentGuildId && loadedTicketGuildId === currentGuildId && !isLoadingTicket) {
+                    loadGuildTickets(currentGuildId, false, true);
+                  }
+                });
+              }
+              if (ticketFilterCategory) {
+                ticketFilterCategory.addEventListener('change', () => {
+                  if (currentGuildId && loadedTicketGuildId === currentGuildId && !isLoadingTicket) {
+                    loadGuildTickets(currentGuildId, false, true);
+                  }
                 });
               }
 
@@ -1643,6 +2104,605 @@ public static class PortalPageRenderer
                 }
                 updateControlsState();
                 showBoxAlert(msglogAlert, 'error', alertMessage);
+              }
+
+              function escHtml(s) {
+                const d = document.createElement('div');
+                d.textContent = s ?? '';
+                return d.innerHTML || String(s ?? '').replace(/[&<>"']/g, (m) => (
+                  m === '&' ? '&amp;' : m === '<' ? '&lt;' : m === '>' ? '&gt;' : m === '"' ? '&quot;' : '&#39;'
+                ));
+              }
+
+              function populateDiscordCategorySelect(selectEl, categories, emptyText, placeholderText) {
+                if (!selectEl) return;
+                selectEl.innerHTML = '';
+                const list = Array.isArray(categories) ? categories : [];
+                if (list.length === 0) {
+                  const opt = document.createElement('option');
+                  opt.value = '';
+                  opt.textContent = emptyText;
+                  selectEl.appendChild(opt);
+                } else {
+                  const placeholder = document.createElement('option');
+                  placeholder.value = '';
+                  placeholder.textContent = placeholderText;
+                  selectEl.appendChild(placeholder);
+                  for (const cat of list) {
+                    const opt = document.createElement('option');
+                    opt.value = cat.id;
+                    const suffix = cat.canManageCategory === false ? ' [Bot 缺管理頻道權限]' : '';
+                    opt.textContent = `📁 ${cat.name} (${cat.id})${suffix}`;
+                    selectEl.appendChild(opt);
+                  }
+                }
+              }
+
+              function renderTicketCategoriesEditor() {
+                if (!ticketCategoriesEditor) return;
+                ticketCategoriesEditor.innerHTML = '';
+                if (!Array.isArray(ticketDraftCategories) || ticketDraftCategories.length === 0) {
+                  const emptyEl = document.createElement('div');
+                  emptyEl.className = 'muted small';
+                  emptyEl.textContent = '目前尚無工單分類，請點擊右上角「+ 新增工單分類」新增至少一個問題分類。';
+                  ticketCategoriesEditor.appendChild(emptyEl);
+                  return;
+                }
+
+                ticketDraftCategories.forEach((cat, idx) => {
+                  const card = document.createElement('div');
+                  card.className = 'ticket-cat-card';
+                  const controls = [];
+
+                  const topRow = document.createElement('div');
+                  topRow.className = 'ticket-cat-row-top';
+
+                  const orderBadge = document.createElement('span');
+                  orderBadge.className = 'ver-chip mono';
+                  orderBadge.textContent = `#${idx + 1}`;
+                  topRow.appendChild(orderBadge);
+
+                  const nameInput = document.createElement('input');
+                  nameInput.type = 'text';
+                  nameInput.className = 'input ticket-cat-name-input';
+                  nameInput.maxLength = 80;
+                  nameInput.placeholder = '工單分類名稱（例：客服諮詢、帳號問題）';
+                  nameInput.value = cat.name || '';
+                  nameInput.addEventListener('input', () => {
+                    cat.name = nameInput.value;
+                    updateDirtyIndicator();
+                  });
+                  topRow.appendChild(nameInput);
+                  controls.push(nameInput);
+
+                  const toggleLbl = document.createElement('label');
+                  toggleLbl.className = 'ticket-cat-toggle';
+                  const toggleCb = document.createElement('input');
+                  toggleCb.type = 'checkbox';
+                  toggleCb.checked = Boolean(cat.enabled);
+                  toggleCb.addEventListener('change', () => {
+                    cat.enabled = Boolean(toggleCb.checked);
+                    updateDirtyIndicator();
+                  });
+                  const toggleTxt = document.createElement('span');
+                  toggleTxt.textContent = '啟用開單';
+                  toggleLbl.appendChild(toggleCb);
+                  toggleLbl.appendChild(toggleTxt);
+                  topRow.appendChild(toggleLbl);
+                  controls.push(toggleCb);
+
+                  const btnGroup = document.createElement('div');
+                  btnGroup.className = 'ticket-cat-actions';
+
+                  const upBtn = document.createElement('button');
+                  upBtn.type = 'button';
+                  upBtn.className = 'btn btn-secondary btn-sm';
+                  upBtn.textContent = '↑';
+                  upBtn.setAttribute('aria-label', '上移此分類');
+                  upBtn._forceDisabled = idx === 0;
+                  upBtn.disabled = idx === 0;
+                  upBtn.addEventListener('click', () => {
+                    if (idx <= 0) return;
+                    const tmp = ticketDraftCategories[idx - 1];
+                    ticketDraftCategories[idx - 1] = ticketDraftCategories[idx];
+                    ticketDraftCategories[idx] = tmp;
+                    renderTicketCategoriesEditor();
+                    updateControlsState();
+                  });
+                  btnGroup.appendChild(upBtn);
+                  controls.push(upBtn);
+
+                  const downBtn = document.createElement('button');
+                  downBtn.type = 'button';
+                  downBtn.className = 'btn btn-secondary btn-sm';
+                  downBtn.textContent = '↓';
+                  downBtn.setAttribute('aria-label', '下移此分類');
+                  downBtn._forceDisabled = idx === ticketDraftCategories.length - 1;
+                  downBtn.disabled = idx === ticketDraftCategories.length - 1;
+                  downBtn.addEventListener('click', () => {
+                    if (idx >= ticketDraftCategories.length - 1) return;
+                    const tmp = ticketDraftCategories[idx + 1];
+                    ticketDraftCategories[idx + 1] = ticketDraftCategories[idx];
+                    ticketDraftCategories[idx] = tmp;
+                    renderTicketCategoriesEditor();
+                    updateControlsState();
+                  });
+                  btnGroup.appendChild(downBtn);
+                  controls.push(downBtn);
+
+                  const delBtn = document.createElement('button');
+                  delBtn.type = 'button';
+                  delBtn.className = 'btn btn-secondary btn-sm';
+                  delBtn.textContent = '移除';
+                  delBtn._forceDisabled = ticketDraftCategories.length <= 1;
+                  delBtn.disabled = ticketDraftCategories.length <= 1;
+                  delBtn.addEventListener('click', () => {
+                    if (ticketDraftCategories.length <= 1) return;
+                    ticketDraftCategories.splice(idx, 1);
+                    renderTicketCategoriesEditor();
+                    updateControlsState();
+                  });
+                  btnGroup.appendChild(delBtn);
+                  controls.push(delBtn);
+
+                  topRow.appendChild(btnGroup);
+                  card.appendChild(topRow);
+
+                  const descInput = document.createElement('input');
+                  descInput.type = 'text';
+                  descInput.className = 'input ticket-cat-desc-input';
+                  descInput.maxLength = 100;
+                  descInput.placeholder = '分類簡短說明（選填，最多 100 字，顯示於開單面板）';
+                  descInput.value = cat.description || '';
+                  descInput.addEventListener('input', () => {
+                    cat.description = descInput.value;
+                    updateDirtyIndicator();
+                  });
+                  card.appendChild(descInput);
+                  controls.push(descInput);
+
+                  card._controls = controls;
+                  ticketCategoriesEditor.appendChild(card);
+                });
+              }
+
+              function renderTicketLoadingState() {
+                if (!ticketForm) return;
+                showBoxAlert(ticketAlert, '', '');
+                if (ticketFailureBox) {
+                  ticketFailureBox.className = 'alert alert-error hidden';
+                  ticketFailureBox.textContent = '';
+                }
+                if (ticketBotPermBox) {
+                  ticketBotPermBox.className = 'alert alert-warn hidden';
+                  ticketBotPermBox.textContent = '';
+                }
+                if (ticketRetryWrap) ticketRetryWrap.classList.add('hidden');
+                if (ticketPublishBadge) {
+                  ticketPublishBadge.textContent = '載入中';
+                  ticketPublishBadge.className = 'badge badge-neutral';
+                }
+                if (ticketSettingsVerVal) ticketSettingsVerVal.textContent = '載入中...';
+                if (ticketPublishVerVal) ticketPublishVerVal.textContent = '載入中...';
+                if (ticketPanelChVal) ticketPanelChVal.textContent = '載入中...';
+                if (ticketPublishedLinkVal) ticketPublishedLinkVal.textContent = '載入中...';
+                if (ticketUpdatedAtVal) ticketUpdatedAtVal.textContent = '讀取中...';
+                if (ticketPublishNextStep) ticketPublishNextStep.textContent = '正在讀取工單中心設定與佇列，載入完成前停用儲存與發布。';
+                if (overviewTicketSummary) overviewTicketSummary.textContent = '載入工單中心狀態中...';
+                if (ticketCountActive) ticketCountActive.textContent = '未結案 ...';
+                if (ticketCountOpen) ticketCountOpen.textContent = '待接單 ...';
+                if (ticketCountClaimed) ticketCountClaimed.textContent = '處理中 ...';
+                if (ticketCountClosed) ticketCountClosed.textContent = '已結案 ...';
+                if (ticketQueueTbody) {
+                  ticketQueueTbody.innerHTML = '<tr><td colspan="6" class="muted">載入工單佇列中...</td></tr>';
+                }
+                if (ticketPanelChannelSelect) ticketPanelChannelSelect.innerHTML = '';
+                if (ticketOpenCategorySelect) ticketOpenCategorySelect.innerHTML = '';
+                if (ticketArchiveCategorySelect) ticketArchiveCategorySelect.innerHTML = '';
+                if (ticketTitleInput) ticketTitleInput.value = '';
+                if (ticketDescInput) ticketDescInput.value = '';
+                if (ticketRolesList) {
+                  ticketRolesList.innerHTML = '';
+                  const hint = document.createElement('div');
+                  hint.className = 'muted small';
+                  hint.textContent = '載入身分組清單中...';
+                  ticketRolesList.appendChild(hint);
+                }
+                if (ticketCategoriesEditor) {
+                  ticketCategoriesEditor.innerHTML = '';
+                  const hint = document.createElement('div');
+                  hint.className = 'muted small';
+                  hint.textContent = '載入工單分類中...';
+                  ticketCategoriesEditor.appendChild(hint);
+                }
+                ticketDraftCategories = [];
+                ticketBaselineState = null;
+                ticketSettingsConfigured = false;
+              }
+
+              function renderTicketReadFailureState(alertMessage) {
+                if (!ticketForm) return;
+                stopTicketPolling();
+                isLoadingTicket = false;
+                loadedTicketGuildId = '';
+                ticketBaselineState = null;
+                ticketSettingsConfigured = false;
+                ticketDraftCategories = [];
+                if (ticketPublishBadge) {
+                  ticketPublishBadge.textContent = '讀取失敗';
+                  ticketPublishBadge.className = 'badge badge-err';
+                }
+                if (ticketSettingsVerVal) ticketSettingsVerVal.textContent = '無法確認';
+                if (ticketPublishVerVal) ticketPublishVerVal.textContent = '無法確認';
+                if (ticketPanelChVal) ticketPanelChVal.textContent = '無法確認';
+                if (ticketPublishedLinkVal) ticketPublishedLinkVal.textContent = '無法確認';
+                if (ticketUpdatedAtVal) ticketUpdatedAtVal.textContent = '無法確認';
+                if (ticketPublishNextStep) ticketPublishNextStep.textContent = '請點擊「重新讀取」重試；讀取失敗期間不可儲存或發布。';
+                if (ticketRetryWrap) ticketRetryWrap.classList.add('hidden');
+                if (overviewTicketSummary) overviewTicketSummary.textContent = '無法讀取工單中心資料，請前往頁面重新讀取。';
+                if (ticketQueueTbody) {
+                  ticketQueueTbody.innerHTML = '<tr><td colspan="6" class="failure-reason-cell">暫時無法讀取工單佇列，請點擊右上角「重新讀取」重試。</td></tr>';
+                }
+                if (ticketPanelChannelSelect) ticketPanelChannelSelect.innerHTML = '';
+                if (ticketOpenCategorySelect) ticketOpenCategorySelect.innerHTML = '';
+                if (ticketArchiveCategorySelect) ticketArchiveCategorySelect.innerHTML = '';
+                if (ticketRolesList) {
+                  ticketRolesList.innerHTML = '';
+                  const hint = document.createElement('div');
+                  hint.className = 'muted small';
+                  hint.textContent = '暫時無法讀取身分組清單，請點擊「重新讀取」重試。';
+                  ticketRolesList.appendChild(hint);
+                }
+                if (ticketCategoriesEditor) {
+                  ticketCategoriesEditor.innerHTML = '';
+                  const hint = document.createElement('div');
+                  hint.className = 'muted small';
+                  hint.textContent = '暫時無法讀取工單分類設定，請點擊「重新讀取」重試。';
+                  ticketCategoriesEditor.appendChild(hint);
+                }
+                updateControlsState();
+                showBoxAlert(ticketAlert, 'error', alertMessage);
+              }
+
+              function renderTicketCenterData(data, populateForm) {
+                if (!ticketForm) return;
+                const st = data.settings || {};
+                const counts = data.queueCounts || {};
+                const readiness = data.botReadiness || { ready: true, issues: [], fixGuidance: '' };
+                ticketSettingsConfigured = Boolean(st.isConfigured);
+
+                if (ticketCountActive) ticketCountActive.textContent = `未結案 ${Number(counts.activeCount) || 0}`;
+                if (ticketCountOpen) ticketCountOpen.textContent = `待接單 ${Number(counts.openCount) || 0}`;
+                if (ticketCountClaimed) ticketCountClaimed.textContent = `處理中 ${Number(counts.claimedCount) || 0}`;
+                if (ticketCountClosed) ticketCountClosed.textContent = `已結案 ${Number(counts.closedCount) || 0}`;
+
+                if (ticketBotPermBox) {
+                  if (readiness.ready === false && Array.isArray(readiness.issues) && readiness.issues.length > 0) {
+                    ticketBotPermBox.className = 'alert alert-warn';
+                    ticketBotPermBox.textContent = `Bot 權限提醒：${readiness.issues.join(' ')} ${readiness.fixGuidance || ''}`.trim();
+                  } else {
+                    ticketBotPermBox.className = 'alert alert-warn hidden';
+                    ticketBotPermBox.textContent = '';
+                  }
+                }
+
+                const pubStatus = st.publishStatus || (st.isConfigured ? 'Unpublished' : 'Unconfigured');
+                const pubText = st.publishStatusText || (st.isConfigured ? '尚未發布' : '尚未設定');
+                if (ticketPublishBadge) {
+                  ticketPublishBadge.textContent = pubText;
+                  ticketPublishBadge.className = 'badge ' + (
+                    pubStatus === 'Published' ? 'badge-ok' :
+                    pubStatus === 'Pending' ? 'badge-warn' :
+                    pubStatus === 'Failed' ? 'badge-err' : 'badge-neutral'
+                  );
+                }
+
+                if (ticketFailureBox) {
+                  if (pubStatus === 'Failed') {
+                    ticketFailureBox.className = 'alert alert-error';
+                    ticketFailureBox.textContent = `工單面板發布失敗（pv${st.publishVersion || '-'}）：${st.publishFailureReason || '未知錯誤'}。修正權限或欄位後可點擊「重新嘗試發布」安全重試。`;
+                  } else {
+                    ticketFailureBox.className = 'alert alert-error hidden';
+                    ticketFailureBox.textContent = '';
+                  }
+                }
+
+                if (ticketRetryWrap) {
+                  ticketRetryWrap.classList.toggle('hidden', pubStatus !== 'Failed');
+                }
+
+                if (st.isConfigured) {
+                  if (ticketSettingsVerVal) ticketSettingsVerVal.textContent = `v${st.settingsVersion || 1}`;
+                  if (ticketPublishVerVal) {
+                    ticketPublishVerVal.textContent = st.publishVersion != null ? `pv${st.publishVersion}（${pubText}）` : '尚未發布';
+                  }
+                  const pChDisp = st.panelChannelId
+                    ? (st.panelChannelName ? `#${st.panelChannelName} (${st.panelChannelId})` : st.panelChannelId)
+                    : '尚未選擇';
+                  if (ticketPanelChVal) ticketPanelChVal.textContent = pChDisp;
+
+                  if (ticketPublishedLinkVal) {
+                    if (st.publishedPanelUrl) {
+                      const pubChLabel = st.publishedChannelName ? `#${st.publishedChannelName}` : '前往面板';
+                      ticketPublishedLinkVal.innerHTML = `<a class="ticket-ext-link" href="${escHtml(st.publishedPanelUrl)}" target="_blank" rel="noopener noreferrer">${escHtml(pubChLabel)} ↗</a>`;
+                    } else if (st.publishedMessageId) {
+                      ticketPublishedLinkVal.textContent = '原發布頻道已不存在（請重發）';
+                    } else {
+                      ticketPublishedLinkVal.textContent = '尚未發布';
+                    }
+                  }
+                  if (ticketUpdatedAtVal) {
+                    ticketUpdatedAtVal.textContent = st.publishUpdatedAtDisplay || st.updatedAtDisplay || '已儲存';
+                  }
+                  if (ticketPublishNextStep) {
+                    ticketPublishNextStep.textContent = pubStatus === 'Pending'
+                      ? '面板發布指令已排入佇列（待處理），正等待 Bot 同步發布至 Discord。'
+                      : (pubStatus === 'Failed'
+                        ? '上次發布未成功，請依上方提示修正權限或頻道設定後重新發布。'
+                        : (pubStatus === 'Published'
+                          ? '工單面板已發布生效。修改表單並儲存後，點擊「發布／更新面板」即可同步更新至 Discord。'
+                          : '設定已儲存但尚未發布至 Discord，請點擊「發布／更新面板」建立開單入口。'));
+                  }
+                  if (overviewTicketSummary) {
+                    overviewTicketSummary.textContent = `面板：${pubText} · 未結案 ${Number(counts.activeCount) || 0} 張（待接單 ${Number(counts.openCount) || 0} / 處理中 ${Number(counts.claimedCount) || 0}）`;
+                  }
+                } else {
+                  if (ticketSettingsVerVal) ticketSettingsVerVal.textContent = '尚無版本';
+                  if (ticketPublishVerVal) ticketPublishVerVal.textContent = '尚未發布';
+                  if (ticketPanelChVal) ticketPanelChVal.textContent = '尚未設定';
+                  if (ticketPublishedLinkVal) ticketPublishedLinkVal.textContent = '尚未發布';
+                  if (ticketUpdatedAtVal) ticketUpdatedAtVal.textContent = '尚無紀錄';
+                  if (ticketPublishNextStep) ticketPublishNextStep.textContent = '此伺服器尚未設定工單中心，請填寫左側面板設定並儲存，再發布至 Discord。';
+                  if (overviewTicketSummary) overviewTicketSummary.textContent = '尚未設定工單中心面板（點擊前往設定與發布）';
+                }
+
+                // Populate category filter options
+                if (ticketFilterCategory) {
+                  const prevCatFilter = data.filterCategoryId != null ? String(data.filterCategoryId) : String(ticketFilterCategory.value || '');
+                  const catMap = new Map();
+                  for (const c of (Array.isArray(st.categories) ? st.categories : [])) {
+                    if (c && c.categoryId) catMap.set(String(c.categoryId), String(c.name || c.categoryId));
+                  }
+                  for (const t of (Array.isArray(data.tickets) ? data.tickets : [])) {
+                    if (t && t.categoryId && !catMap.has(String(t.categoryId))) {
+                      catMap.set(String(t.categoryId), String(t.categoryName || t.categoryId));
+                    }
+                  }
+                  ticketFilterCategory.innerHTML = '';
+                  const allOpt = document.createElement('option');
+                  allOpt.value = '';
+                  allOpt.textContent = '全部分類';
+                  ticketFilterCategory.appendChild(allOpt);
+                  for (const [cid, cname] of catMap.entries()) {
+                    const opt = document.createElement('option');
+                    opt.value = cid;
+                    opt.textContent = cname;
+                    ticketFilterCategory.appendChild(opt);
+                  }
+                  ticketFilterCategory.value = catMap.has(prevCatFilter) ? prevCatFilter : '';
+                }
+                if (ticketFilterStatus && data.filterStatus) {
+                  ticketFilterStatus.value = data.filterStatus;
+                }
+
+                // Render Ticket Queue rows
+                if (ticketQueueTbody) {
+                  const items = Array.isArray(data.tickets) ? data.tickets : [];
+                  const totalAll = Number(counts.totalCount) || 0;
+                  if (!st.isConfigured && totalAll === 0) {
+                    ticketQueueTbody.innerHTML = '<tr><td colspan="6" class="muted">此伺服器尚未設定工單中心。完成下方「面板設定」並發布至 Discord 後，成員開立的工單將顯示於此處。</td></tr>';
+                  } else if (items.length === 0) {
+                    ticketQueueTbody.innerHTML = '<tr><td colspan="6" class="muted">目前沒有符合篩選條件的工單。</td></tr>';
+                  } else {
+                    ticketQueueTbody.innerHTML = items.map(item => {
+                      const badgeCls = item.status === 'Closed'
+                        ? 'badge-neutral'
+                        : (item.status === 'Claimed'
+                          ? 'badge-ok'
+                          : ((item.status === 'ArchiveFailed' || item.status === 'CreateFailed') ? 'badge-err' : 'badge-warn'));
+                      const errHint = item.lastError
+                        ? `<div class="failure-reason-cell small" style="margin-top:0.2rem;">${escHtml(item.lastError)}</div>`
+                        : '';
+                      const chCell = (item.channelExists && item.discordChannelUrl)
+                        ? `<a class="ticket-ext-link mono cell-nowrap" href="${escHtml(item.discordChannelUrl)}" target="_blank" rel="noopener noreferrer">前往頻道 ↗</a>`
+                        : '<span class="badge badge-neutral">頻道已不存在</span>';
+                      return `<tr>` +
+                        `<td class="mono cell-strong cell-nowrap">${escHtml(item.ticketNumberDisplay)}</td>` +
+                        `<td>${escHtml(item.categoryName)}</td>` +
+                        `<td><span class="badge ${badgeCls}">${escHtml(item.statusText)}</span>${errHint}</td>` +
+                        `<td class="mono small cell-nowrap">${escHtml(item.createdAtDisplay)}</td>` +
+                        `<td>${escHtml(item.claimedByDisplay || '尚未指派')}</td>` +
+                        `<td>${chCell}</td>` +
+                        `</tr>`;
+                    }).join('');
+                  }
+                }
+
+                if (populateForm) {
+                  populateSendableChannelSelect(
+                    ticketPanelChannelSelect,
+                    data.sendableChannels || [],
+                    '-- 此伺服器目前沒有 Bot 可發送訊息的文字頻道 --',
+                    '-- 請選擇面板發布文字頻道 --'
+                  );
+                  populateDiscordCategorySelect(
+                    ticketOpenCategorySelect,
+                    data.discordCategories || [],
+                    '-- 此伺服器目前沒有 Discord 頻道分類 --',
+                    '-- 請選擇工單建立 Discord 分類 --'
+                  );
+                  populateDiscordCategorySelect(
+                    ticketArchiveCategorySelect,
+                    data.discordCategories || [],
+                    '-- 此伺服器目前沒有 Discord 頻道分類 --',
+                    '-- 請選擇結案封存 Discord 分類 --'
+                  );
+
+                  if (ticketLocaleSelect) ticketLocaleSelect.value = st.panelLocale || 'zh-TW';
+                  if (ticketTitleInput) ticketTitleInput.value = st.panelTitle || '';
+                  if (ticketDescInput) ticketDescInput.value = st.panelDescription || '';
+                  if (ticketPanelChannelSelect) ticketPanelChannelSelect.value = st.panelChannelId || '';
+                  if (ticketOpenCategorySelect) ticketOpenCategorySelect.value = st.openCategoryId || '';
+                  if (ticketArchiveCategorySelect) ticketArchiveCategorySelect.value = st.archiveCategoryId || '';
+
+                  const selectedRoles = new Set(Array.isArray(st.supportRoleIds) ? st.supportRoleIds.map(String) : []);
+                  const roles = Array.isArray(data.guildRoles) ? data.guildRoles : [];
+                  if (ticketRolesList) {
+                    ticketRolesList.innerHTML = '';
+                    if (roles.length === 0) {
+                      const emptyR = document.createElement('div');
+                      emptyR.className = 'muted small';
+                      emptyR.textContent = '此伺服器目前沒有可選擇的身分組（請先在 Discord 建立客服身分組）。';
+                      ticketRolesList.appendChild(emptyR);
+                    } else {
+                      for (const r of roles) {
+                        const lbl = document.createElement('label');
+                        lbl.className = 'exclude-check-item';
+                        const cb = document.createElement('input');
+                        cb.type = 'checkbox';
+                        cb.value = String(r.id);
+                        cb.checked = selectedRoles.has(String(r.id));
+                        cb.addEventListener('change', updateDirtyIndicator);
+                        const txt = document.createElement('span');
+                        txt.className = 'exclude-check-text';
+                        txt.textContent = `@${r.name} (${r.id})`;
+                        lbl.appendChild(cb);
+                        lbl.appendChild(txt);
+                        lbl._checkbox = cb;
+                        ticketRolesList.appendChild(lbl);
+                      }
+                    }
+                  }
+
+                  const savedCats = Array.isArray(st.categories) ? st.categories : [];
+                  if (savedCats.length > 0) {
+                    ticketDraftCategories = savedCats.map((c, idx) => ({
+                      categoryId: String(c.categoryId || `cat_${idx + 1}`),
+                      name: String(c.name || ''),
+                      description: String(c.description || ''),
+                      enabled: Boolean(c.enabled !== false),
+                      sortOrder: idx + 1
+                    }));
+                    ticketCatIdSeed = savedCats.length + 1;
+                  } else {
+                    ticketDraftCategories = [
+                      { categoryId: 'general', name: '一般支援', description: '一般問題與客服諮詢', enabled: true, sortOrder: 1 },
+                      { categoryId: 'report', name: '問題回報', description: '異常狀況或違規檢舉回報', enabled: true, sortOrder: 2 }
+                    ];
+                    ticketCatIdSeed = 3;
+                  }
+                  renderTicketCategoriesEditor();
+                  ticketBaselineState = st.isConfigured ? serializeTicketDraftState() : null;
+                  updateControlsState();
+                }
+
+                if (pubStatus === 'Pending') {
+                  if (!ticketPollTimer) {
+                    ticketPollTimer = setInterval(() => loadGuildTickets(currentGuildId, false, false), 3000);
+                  }
+                } else {
+                  stopTicketPolling();
+                }
+              }
+
+              async function loadGuildTickets(guildId, populateForm, explicitFilterReload) {
+                if (!ticketForm || !guildId || guildId !== currentGuildId) return;
+
+                if (populateForm) {
+                  stopTicketPolling();
+                  cancelInFlightTicketFetch();
+                  isLoadingTicket = true;
+                  loadedTicketGuildId = '';
+                  ticketBaselineState = null;
+                  ticketSettingsConfigured = false;
+                  renderTicketLoadingState();
+                  updateControlsState();
+                } else if (isLoadingTicket || isSavingTicketSettings || isPublishingTicketPanel || loadedTicketGuildId !== guildId) {
+                  return;
+                }
+
+                const mySelectionVersion = selectionVersion;
+                const myReqSeq = ++latestTicketReqSeq;
+                const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                if (controller) {
+                  cancelInFlightTicketFetch();
+                  activeTicketController = controller;
+                }
+
+                try {
+                  const statusParam = populateForm
+                    ? 'active'
+                    : String((ticketFilterStatus && ticketFilterStatus.value) || 'active');
+                  const catParam = populateForm
+                    ? ''
+                    : String((ticketFilterCategory && ticketFilterCategory.value) || '');
+                  const qs = `?status=${encodeURIComponent(statusParam)}${catParam ? `&categoryId=${encodeURIComponent(catParam)}` : ''}`;
+                  const fetchOpts = { headers: { 'Accept': 'application/json' } };
+                  if (controller) fetchOpts.signal = controller.signal;
+
+                  const res = await fetch(`/api/guilds/${encodeURIComponent(guildId)}/tickets${qs}`, fetchOpts);
+                  if (mySelectionVersion !== selectionVersion || myReqSeq !== latestTicketReqSeq || guildId !== currentGuildId) {
+                    return;
+                  }
+
+                  if (!res.ok) {
+                    let serverErr = '';
+                    let traceId = '';
+                    try {
+                      const errData = await res.json();
+                      if (errData && typeof errData.error === 'string') serverErr = errData.error;
+                      if (errData && typeof errData.traceId === 'string') traceId = errData.traceId;
+                    } catch (_) {}
+                    if (mySelectionVersion !== selectionVersion || myReqSeq !== latestTicketReqSeq || guildId !== currentGuildId) {
+                      return;
+                    }
+                    const traceSuffix = traceId ? `（追蹤碼：${traceId}）` : '';
+                    const errMsg = ((res.status === 401 || res.status === 403) && serverErr)
+                      ? `暫時無法讀取工單中心：${serverErr}`
+                      : `暫時無法讀取工單中心資料，請點擊「重新讀取」重試。${traceSuffix}`;
+                    if (populateForm) {
+                      renderTicketReadFailureState(errMsg);
+                    } else {
+                      stopTicketPolling();
+                      if (explicitFilterReload && ticketQueueTbody) {
+                        ticketQueueTbody.innerHTML = '<tr><td colspan="6" class="failure-reason-cell">篩選工單佇列時讀取失敗，請點擊「重新讀取」重試。</td></tr>';
+                      }
+                      showBoxAlert(ticketAlert, 'error', errMsg);
+                    }
+                    return;
+                  }
+
+                  const data = await res.json();
+                  if (mySelectionVersion !== selectionVersion || myReqSeq !== latestTicketReqSeq || guildId !== currentGuildId) {
+                    return;
+                  }
+                  if (data && data.guildId && data.guildId !== currentGuildId) {
+                    return;
+                  }
+
+                  if (populateForm) {
+                    isLoadingTicket = false;
+                    loadedTicketGuildId = guildId;
+                  }
+
+                  renderTicketCenterData(data, populateForm);
+                  updateControlsState();
+                } catch (err) {
+                  if (err && err.name === 'AbortError') return;
+                  if (mySelectionVersion !== selectionVersion || myReqSeq !== latestTicketReqSeq || guildId !== currentGuildId) {
+                    return;
+                  }
+                  if (populateForm) {
+                    renderTicketReadFailureState('暫時無法讀取工單中心資料，請點擊「重新讀取」重試。');
+                  } else {
+                    stopTicketPolling();
+                    showBoxAlert(ticketAlert, 'error', '重新整理工單中心狀態失敗，請重試。');
+                  }
+                } finally {
+                  if (activeTicketController === controller) {
+                    activeTicketController = null;
+                  }
+                }
               }
 
               function renderLeaveSection(leaveView, sendableChannels, populateLeaveForm) {
@@ -2183,24 +3243,35 @@ public static class PortalPageRenderer
                 selectionVersion++;
                 latestRequestSeq++;
                 latestMsglogReqSeq++;
+                latestTicketReqSeq++;
                 stopPolling();
                 stopMsglogPolling();
+                stopTicketPolling();
                 cancelInFlightFetch();
                 cancelInFlightMsglogFetch();
+                cancelInFlightTicketFetch();
                 showAlert('', '');
                 showBoxAlert(leaveAlert, '', '');
                 showBoxAlert(msglogAlert, '', '');
+                showBoxAlert(ticketAlert, '', '');
                 currentGuildId = nextGuildId || '';
                 loadedGuildId = '';
                 loadedMsglogGuildId = '';
+                loadedTicketGuildId = '';
                 isLoadingForm = false;
                 isLoadingMsglog = false;
+                isLoadingTicket = false;
                 isSaving = false;
                 isSavingLeave = false;
                 isSavingMsglog = false;
+                isSavingTicketSettings = false;
+                isPublishingTicketPanel = false;
                 baselineState = null;
                 leaveBaselineState = null;
                 msglogBaselineState = null;
+                ticketBaselineState = null;
+                ticketSettingsConfigured = false;
+                ticketDraftCategories = [];
 
                 if (!currentGuildId) {
                   setGuildSummaryHeader('', '');
@@ -2224,6 +3295,7 @@ public static class PortalPageRenderer
                   }
                   if (overviewChannelStats) overviewChannelStats.textContent = '頻道資訊：尚未選擇伺服器';
                   if (overviewMsglogSummary) overviewMsglogSummary.textContent = '尚未選擇伺服器';
+                  if (overviewTicketSummary) overviewTicketSummary.textContent = '尚未選擇伺服器';
                   channelSelect.innerHTML = '';
                   messageInput.value = '';
                   if (leaveChannelSelect) leaveChannelSelect.innerHTML = '';
@@ -2236,6 +3308,28 @@ public static class PortalPageRenderer
                     hint.textContent = '請先選擇伺服器以載入頻道清單。';
                     msglogIgnoredList.appendChild(hint);
                   }
+                  if (ticketQueueTbody) {
+                    ticketQueueTbody.innerHTML = '<tr><td colspan="6" class="muted">請先選擇伺服器以載入工單佇列。</td></tr>';
+                  }
+                  if (ticketPanelChannelSelect) ticketPanelChannelSelect.innerHTML = '';
+                  if (ticketOpenCategorySelect) ticketOpenCategorySelect.innerHTML = '';
+                  if (ticketArchiveCategorySelect) ticketArchiveCategorySelect.innerHTML = '';
+                  if (ticketTitleInput) ticketTitleInput.value = '';
+                  if (ticketDescInput) ticketDescInput.value = '';
+                  if (ticketRolesList) {
+                    ticketRolesList.innerHTML = '';
+                    const hint = document.createElement('div');
+                    hint.className = 'muted small';
+                    hint.textContent = '請先選擇伺服器以載入身分組清單。';
+                    ticketRolesList.appendChild(hint);
+                  }
+                  if (ticketCategoriesEditor) {
+                    ticketCategoriesEditor.innerHTML = '';
+                    const hint = document.createElement('div');
+                    hint.className = 'muted small';
+                    hint.textContent = '請先選擇伺服器以設定工單分類。';
+                    ticketCategoriesEditor.appendChild(hint);
+                  }
                   panel.classList.add('hidden');
                   if (emptyGuide) emptyGuide.classList.remove('hidden');
                   updateControlsState();
@@ -2246,6 +3340,9 @@ public static class PortalPageRenderer
                 loadGuildWelcome(currentGuildId, true);
                 if (msglogForm) {
                   loadGuildMessageLogs(currentGuildId, true);
+                }
+                if (ticketForm) {
+                  loadGuildTickets(currentGuildId, true, false);
                 }
               }
 
@@ -2305,6 +3402,9 @@ public static class PortalPageRenderer
                   if (msglogForm && !isSavingMsglog) {
                     loadGuildMessageLogs(currentGuildId, true);
                   }
+                  if (ticketForm && !isSavingTicketSettings && !isPublishingTicketPanel) {
+                    loadGuildTickets(currentGuildId, true, false);
+                  }
                 }
               }
 
@@ -2319,6 +3419,18 @@ public static class PortalPageRenderer
                     loadGuildMessageLogs(currentGuildId, true);
                   }
                 });
+              }
+              function handleTicketReloadClick() {
+                showBoxAlert(ticketAlert, '', '');
+                if (currentGuildId && !isSavingTicketSettings && !isPublishingTicketPanel) {
+                  loadGuildTickets(currentGuildId, true, false);
+                }
+              }
+              if (reloadTicketBtn) {
+                reloadTicketBtn.addEventListener('click', handleTicketReloadClick);
+              }
+              if (reloadTicketFormBtn) {
+                reloadTicketFormBtn.addEventListener('click', handleTicketReloadClick);
               }
               if (overviewReloadBtn) {
                 overviewReloadBtn.addEventListener('click', handleReloadClick);
@@ -2446,6 +3558,137 @@ public static class PortalPageRenderer
                     isSavingMsglog = false;
                     updateControlsState();
                     showBoxAlert(msglogAlert, 'error', '儲存訊息紀錄失敗，請重試。');
+                  }
+                });
+              }
+
+              async function triggerTicketPanelPublish() {
+                if (!ticketForm || !currentGuildId || loadedTicketGuildId !== currentGuildId || isLoadingTicket || isSavingTicketSettings || isPublishingTicketPanel) {
+                  return;
+                }
+                if (!ticketSettingsConfigured || computeTicketDirty()) {
+                  showBoxAlert(ticketAlert, 'error', '請先點擊「儲存面板設定」保存目前的變更，再執行面板發布。');
+                  return;
+                }
+
+                const targetGuildId = currentGuildId;
+                const mySelectionVersion = selectionVersion;
+                latestTicketReqSeq++;
+                stopTicketPolling();
+                cancelInFlightTicketFetch();
+                showBoxAlert(ticketAlert, '', '');
+                isPublishingTicketPanel = true;
+                updateControlsState();
+
+                try {
+                  const res = await fetch(`/api/guilds/${encodeURIComponent(targetGuildId)}/tickets/publish`, {
+                    method: 'POST',
+                    headers: {
+                      'Accept': 'application/json',
+                      'RequestVerificationToken': csrfToken
+                    }
+                  });
+                  const body = await res.json().catch(() => ({}));
+                  if (mySelectionVersion !== selectionVersion || targetGuildId !== currentGuildId) {
+                    return;
+                  }
+
+                  isPublishingTicketPanel = false;
+                  if (!res.ok) {
+                    showBoxAlert(ticketAlert, 'error', body.error || `發布工單面板失敗（HTTP ${res.status}）`);
+                    updateControlsState();
+                    await loadGuildTickets(targetGuildId, false, false);
+                    return;
+                  }
+
+                  showBoxAlert(ticketAlert, 'ok', '面板發布請求已送出（狀態：待處理），正等待 Bot 發布或更新至 Discord。');
+                  renderTicketCenterData(body, false);
+                  updateControlsState();
+                } catch (_) {
+                  if (mySelectionVersion !== selectionVersion || targetGuildId !== currentGuildId) {
+                    return;
+                  }
+                  isPublishingTicketPanel = false;
+                  updateControlsState();
+                  showBoxAlert(ticketAlert, 'error', '送出面板發布請求失敗，請重試。');
+                }
+              }
+
+              if (publishTicketPanelBtn) {
+                publishTicketPanelBtn.addEventListener('click', triggerTicketPanelPublish);
+              }
+              if (retryTicketPublishBtn) {
+                retryTicketPublishBtn.addEventListener('click', triggerTicketPanelPublish);
+              }
+
+              if (ticketForm) {
+                ticketForm.addEventListener('submit', async (ev) => {
+                  ev.preventDefault();
+                  if (!currentGuildId || loadedTicketGuildId !== currentGuildId || isLoadingTicket || isSavingTicketSettings || isPublishingTicketPanel) {
+                    return;
+                  }
+
+                  const targetGuildId = currentGuildId;
+                  const mySelectionVersion = selectionVersion;
+                  latestTicketReqSeq++;
+                  stopTicketPolling();
+                  cancelInFlightTicketFetch();
+                  showBoxAlert(ticketAlert, '', '');
+                  isSavingTicketSettings = true;
+                  updateControlsState();
+
+                  try {
+                    const roleIds = getCheckedSupportRoleIds();
+                    const categoriesPayload = ticketDraftCategories.map((c, idx) => ({
+                      categoryId: String(c.categoryId || `cat_${idx + 1}`).trim(),
+                      name: String(c.name || '').trim(),
+                      description: String(c.description || '').trim(),
+                      enabled: Boolean(c.enabled),
+                      sortOrder: idx + 1
+                    }));
+                    const payload = {
+                      panelLocale: String((ticketLocaleSelect && ticketLocaleSelect.value) || 'zh-TW'),
+                      panelTitle: String((ticketTitleInput && ticketTitleInput.value) || '').trim(),
+                      panelDescription: String((ticketDescInput && ticketDescInput.value) || '').trim(),
+                      panelChannelId: String((ticketPanelChannelSelect && ticketPanelChannelSelect.value) || ''),
+                      openCategoryId: String((ticketOpenCategorySelect && ticketOpenCategorySelect.value) || ''),
+                      archiveCategoryId: String((ticketArchiveCategorySelect && ticketArchiveCategorySelect.value) || ''),
+                      supportRoleIds: roleIds,
+                      categories: categoriesPayload
+                    };
+
+                    const res = await fetch(`/api/guilds/${encodeURIComponent(targetGuildId)}/tickets/settings`, {
+                      method: 'PUT',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json',
+                        'RequestVerificationToken': csrfToken
+                      },
+                      body: JSON.stringify(payload)
+                    });
+                    const body = await res.json().catch(() => ({}));
+                    if (mySelectionVersion !== selectionVersion || targetGuildId !== currentGuildId) {
+                      return;
+                    }
+
+                    isSavingTicketSettings = false;
+                    if (!res.ok) {
+                      showBoxAlert(ticketAlert, 'error', body.error || `儲存工單面板設定失敗（HTTP ${res.status}）`);
+                      updateControlsState();
+                      return;
+                    }
+
+                    ticketSettingsConfigured = true;
+                    renderTicketCenterData(body, true);
+                    showBoxAlert(ticketAlert, 'ok', '工單面板設定已儲存（尚未更動 Discord 面板）。如需套用至 Discord，請點擊「發布／更新面板」。');
+                    updateControlsState();
+                  } catch (_) {
+                    if (mySelectionVersion !== selectionVersion || targetGuildId !== currentGuildId) {
+                      return;
+                    }
+                    isSavingTicketSettings = false;
+                    updateControlsState();
+                    showBoxAlert(ticketAlert, 'error', '儲存工單面板設定失敗，請重試。');
                   }
                 });
               }
@@ -2985,6 +4228,79 @@ public static class PortalPageRenderer
                   min-width: 0;
                   overflow-wrap: anywhere;
                   word-break: break-word;
+                }
+                .ticket-kpi-pills {
+                  display: flex;
+                  align-items: center;
+                  gap: 0.38rem;
+                  flex-wrap: wrap;
+                }
+                .ticket-filter-bar {
+                  display: grid;
+                  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+                  gap: 0.75rem;
+                  padding: 0.85rem 1.15rem;
+                  border-bottom: 1px solid var(--border);
+                  background: var(--surface);
+                }
+                .ticket-filter-item { min-width: 0; }
+                .ticket-filter-item .field-label { margin-bottom: 0.25rem; }
+                .ticket-cat-list {
+                  display: flex;
+                  flex-direction: column;
+                  gap: 0.65rem;
+                  min-width: 0;
+                }
+                .ticket-cat-card {
+                  background: var(--surface-tint);
+                  border: 1.5px solid var(--border-strong);
+                  border-radius: 0.55rem;
+                  padding: 0.7rem 0.8rem;
+                  display: flex;
+                  flex-direction: column;
+                  gap: 0.5rem;
+                  min-width: 0;
+                }
+                .ticket-cat-row-top {
+                  display: flex;
+                  align-items: center;
+                  gap: 0.5rem;
+                  flex-wrap: wrap;
+                  min-width: 0;
+                }
+                .ticket-cat-name-input {
+                  flex: 1 1 180px;
+                  min-width: 0;
+                }
+                .ticket-cat-toggle {
+                  display: inline-flex;
+                  align-items: center;
+                  gap: 0.35rem;
+                  font-size: 0.84rem;
+                  font-weight: 700;
+                  color: var(--text);
+                  white-space: nowrap;
+                  cursor: pointer;
+                }
+                .ticket-cat-toggle input[type="checkbox"] {
+                  width: 0.96rem;
+                  height: 0.96rem;
+                  accent-color: var(--primary);
+                }
+                .ticket-cat-actions {
+                  display: inline-flex;
+                  align-items: center;
+                  gap: 0.3rem;
+                  flex-wrap: wrap;
+                }
+                .ticket-ext-link {
+                  color: var(--primary);
+                  font-weight: 700;
+                  text-decoration: underline;
+                  text-underline-offset: 2px;
+                }
+                .ticket-ext-link:hover {
+                  color: var(--primary-hover);
                 }
                 .nav-item {
                   position: relative;
@@ -3638,7 +4954,7 @@ public static class PortalPageRenderer
                   }
                   .erp-card { padding: 0.95rem 0.9rem; }
                   .welcome-main-card, .erp-card-table { padding: 0; }
-                  .card-tint-header, .card-body-padded { padding: 0.9rem; }
+                  .card-tint-header, .card-body-padded, .ticket-filter-bar { padding: 0.9rem; }
                   .actions .btn { flex: 1 1 auto; min-height: 2.4rem; }
                 }
               </style>

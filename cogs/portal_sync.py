@@ -1,11 +1,14 @@
 import asyncio
+import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 import disnake
 from disnake.ext import commands, tasks
 from core.any import CogExtension
+from cogs.ticket import Ticket
 from util.msg_manage_store import MsgManageStore, get_msg_manage_store
+from util.ticket_store import TicketStore, get_ticket_store
 from util.welcome_store import DEFAULT_WELCOME_MESSAGE, WelcomeStore, get_welcome_store
 
 
@@ -22,10 +25,12 @@ class PortalSync(CogExtension):
         portal_api_url: Optional[str] = None,
         shared_secret: Optional[str] = None,
         msg_store: Optional[MsgManageStore] = None,
+        ticket_store: Optional[TicketStore] = None,
     ):
         super().__init__(bot)
         self._custom_store = store
         self._custom_msg_store = msg_store
+        self._custom_ticket_store = ticket_store
         self._portal_api_url = (
             portal_api_url if portal_api_url is not None else os.getenv("PORTAL_API_URL", "")
         ).strip().rstrip("/")
@@ -51,14 +56,26 @@ class PortalSync(CogExtension):
         return self._custom_msg_store or get_msg_manage_store()
 
     @property
+    def ticket_store(self) -> TicketStore:
+        return self._custom_ticket_store or get_ticket_store()
+
+    @property
     def is_configured(self) -> bool:
         return bool(self._portal_api_url and self._shared_secret)
+
+    async def _hydrate_ticket_settings(self):
+        # Ticket storage outages must not prevent welcome and message-log sync from starting.
+        try:
+            await asyncio.to_thread(self.ticket_store.hydrate_from_supabase)
+        except (RuntimeError, OSError, ValueError, asyncio.TimeoutError) as exc:
+            logging.getLogger(__name__).warning("Ticket settings refresh failed (%s)", type(exc).__name__)
 
     @commands.Cog.listener()
     async def on_ready(self):
         await asyncio.gather(
             asyncio.to_thread(self.store.hydrate_from_supabase),
             asyncio.to_thread(self.msg_store.hydrate_from_supabase),
+            self._hydrate_ticket_settings(),
         )
         if self.is_configured and not self.sync_loop.is_running():
             self.sync_loop.start()
@@ -163,6 +180,27 @@ class PortalSync(CogExtension):
             result_entry["accepted"] = ack_accepted
             results.append(result_entry)
 
+        pending_ticket_panels = body.get("pendingTicketPanelDirectives") or []
+        if pending_ticket_panels:
+            ticket_cog = self.bot.get_cog("Ticket") if hasattr(self.bot, "get_cog") else None
+            if not isinstance(ticket_cog, Ticket):
+                ticket_cog = Ticket(self.bot, store=self.ticket_store)
+            for panel_dir in pending_ticket_panels:
+                ack_payload = await ticket_cog.execute_panel_publish_directive(panel_dir)
+                if ack_payload.get("retry"):
+                    continue
+                ack_accepted = await self._post_ack(session, headers, ack_payload)
+                if ack_accepted:
+                    gid = str(panel_dir.get("guildId") or "").strip()
+                    if gid:
+                        if self.ticket_store.supabase_client.is_configured:
+                            await asyncio.to_thread(self.ticket_store.get_guild_settings, gid, force_refresh=True)
+                        else:
+                            self.ticket_store.invalidate_cached_settings(gid)
+                result_entry = dict(ack_payload)
+                result_entry["accepted"] = ack_accepted
+                results.append(result_entry)
+
         return results
 
     async def _post_ack(
@@ -192,6 +230,8 @@ class PortalSync(CogExtension):
             tasks_to_run.append(asyncio.to_thread(self.store.hydrate_from_supabase))
         if self.msg_store.supabase_client.is_configured:
             tasks_to_run.append(asyncio.to_thread(self.msg_store.hydrate_from_supabase))
+        if self.ticket_store.supabase_client.is_configured:
+            tasks_to_run.append(self._hydrate_ticket_settings())
         if tasks_to_run:
             await asyncio.gather(*tasks_to_run, return_exceptions=True)
 
@@ -219,6 +259,54 @@ class PortalSync(CogExtension):
                         "canSendWelcomeMessage": can_send,
                     }
                 )
+
+            categories_payload: List[Dict[str, Any]] = []
+            for cat in getattr(guild, "categories", []) or []:
+                can_manage_cat = True
+                if me is not None and hasattr(cat, "permissions_for"):
+                    c_perms = cat.permissions_for(me)
+                    can_manage_cat = bool(
+                        getattr(c_perms, "view_channel", True) and getattr(c_perms, "manage_channels", True)
+                    )
+                categories_payload.append(
+                    {
+                        "id": str(cat.id),
+                        "name": getattr(cat, "name", str(cat.id)),
+                        "canManageCategory": can_manage_cat,
+                    }
+                )
+
+            roles_payload: List[Dict[str, Any]] = []
+            for role in getattr(guild, "roles", []) or []:
+                if str(getattr(role, "id", "")) == str(guild.id):
+                    continue
+                is_bot_role = bool(getattr(role, "is_bot_managed", lambda: False)())
+                if is_bot_role:
+                    continue
+                roles_payload.append(
+                    {
+                        "id": str(role.id),
+                        "name": getattr(role, "name", str(role.id)),
+                    }
+                )
+
+            bot_perms_payload: Optional[Dict[str, bool]] = None
+            if me is not None and hasattr(me, "guild_permissions"):
+                gp = me.guild_permissions
+                is_adm = bool(getattr(gp, "administrator", False))
+                bot_perms_payload = {
+                    "canManageChannels": is_adm or bool(getattr(gp, "manage_channels", False)),
+                    "canManageRoles": is_adm or bool(getattr(gp, "manage_roles", False)),
+                    "canViewChannels": is_adm or bool(getattr(gp, "view_channel", True)),
+                    "canSendMessages": is_adm or bool(getattr(gp, "send_messages", True)),
+                    "canEmbedLinks": is_adm or bool(getattr(gp, "embed_links", True)),
+                }
+
+            all_guild_channels = getattr(guild, "channels", None)
+            if all_guild_channels is not None:
+                live_channel_ids = [str(c.id) for c in all_guild_channels if getattr(c, "id", None) is not None]
+            else:
+                live_channel_ids = [c["id"] for c in channels_payload] + [c["id"] for c in categories_payload]
 
             cfg = self.store.get_guild_config(guild.id)
             active_welcome = None
@@ -254,6 +342,10 @@ class PortalSync(CogExtension):
                     "name": guild.name,
                     "memberCount": int(member_count or 0),
                     "channels": channels_payload,
+                    "categories": categories_payload,
+                    "roles": roles_payload,
+                    "botPermissions": bot_perms_payload,
+                    "liveChannelIds": live_channel_ids,
                     "activeWelcome": active_welcome,
                     "activeMessageLog": active_msg_log,
                 }

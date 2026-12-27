@@ -297,6 +297,7 @@ namespace SuDoBot.Web
                 {
                     "welcome" or "welcome-leave" => "welcome",
                     "message-logs" => "message-logs",
+                    "ticket-center" or "tickets" => "ticket-center",
                     _ => "overview"
                 };
                 return Results.Content(
@@ -985,6 +986,341 @@ namespace SuDoBot.Web
                         new
                         {
                             error = "暫時無法儲存訊息紀錄設定，請稍後再試。",
+                            traceId = httpContext.TraceIdentifier
+                        },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+            });
+
+            // --- Ticket Center APIs ---
+            app.MapGet("/api/guilds/{guildId}/tickets", async (
+                string guildId,
+                HttpContext httpContext,
+                IDiscordPermissionService permissionService,
+                PortalStateStore stateStore,
+                IOptions<DiscordOptions> discordOptions,
+                IOptions<SupabaseOptions> supabaseOptions,
+                IOptions<PortalRuntimeOptions> portalOptions,
+                ILoggerFactory loggerFactory,
+                CancellationToken ct) =>
+            {
+                var userCtx = await ExtractUserContextAsync(httpContext);
+                if (!userCtx.IsAuthenticated)
+                {
+                    return Results.Json(new { error = "尚未登入" }, statusCode: StatusCodes.Status401Unauthorized);
+                }
+
+                var access = await permissionService.CheckGuildManageAccessAsync(userCtx, guildId, ct);
+                if (!access.Allowed)
+                {
+                    return Results.Json(
+                        new { error = access.DenialReason ?? "無權存取此伺服器的工單中心" },
+                        statusCode: StatusCodes.Status403Forbidden);
+                }
+
+                var statusFilter = httpContext.Request.Query["status"].ToString();
+                var categoryFilter = httpContext.Request.Query["categoryId"].ToString();
+                var rawTicketId = httpContext.Request.Query["ticketId"].ToString().Trim();
+                long? parsedTicketId = null;
+                if (rawTicketId.Length > 0)
+                {
+                    if (!long.TryParse(rawTicketId, out var tid) || tid <= 0)
+                    {
+                        return Results.Json(new { error = "無效的工單 ID 格式。" }, statusCode: StatusCodes.Status400BadRequest);
+                    }
+                    parsedTicketId = tid;
+                }
+
+                try
+                {
+                    var liveResources = await permissionService.TryGetLiveGuildTicketResourcesAsync(guildId, ct);
+                    var view = await stateStore.GetGuildTicketCenterViewAsync(
+                        guildId,
+                        access.GuildName,
+                        statusFilter,
+                        categoryFilter,
+                        parsedTicketId,
+                        liveResources,
+                        ct);
+                    return Results.Ok(view);
+                }
+                catch (TicketLookupValidationException validationEx)
+                {
+                    return Results.Json(
+                        new { error = validationEx.Message },
+                        statusCode: validationEx.StatusCode);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    LogRedactedPersistenceFailure(
+                        loggerFactory.CreateLogger("SuDoBot.Web.TicketsApi"),
+                        ex,
+                        operation: "GET /api/guilds/{guildId}/tickets",
+                        guildId: guildId,
+                        traceId: httpContext.TraceIdentifier,
+                        discordOptions.Value,
+                        supabaseOptions.Value,
+                        portalOptions.Value);
+
+                    return Results.Json(
+                        new
+                        {
+                            error = "暫時無法讀取工單中心資料，請點擊「重新讀取」重試。",
+                            traceId = httpContext.TraceIdentifier
+                        },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+            });
+
+            app.MapPut("/api/guilds/{guildId}/tickets/settings", async (
+                string guildId,
+                SaveTicketSettingsRequest request,
+                HttpContext httpContext,
+                IAntiforgery antiforgery,
+                IDiscordPermissionService permissionService,
+                PortalStateStore stateStore,
+                IOptions<DiscordOptions> discordOptions,
+                IOptions<SupabaseOptions> supabaseOptions,
+                IOptions<PortalRuntimeOptions> portalOptions,
+                ILoggerFactory loggerFactory,
+                CancellationToken ct) =>
+            {
+                var userCtx = await ExtractUserContextAsync(httpContext);
+                if (!userCtx.IsAuthenticated)
+                {
+                    return Results.Json(new { error = "尚未登入" }, statusCode: StatusCodes.Status401Unauthorized);
+                }
+
+                try
+                {
+                    await antiforgery.ValidateRequestAsync(httpContext);
+                }
+                catch (AntiforgeryValidationException)
+                {
+                    return Results.Json(
+                        new { error = "CSRF 驗證失敗，請重新整理頁面後再試。" },
+                        statusCode: StatusCodes.Status400BadRequest);
+                }
+
+                var access = await permissionService.CheckGuildManageAccessAsync(userCtx, guildId, ct);
+                if (!access.Allowed)
+                {
+                    return Results.Json(
+                        new { error = access.DenialReason ?? "無權修改此伺服器的工單中心設定" },
+                        statusCode: StatusCodes.Status403Forbidden);
+                }
+
+                var validation = await permissionService.ValidateTicketSettingsAsync(
+                    guildId,
+                    request,
+                    requireReadyForPublish: false,
+                    ct);
+                if (!validation.Valid)
+                {
+                    var reason = validation.ErrorMessage ?? "工單面板設定驗證失敗，請檢查欄位與 Bot 權限。";
+                    try
+                    {
+                        await stateStore.RecordValidationFailureAsync(
+                            guildId,
+                            access.GuildName,
+                            $"[工單中心] 儲存驗證失敗：{reason}",
+                            ct);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        LogRedactedPersistenceFailure(
+                            loggerFactory.CreateLogger("SuDoBot.Web.TicketsApi"),
+                            ex,
+                            operation: "RecordTicketValidationFailure",
+                            guildId: guildId,
+                            traceId: httpContext.TraceIdentifier,
+                            discordOptions.Value,
+                            supabaseOptions.Value,
+                            portalOptions.Value);
+                    }
+
+                    return Results.Json(new { error = reason }, statusCode: StatusCodes.Status400BadRequest);
+                }
+
+                try
+                {
+                    var liveResources = await permissionService.TryGetLiveGuildTicketResourcesAsync(guildId, ct);
+                    var updated = await stateStore.SaveTicketSettingsAsync(
+                        guildId,
+                        access.GuildName,
+                        request,
+                        userCtx.UserId,
+                        liveResources,
+                        ct);
+                    return Results.Ok(updated);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    LogRedactedPersistenceFailure(
+                        loggerFactory.CreateLogger("SuDoBot.Web.TicketsApi"),
+                        ex,
+                        operation: "PUT /api/guilds/{guildId}/tickets/settings",
+                        guildId: guildId,
+                        traceId: httpContext.TraceIdentifier,
+                        discordOptions.Value,
+                        supabaseOptions.Value,
+                        portalOptions.Value);
+
+                    return Results.Json(
+                        new
+                        {
+                            error = "暫時無法儲存工單面板設定，請稍後再試。",
+                            traceId = httpContext.TraceIdentifier
+                        },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+            });
+
+            app.MapPost("/api/guilds/{guildId}/tickets/publish", async (
+                string guildId,
+                HttpContext httpContext,
+                IAntiforgery antiforgery,
+                IDiscordPermissionService permissionService,
+                PortalStateStore stateStore,
+                IOptions<DiscordOptions> discordOptions,
+                IOptions<SupabaseOptions> supabaseOptions,
+                IOptions<PortalRuntimeOptions> portalOptions,
+                ILoggerFactory loggerFactory,
+                CancellationToken ct) =>
+            {
+                var userCtx = await ExtractUserContextAsync(httpContext);
+                if (!userCtx.IsAuthenticated)
+                {
+                    return Results.Json(new { error = "尚未登入" }, statusCode: StatusCodes.Status401Unauthorized);
+                }
+
+                try
+                {
+                    await antiforgery.ValidateRequestAsync(httpContext);
+                }
+                catch (AntiforgeryValidationException)
+                {
+                    return Results.Json(
+                        new { error = "CSRF 驗證失敗，請重新整理頁面後再試。" },
+                        statusCode: StatusCodes.Status400BadRequest);
+                }
+
+                var access = await permissionService.CheckGuildManageAccessAsync(userCtx, guildId, ct);
+                if (!access.Allowed)
+                {
+                    return Results.Json(
+                        new { error = access.DenialReason ?? "無權發布此伺服器的工單面板" },
+                        statusCode: StatusCodes.Status403Forbidden);
+                }
+
+                SaveTicketSettingsRequest? savedAsRequest;
+                try
+                {
+                    savedAsRequest = await stateStore.GetSavedTicketSettingsAsRequestAsync(guildId, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    LogRedactedPersistenceFailure(
+                        loggerFactory.CreateLogger("SuDoBot.Web.TicketsApi"),
+                        ex,
+                        operation: "POST /api/guilds/{guildId}/tickets/publish (read)",
+                        guildId: guildId,
+                        traceId: httpContext.TraceIdentifier,
+                        discordOptions.Value,
+                        supabaseOptions.Value,
+                        portalOptions.Value);
+
+                    return Results.Json(
+                        new
+                        {
+                            error = "暫時無法讀取已儲存的工單面板設定，請稍後再試。",
+                            traceId = httpContext.TraceIdentifier
+                        },
+                        statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+
+                if (savedAsRequest is null)
+                {
+                    return Results.Json(
+                        new { error = "請先完成並儲存工單面板設定，再執行發布。" },
+                        statusCode: StatusCodes.Status400BadRequest);
+                }
+
+                var validation = await permissionService.ValidateTicketSettingsAsync(
+                    guildId,
+                    savedAsRequest,
+                    requireReadyForPublish: true,
+                    ct);
+                if (!validation.Valid)
+                {
+                    var reason = validation.ErrorMessage ?? "工單面板發布前驗證失敗，請檢查欄位與 Bot 權限。";
+                    try
+                    {
+                        await stateStore.RecordValidationFailureAsync(
+                            guildId,
+                            access.GuildName,
+                            $"[工單中心] 發布驗證失敗：{reason}",
+                            ct);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        LogRedactedPersistenceFailure(
+                            loggerFactory.CreateLogger("SuDoBot.Web.TicketsApi"),
+                            ex,
+                            operation: "RecordTicketPublishValidationFailure",
+                            guildId: guildId,
+                            traceId: httpContext.TraceIdentifier,
+                            discordOptions.Value,
+                            supabaseOptions.Value,
+                            portalOptions.Value);
+                    }
+
+                    return Results.Json(new { error = reason }, statusCode: StatusCodes.Status400BadRequest);
+                }
+
+                try
+                {
+                    var liveResources = await permissionService.TryGetLiveGuildTicketResourcesAsync(guildId, ct);
+                    var updated = await stateStore.RequestTicketPanelPublishAsync(
+                        guildId,
+                        access.GuildName,
+                        userCtx.UserId,
+                        liveResources,
+                        ct);
+                    return Results.Ok(updated);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    LogRedactedPersistenceFailure(
+                        loggerFactory.CreateLogger("SuDoBot.Web.TicketsApi"),
+                        ex,
+                        operation: "POST /api/guilds/{guildId}/tickets/publish",
+                        guildId: guildId,
+                        traceId: httpContext.TraceIdentifier,
+                        discordOptions.Value,
+                        supabaseOptions.Value,
+                        portalOptions.Value);
+
+                    return Results.Json(
+                        new
+                        {
+                            error = "暫時無法送出面板發布請求，請稍後再試。",
                             traceId = httpContext.TraceIdentifier
                         },
                         statusCode: StatusCodes.Status503ServiceUnavailable);
