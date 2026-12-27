@@ -47,6 +47,19 @@ class Onboarding(CogExtension):
         except Exception as exc:
             log.warning("Onboarding poll failed: %s", type(exc).__name__)
 
+        try:
+            for job in await self.store.waiting_joins():
+                guild = self.bot.get_guild(int(job["guild_id"]))
+                if guild is None or guild.unavailable:
+                    continue
+                joined_at = datetime.fromisoformat(job["joined_at"].replace("Z", "+00:00"))
+                outcome = await self.grant(guild, int(job["member_id"]), joined_at=joined_at,
+                                           revision=job["revision"])
+                if outcome != "transient":
+                    await self.store.finish_join(job)
+        except Exception as exc:
+            log.warning("Onboarding queue failed: %s", type(exc).__name__)
+
     async def checked_role(self, guild, row, role_id=None):
         actor = await guild.fetch_member(int(row["actor_id"]))
         me = await guild.fetch_member(self.bot.user.id)
@@ -91,6 +104,10 @@ class Onboarding(CogExtension):
                 message = await self.publish(channel, row, previous_lease)
                 result.update(panel_channel=str(channel.id), panel_message=str(message.id))
         except (PermissionError, disnake.HTTPException, ValueError, KeyError) as exc:
+            if isinstance(exc, disnake.HTTPException) and (exc.status == 429 or exc.status >= 500):
+                # A send may have reached Discord. Keep the lease and reconcile before retrying.
+                log.warning("Onboarding panel deferred: HTTP %s", exc.status)
+                return
             detail = str(exc) if isinstance(exc, PermissionError) else type(exc).__name__
             result.update(status="failed", detail=detail)
         await self.store.update(row, **result)
@@ -116,8 +133,14 @@ class Onboarding(CogExtension):
                     raise
         # A previous process may have sent the panel and died before committing its ID.
         if previous_lease:
-            since = datetime.fromisoformat(previous_lease.replace("Z", "+00:00")) - timedelta(minutes=2)
-            async for msg in channel.history(limit=100, after=since, oldest_first=True):
+            first = row.get("first_claim_at")
+            if first:
+                since = datetime.fromisoformat(first.replace("Z", "+00:00"))
+            else:  # Existing lease acquired before the recovery migration.
+                since = datetime.fromisoformat(previous_lease.replace("Z", "+00:00")) - timedelta(minutes=2)
+            # Page through busy channels, but stop at the start of this recovery pass.
+            scan_until = disnake.utils.utcnow()
+            async for msg in channel.history(limit=None, after=since, before=scan_until, oldest_first=True):
                 if msg.author.id != self.bot.user.id or msg.content != content:
                     continue
                 ids = [getattr(child, "custom_id", None) for group in msg.components for child in group.children]
@@ -132,7 +155,7 @@ class Onboarding(CogExtension):
         for delay in (0, 3, 10, 15):
             if delay:
                 await asyncio.sleep(delay)
-            if await self.grant(member.guild, member.id) != "transient":
+            if await self.grant(member.guild, member.id, joined_at=member.joined_at) != "transient":
                 break
 
     @commands.Cog.listener()
@@ -146,11 +169,13 @@ class Onboarding(CogExtension):
             outcome = "failed"
         await inter.edit_original_response(content=t(inter, "rules." + outcome))
 
-    async def grant(self, guild, member_id, inter=None):
+    async def grant(self, guild, member_id, inter=None, *, joined_at=None, revision=None):
         async with self.locks[guild.id]:
             try:
                 row = await self.store.read(guild.id)
                 if not row or row["guild_id"] != str(guild.id):
+                    return "expired"
+                if revision is not None and row["revision"] != revision:
                     return "expired"
                 cfg = row["config"]
                 if inter:
@@ -162,25 +187,29 @@ class Onboarding(CogExtension):
                 elif not cfg["auto"] or row["status"] == "failed":
                     return "expired"
                 elif row["status"] != "applied":
-                    return "transient"
+                    if revision is not None or joined_at is None:
+                        return "transient"
+                    await self.store.defer_join(row, member_id, joined_at)
+                    return "queued"
 
                 field = "verify_result" if inter else "join_result"
                 try:
                     role = await self.checked_role(guild, row, cfg["verifyRole" if inter else "autoRole"])
                     member = await guild.fetch_member(member_id)
-                    if member.bot:
+                    if member.bot or (joined_at is not None and member.joined_at != joined_at):
                         return "expired"
                     if any(r.id == role.id for r in member.roles):
                         outcome = "already"
                     else:
                         latest = await self.store.read(guild.id)
-                        if not latest or latest["revision"] != row["revision"]:
+                        if not latest or latest["revision"] != row["revision"] or latest["status"] != "applied":
                             return "expired"
                         await member.add_roles(role, reason="SuDo onboarding", atomic=True)
                         outcome = "granted"
                     detail = outcome
                 except (PermissionError, disnake.HTTPException) as exc:
-                    outcome = "transient" if isinstance(exc, disnake.HTTPException) and exc.status >= 500 else "failed"
+                    retry = isinstance(exc, disnake.HTTPException) and (exc.status == 429 or exc.status >= 500)
+                    outcome = "transient" if retry else "failed"
                     detail = str(exc) if isinstance(exc, PermissionError) else type(exc).__name__
                 try:
                     await self.store.update(row, **{field: detail})
@@ -189,7 +218,8 @@ class Onboarding(CogExtension):
                 return outcome
             except Exception as exc:
                 log.warning("Onboarding grant failed: %s", type(exc).__name__)
-                return "transient" if isinstance(exc, (OSError, RuntimeError)) else "failed"
+                # An unexpected read/transport error is not proof that a queued job is complete.
+                return "transient"
 
 
 def setup(bot):
