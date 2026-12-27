@@ -51,7 +51,7 @@ public interface IDiscordPermissionService
         CancellationToken ct = default);
 }
 
-public sealed class DiscordApiPermissionService : IDiscordPermissionService
+public sealed partial class DiscordApiPermissionService : IDiscordPermissionService
 {
     private const ulong PermissionAdministrator = 1UL << 3; // 0x8
     private const ulong PermissionViewChannel = 1UL << 10;  // 0x400
@@ -414,7 +414,7 @@ public sealed class DiscordApiPermissionService : IDiscordPermissionService
         return new BotGuildPermCheck(false, guildName, string.Empty, "您目前不具備此伺服器的擁有者或 Administrator 權限");
     }
 
-    private async Task<List<GuildChannelInfo>?> FetchBotSendableChannelsViaApiAsync(string guildId, CancellationToken ct)
+    private async Task<List<GuildChannelInfo>?> FetchBotSendableChannelsViaApiAsync(string guildId, CancellationToken ct, OnboardingChoices? choices = null)
     {
         using var meReq = CreateBotRequest(HttpMethod.Get, "/users/@me");
         using var meResp = await SendDiscordAsync(meReq, ct);
@@ -455,6 +455,9 @@ public sealed class DiscordApiPermissionService : IDiscordPermissionService
             ? ulong.MaxValue
             : ComputeBaseGuildPermissions(guildId, botMemberDoc.RootElement, rolePerms);
 
+        if (choices != null)
+            await PopulateRolesAsync(choices, guildId, guildRoot, botRoles, basePerms, ct);
+
         using var chReq = CreateBotRequest(HttpMethod.Get, $"/guilds/{guildId}/channels");
         using var chResp = await SendDiscordAsync(chReq, ct);
         if (chResp is null || !chResp.IsSuccessStatusCode)
@@ -492,7 +495,7 @@ public sealed class DiscordApiPermissionService : IDiscordPermissionService
             {
                 Id = chId!,
                 Name = chName ?? chId!,
-                CanSendWelcomeMessage = canSend
+                CanSendWelcomeMessage = canSend && (choices == null || (chanPerms & (1UL << 16)) != 0)
             });
         }
 

@@ -211,7 +211,7 @@ internal sealed class TestServerHarness : IAsyncDisposable
         TempDir = tempDir;
     }
 
-    public static async Task<TestServerHarness> StartAsync()
+    public static async Task<TestServerHarness> StartAsync(Action<IServiceCollection>? customize = null)
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"sudobot_portal_tests_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
@@ -245,6 +245,7 @@ internal sealed class TestServerHarness : IAsyncDisposable
                 services.AddSingleton(perms);
                 services.AddScoped<IDiscordPermissionService, FakeDiscordPermissionService>();
 
+                customize?.Invoke(services);
                 services.AddAuthentication(options =>
                 {
                     options.DefaultAuthenticateScheme = TestHeaderAuthHandler.SchemeName;
@@ -296,7 +297,7 @@ internal sealed class TestServerHarness : IAsyncDisposable
     }
 }
 
-internal sealed class PortalTestSuite
+internal sealed partial class PortalTestSuite
 {
     private int _passed;
     private int _failed;
@@ -305,6 +306,7 @@ internal sealed class PortalTestSuite
     {
         Console.WriteLine("Running SuDoBot.Web automated tests...");
 
+        await RunTestAsync("Onboarding_Authorization_Choices_And_Revision", TestOnboardingAsync);
         await RunTestAsync("AC4_Unauthenticated_And_NoQualification_Access_Denied", TestUnauthenticatedAndGeneralUserAsync);
         await RunTestAsync("AC1_AC2_ServerAdmin_Isolation_And_OwnerRejection", TestServerAdminIsolationAndOwnerRejectionAsync);
         await RunTestAsync("AC3_DualQualification_ModeSwitch_NoExtraPrivilege", TestDualQualificationAndModeSwitchAsync);

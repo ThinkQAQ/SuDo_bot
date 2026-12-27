@@ -1,4 +1,10 @@
 {
+  "rules.title": "Server rules",
+  "rules.accept": "Agree to rules",
+  "rules.granted": "Verification role granted.",
+  "rules.already": "You already have the verification role.",
+  "rules.expired": "This panel has expired. Use the latest rules panel.",
+  "rules.failed": "Could not grant the role. Contact an admin or try again later.",
   "fallback.unknown_message": "Unable to display this message right now. Please try again later.",
   "common.none": "None",
   "common.no_reason_provided": "No reason provided",

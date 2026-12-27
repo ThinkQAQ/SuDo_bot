@@ -296,6 +296,7 @@ namespace SuDoBot.Web
                 var serverTab = activeTab switch
                 {
                     "welcome" or "welcome-leave" => "welcome",
+                    "onboarding" => "onboarding",
                     "message-logs" => "message-logs",
                     _ => "overview"
                 };
@@ -412,6 +413,8 @@ namespace SuDoBot.Web
                 var guilds = await permissionService.GetManageableGuildsAsync(userCtx, ct);
                 return Results.Ok(new { guilds });
             });
+
+            OnboardingApi.Map(app, ExtractUserContextAsync);
 
             app.MapGet("/api/guilds/{guildId}/welcome", async (
                 string guildId,

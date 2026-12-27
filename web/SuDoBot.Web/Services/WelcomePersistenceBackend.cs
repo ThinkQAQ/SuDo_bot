@@ -620,9 +620,12 @@ public sealed class SupabaseWelcomePersistenceBackend : IWelcomePersistenceBacke
     }
 
     private HttpRequestMessage CreateRequest(HttpMethod method, string relativePathAndQuery)
+        => CreateRequest(_options, method, relativePathAndQuery);
+
+    internal static HttpRequestMessage CreateRequest(SupabaseOptions options, HttpMethod method, string relativePathAndQuery)
     {
-        var baseUrl = NormalizeBaseUrl(_options.Url);
-        var key = DotEnvConfigurationLoader.StripWrappingQuotes(_options.ServiceRoleKey);
+        var baseUrl = NormalizeBaseUrl(options.Url);
+        var key = DotEnvConfigurationLoader.StripWrappingQuotes(options.ServiceRoleKey);
         var req = new HttpRequestMessage(method, $"{baseUrl}{relativePathAndQuery}");
         req.Headers.TryAddWithoutValidation("apikey", key);
         if (!IsOpaqueSupabaseApiKey(key))

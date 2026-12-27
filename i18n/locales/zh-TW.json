@@ -1,4 +1,10 @@
 {
+  "rules.title": "伺服器規則",
+  "rules.accept": "同意規則",
+  "rules.granted": "已授予驗證身分組。",
+  "rules.already": "你已擁有驗證身分組。",
+  "rules.expired": "面板已失效，請使用最新的規則面板。",
+  "rules.failed": "無法授予身分組，請聯絡管理員或稍後再試。",
   "fallback.unknown_message": "系統訊息暫時無法顯示，請稍後再試。",
   "common.none": "無",
   "common.no_reason_provided": "沒有提供原因",

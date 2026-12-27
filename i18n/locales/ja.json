@@ -1,4 +1,10 @@
 {
+  "rules.title": "サーバールール",
+  "rules.accept": "ルールに同意する",
+  "rules.granted": "認証ロールを付与しました。",
+  "rules.already": "認証ロールは付与済みです。",
+  "rules.expired": "このパネルは無効です。最新のパネルを使用してください。",
+  "rules.failed": "ロールを付与できません。管理者に連絡するか、後でもう一度お試しください。",
   "fallback.unknown_message": "現在メッセージを表示できません。しばらくしてからもう一度お試しください。",
   "common.none": "なし",
   "common.no_reason_provided": "理由なし",

@@ -620,6 +620,7 @@ public static class PortalPageRenderer
         var normalizedTab = activeTab switch
         {
             "welcome" or "welcome-leave" => "welcome",
+            "onboarding" => "onboarding",
             "message-logs" => "message-logs",
             _ => "overview"
         };
@@ -659,10 +660,11 @@ public static class PortalPageRenderer
         }
 
         var overviewHidden = normalizedTab == "overview" ? string.Empty : " hidden";
-        var welcomeHidden = normalizedTab == "welcome" ? string.Empty : " hidden";
+        var welcomeHidden = normalizedTab is "welcome" or "onboarding" ? string.Empty : " hidden";
         var msgLogsHidden = normalizedTab == "message-logs" ? string.Empty : " hidden";
         var pageTitle = normalizedTab switch
         {
+            "onboarding" => "入群引導",
             "welcome" => "歡迎與離開",
             "message-logs" => "訊息紀錄",
             _ => "伺服器總覽"
@@ -687,7 +689,8 @@ public static class PortalPageRenderer
             """);
 
         AppendServerNavButton(sb, "nav-server-overview", "overview", "總覽", normalizedTab == "overview");
-        sb.AppendLine("""      <div class="sidebar-group-label">社群設定</div>""");
+        sb.AppendLine("""      <div class="sidebar-group-label">迎新與身分組</div>""");
+        AppendServerNavButton(sb, "nav-server-onboarding", "onboarding", "入群引導", normalizedTab == "onboarding");
         AppendServerNavButton(sb, "nav-server-welcome", "welcome", "歡迎與離開", normalizedTab == "welcome");
         sb.AppendLine("""      <div class="sidebar-group-label">管理工具</div>""");
         AppendServerNavButton(sb, "nav-server-message-logs", "message-logs", "訊息紀錄", normalizedTab == "message-logs");
@@ -764,6 +767,7 @@ public static class PortalPageRenderer
                     </div>
                   </div>
 
+                  {OnboardingView.Markup}
                   <div id="server-tab-welcome" class="erp-view{welcomeHidden}" aria-labelledby="nav-server-welcome">
                     <div class="welcome-split-grid">
                       <section class="erp-card welcome-main-card">
@@ -851,6 +855,7 @@ public static class PortalPageRenderer
                       </aside>
                     </div>
 
+                    <div id="leave-section">
                     <div id="leave-alert" class="alert hidden section-stack-gap" role="status" aria-live="polite"></div>
                     <div id="leave-failure-box" class="alert alert-error hidden section-stack-gap" role="alert"></div>
 
@@ -925,6 +930,7 @@ public static class PortalPageRenderer
 
                         <p class="side-next-step muted small" id="leave-next-step">請先從頂部選取要管理的 Discord 伺服器。</p>
                       </aside>
+                    </div>
                     </div>
                   </div>
             """);
@@ -1168,6 +1174,9 @@ public static class PortalPageRenderer
               let msglogBaselineState = null;
               let pendingSwitchGuildId = null;
 
+            """);
+        sb.AppendLine(OnboardingView.Script);
+        sb.AppendLine("""
               function getSelectedGuildName(guildId) {
                 if (!guildId || !guildSelect) return '';
                 const opts = guildSelect.options || guildSelect.children || [];
@@ -1249,7 +1258,7 @@ public static class PortalPageRenderer
               }
 
               function computeDirty() {
-                return computeWelcomeDirty() || computeLeaveDirty() || computeMsglogDirty();
+                return obDirty || computeWelcomeDirty() || computeLeaveDirty() || computeMsglogDirty();
               }
 
               function updateDirtyIndicator() {
@@ -1315,12 +1324,13 @@ public static class PortalPageRenderer
               }
 
               function switchServerTab(tabKey) {
-                activeTab = tabKey === 'welcome' ? 'welcome' : (tabKey === 'message-logs' ? 'message-logs' : 'overview');
+                activeTab = ['onboarding', 'welcome', 'message-logs'].includes(tabKey) ? tabKey : 'overview';
                 const isOverview = activeTab === 'overview';
                 const isWelcome = activeTab === 'welcome';
                 const isMsglogs = activeTab === 'message-logs';
                 if (tabOverview) tabOverview.classList.toggle('hidden', !isOverview);
-                if (tabWelcome) tabWelcome.classList.toggle('hidden', !isWelcome);
+                obSwitch(activeTab === 'onboarding');
+                if (tabWelcome) tabWelcome.classList.toggle('hidden', !isWelcome && activeTab !== 'onboarding');
                 if (tabMsglogs) tabMsglogs.classList.toggle('hidden', !isMsglogs);
                 if (navOverview) {
                   navOverview.classList.toggle('active', isOverview);
@@ -1338,7 +1348,9 @@ public static class PortalPageRenderer
                   else navMsglogs.removeAttribute('aria-current');
                 }
                 if (serverBreadcrumbCurrent) {
-                  serverBreadcrumbCurrent.textContent = isOverview ? '伺服器總覽' : (isWelcome ? '歡迎與離開' : '訊息紀錄');
+                  serverBreadcrumbCurrent.textContent = {
+                    overview: '伺服器總覽', welcome: '歡迎與離開', onboarding: '入群引導', 'message-logs': '訊息紀錄'
+                  }[activeTab];
                 }
                 if (typeof globalThis.history?.replaceState === 'function') {
                   try {
@@ -2191,6 +2203,7 @@ public static class PortalPageRenderer
                 showBoxAlert(leaveAlert, '', '');
                 showBoxAlert(msglogAlert, '', '');
                 currentGuildId = nextGuildId || '';
+                obReset();
                 loadedGuildId = '';
                 loadedMsglogGuildId = '';
                 isLoadingForm = false;
