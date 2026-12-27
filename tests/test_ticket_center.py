@@ -797,6 +797,83 @@ class TicketCenterMvpTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.cog, "execute_panel_publish_directive", retry):
             await self._configure_and_publish_panel()
 
+    async def _claim_fixture(self):
+        ticket = await self._submit(await self._configure_and_publish_panel())
+        channel = self.guild.get_channel(int(ticket.channel_id))
+        card = await channel.fetch_message(int(ticket.control_message_id))
+        return ticket, channel, card
+
+    def _assert_single_claim(self, ticket, channel, card):
+        saved = self.store.get_ticket("1001", ticket.id)
+        self.assertEqual((saved.status, saved.claimed_by_user_id), ("Claimed", "3101"))
+        self.assertEqual(card.embeds[0].fields[3].value, "<@3101>")
+        self.assertEqual(card.embeds[0].fields[4].value, "Private")
+        self.assertTrue(card.components[0][0].disabled)
+        self.assertFalse(card.components[0][1].disabled)
+        notices = [m for m in channel._messages.values() if m.id != card.id and m.author == self.guild.me]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("<@3101>", notices[0].content)
+        self.assertEqual(sum(r["action"] == "ticket_claimed" for r in self.db_state.ticket_audit_rows), 1)
+        self.assertTrue(saved.claim_synced)
+
+    async def test_claim_card_failure_concurrent_retry_keeps_winner(self):
+        ticket, channel, card = await self._claim_fixture()
+        def claim(actor):
+            return self._action(channel, card, ticket, "claim", actor)
+        with patch.object(card, "edit", AsyncMock(side_effect=asyncio.TimeoutError())):
+            await self.cog.handle_ticket_button_click(claim(self.staff_1))
+        self.assertEqual(self.store.get_ticket("1001", ticket.id).claimed_by_user_id, "3101")
+        loser = claim(self.staff_2)
+        await asyncio.gather(self.cog.handle_ticket_button_click(loser),
+                             self.cog.handle_ticket_button_click(claim(self.staff_1)))
+        self.assertIn("3101", loser.followup.send.await_args.args[0])
+        self._assert_single_claim(ticket, channel, card)
+
+    async def test_claim_card_failure_recovers_on_restart(self):
+        ticket, channel, card = await self._claim_fixture()
+        with patch.object(card, "edit", AsyncMock(side_effect=asyncio.TimeoutError())):
+            await self.cog.handle_ticket_button_click(self._action(channel, card, ticket, "claim"))
+        restarted = Ticket(self.bot, store=TicketStore(self.sb_client))
+        await restarted.recover_archives()
+        await restarted.recover_archives()
+        self._assert_single_claim(ticket, channel, card)
+
+    async def test_claim_notice_failure_retries_only_notice(self):
+        ticket, channel, card = await self._claim_fixture()
+        with patch.object(channel, "send", AsyncMock(side_effect=asyncio.TimeoutError())):
+            await self.cog.handle_ticket_button_click(self._action(channel, card, ticket, "claim"))
+        self.assertEqual(card.embeds[0].fields[3].value, "<@3101>")
+        self.assertEqual(len(channel._messages), 1)
+        for actor in (self.staff_2, self.staff_1):
+            await self.cog.handle_ticket_button_click(self._action(channel, card, ticket, "claim", actor))
+        self.assertEqual(card.edit_count, 1)
+        self._assert_single_claim(ticket, channel, card)
+
+    async def test_claim_notice_response_lost_restart_does_not_repeat(self):
+        ticket, channel, card = await self._claim_fixture()
+        send = channel.send
+        async def delivered(*args, **kwargs):
+            await send(*args, **kwargs)
+            raise asyncio.TimeoutError()
+        with patch.object(channel, "send", delivered):
+            await self.cog.handle_ticket_button_click(self._action(channel, card, ticket, "claim"))
+        restarted = Ticket(self.bot, store=TicketStore(self.sb_client))
+        await restarted.recover_archives()
+        self._assert_single_claim(ticket, channel, card)
+
+    async def test_claim_confirmation_outage_and_history_timeout(self):
+        ticket, channel, card = await self._claim_fixture()
+        with patch.object(self.store, "confirm_claim_sync", side_effect=RuntimeError("offline")):
+            await self.cog.handle_ticket_button_click(self._action(channel, card, ticket, "claim"))
+        self.assertFalse(self.store.get_ticket("1001", ticket.id).claim_synced)
+        restarted = Ticket(self.bot, store=TicketStore(self.sb_client))
+        with patch.object(channel, "history", Mock(side_effect=asyncio.TimeoutError())):
+            await restarted.recover_archives()
+        self.assertFalse(self.store.get_ticket("1001", ticket.id).claim_synced)
+        await restarted.recover_archives()
+        self.assertEqual(card.edit_count, 1)
+        self._assert_single_claim(ticket, channel, card)
+
     async def test_ac3_ac4_concurrent_claim_role_revocation_partial_archive_retry_and_lockdown(self):
         panel_msg = await self._configure_and_publish_panel()
         modal_open = _make_modal_inter(

@@ -273,6 +273,9 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
             if parsed.path == "/rest/v1/guild_tickets":
                 with state.lock:
                     items = [dict(r) for r in state.ticket_rows.values()]
+                    if "or" in qs:
+                        items = [r for r in items if r["status"] == "Archiving"
+                                 or (r["status"] == "Claimed" and not r.get("claim_synced"))]
                     if "id" in qs:
                         m = re.match(r"^eq\.(\d+)$", qs["id"][0])
                         tid = int(m.group(1)) if m else -1
@@ -919,6 +922,14 @@ def _start_mock_supabase_server(expected_key: str) -> tuple[ThreadingHTTPServer,
                     }
                 )
                 return 200, {"outcome": "claimed", "ticket": dict(t)}
+
+            if fn_name == "confirm_ticket_claim_sync":
+                t = state.ticket_rows.get(int(args["p_ticket_id"]))
+                if (not t or t["guild_id"] != args["p_guild_id"] or t["status"] != "Claimed"
+                        or t["claimed_by_user_id"] != args["p_staff_user_id"]):
+                    return 200, {"confirmed": False}
+                t["claim_synced"] = True
+                return 200, {"confirmed": True}
 
             if fn_name == "begin_guild_ticket_archive":
                 gid = str(args["p_guild_id"]).strip()

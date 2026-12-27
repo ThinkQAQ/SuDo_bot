@@ -322,9 +322,12 @@ class SupabaseWelcomeClient:
         rows = json.loads(body) if body.strip() else []
         return rows[0] if isinstance(rows, list) and rows else None
 
-    def fetch_guild_tickets(self, guild_id: str, statuses: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    def fetch_guild_tickets(self, guild_id: str, statuses: Optional[List[str]] = None,
+                            *, pending_sync: bool = False) -> List[Dict[str, Any]]:
         encoded_gid = quote(str(guild_id), safe="")
         query = f"/rest/v1/guild_tickets?guild_id=eq.{encoded_gid}&select=*&order=ticket_number.desc"
+        if pending_sync:
+            query += "&or=(status.eq.Archiving,and(status.eq.Claimed,claim_synced.eq.false))"
         if statuses:
             cleaned = [quote(s.strip(), safe="") for s in statuses if s and s.strip()]
             if cleaned:

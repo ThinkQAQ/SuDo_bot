@@ -1001,14 +1001,17 @@ class Ticket(CogExtension):
             await self._handle_close_button(inter, ticket_id, actor, settings)
             return
 
-        staff_name = str(getattr(actor, "display_name", None) or getattr(actor, "name", actor.id))
-        outcome, updated = await asyncio.to_thread(
-            self.store.claim_ticket,
-            inter.guild.id,
-            ticket_id,
-            actor.id,
-            staff_name,
-        )
+        if existing.status == "Claimed":
+            outcome, updated = "already_claimed", existing
+        else:
+            staff_name = str(getattr(actor, "display_name", None) or getattr(actor, "name", actor.id))
+            outcome, updated = await asyncio.to_thread(
+                self.store.claim_ticket,
+                inter.guild.id,
+                ticket_id,
+                actor.id,
+                staff_name,
+            )
 
         if outcome == "not_found" or updated is None:
             await inter.followup.send(t(locale, "ticket.reply.ticket_not_found"), ephemeral=True)
@@ -1016,40 +1019,63 @@ class Ticket(CogExtension):
         if outcome == "already_closed":
             await inter.followup.send(t(locale, "ticket.reply.already_closed"), ephemeral=True)
             return
-        if outcome == "already_claimed":
-            winner_id = updated.claimed_by_user_id or str(actor.id)
-            await inter.followup.send(
-                t(locale, "ticket.reply.already_claimed", staff_id=winner_id),
-                ephemeral=True,
-            )
-            return
-        if outcome != "claimed":
+        if outcome not in ("claimed", "already_claimed"):
             await inter.followup.send(t(locale, "ticket.reply.archive_in_progress"), ephemeral=True)
             return
 
-        panel_locale = settings.panel_locale if settings else "zh-TW"
-        ctrl_msg = inter.message
-        new_embed, new_components = self.build_ticket_control_embed_and_components(
-            guild_id=str(inter.guild.id),
-            panel_locale=panel_locale,
-            ticket=updated,
-            issue_text=self._extract_existing_issue_text_from_message(ctrl_msg, panel_locale),
-        )
+        synced = await self._sync_claim(inter.guild, updated, settings, fresh=outcome == "claimed")
+        if outcome == "already_claimed":
+            reply = t(locale, "ticket.reply.already_claimed", staff_id=updated.claimed_by_user_id)
+        elif not synced:
+            reply = t(locale, "ticket.reply.claim_refresh_failed")
+        else:
+            reply = t(locale, "ticket.reply.claim_success", number=format_ticket_number(updated.ticket_number))
+        await inter.followup.send(reply, ephemeral=True)
+
+    async def _sync_claim(self, guild, ticket, settings, *, fresh=False):
+        """Caller holds the ticket lock. Only the committed winner may appear on Discord."""
+        if ticket.status != "Claimed" or ticket.claim_synced:
+            return ticket.claim_synced
+        winner = ticket.claimed_by_user_id
+        if not winner or not settings or not ticket.channel_id.isdigit() or not ticket.control_message_id.isdigit():
+            return False
+        channel = guild.get_channel(int(ticket.channel_id))
+        if not channel:
+            return False
+
         try:
-            await ctrl_msg.edit(embed=new_embed, components=new_components,
-                                allowed_mentions=disnake.AllowedMentions.none())
-            await ticket_channel.send(
-                t(panel_locale, "ticket.channel.claimed_notice", staff_id=actor.id),
-                allowed_mentions=disnake.AllowedMentions.none(),
+            card = await channel.fetch_message(int(ticket.control_message_id))
+            if card.author.id != self.bot.user.id or not card.embeds:
+                return False
+            locale = settings.panel_locale
+            embed, buttons = self.build_ticket_control_embed_and_components(
+                guild_id=str(guild.id), panel_locale=locale, ticket=ticket,
+                issue_text=self._extract_existing_issue_text_from_message(card, locale),
             )
-        except (asyncio.TimeoutError, OSError, disnake.HTTPException) as exc:
-            log.warning("Ticket claimed, card refresh failed: %s", type(exc).__name__)
-            await inter.followup.send(t(locale, "ticket.reply.claim_refresh_failed"), ephemeral=True)
-            return
-        await inter.followup.send(
-            t(locale, "ticket.reply.claim_success", number=format_ticket_number(updated.ticket_number)),
-            ephemeral=True,
-        )
+            fields = card.embeds[0].fields
+            row = card.components[0] if card.components else []
+            controls = getattr(row, "children", row)
+            if (len(fields) < 4 or fields[3].value != f"<@{winner}>"
+                    or not controls or not controls[0].disabled):
+                await card.edit(embed=embed, components=buttons, allowed_mentions=disnake.AllowedMentions.none())
+
+            # A timeout may mean the notice arrived but its response or DB acknowledgement was lost.
+            # One private channel per ticket. Match only our own notice, even after a locale change.
+            sent = False
+            if not fresh:
+                notices = {t(loc, "ticket.channel.claimed_notice", staff_id=winner)
+                           for loc in ("zh-TW", "en-US", "ja")}
+                async for message in channel.history(limit=None, after=card):
+                    if message.author.id == self.bot.user.id and message.content in notices:
+                        sent = True
+                        break
+            if not sent:
+                await channel.send(t(locale, "ticket.channel.claimed_notice", staff_id=winner),
+                                   allowed_mentions=disnake.AllowedMentions.none())
+            return await asyncio.to_thread(self.store.confirm_claim_sync, ticket)
+        except (RuntimeError, asyncio.TimeoutError, OSError, disnake.HTTPException, LookupError) as exc:
+            log.warning("Ticket %s claim sync pending (%s)", ticket.id, type(exc).__name__)
+            return False
 
     async def _handle_close_button(self, inter, ticket_id, actor, settings):
         locale = resolve_locale(inter)
@@ -1149,21 +1175,26 @@ class Ticket(CogExtension):
             if getattr(guild, "unavailable", False):
                 continue
             try:
-                rows = await asyncio.to_thread(self.store.list_guild_tickets, guild.id, ["Archiving"])
+                rows = await asyncio.to_thread(self.store.pending_discord_updates, guild.id)
                 for row in rows:
                     lock = self._control_locks.setdefault((guild.id, row.id), asyncio.Lock())
                     async with lock:
                         ticket = await asyncio.to_thread(self.store.get_ticket_by_id, guild.id, row.id)
-                        if not ticket or ticket.status != "Archiving" or not ticket.archive_actor_id:
+                        if not ticket or ticket.status not in ("Archiving", "Claimed"):
                             continue
                         settings = await asyncio.to_thread(self.store.get_guild_settings, guild.id, force_refresh=True)
+                        if ticket.status == "Claimed":
+                            await self._sync_claim(guild, ticket, settings)
+                            continue
+                        if not ticket.archive_actor_id:
+                            continue
                         try:
                             actor = await guild.fetch_member(int(ticket.archive_actor_id))
                         except (disnake.NotFound, LookupError):
                             actor = None
                         await self._archive(guild, ticket, actor, settings)
             except Exception as exc:
-                log.warning("Ticket archive reconciliation failed: %s", type(exc).__name__)
+                log.warning("Ticket reconciliation failed: %s", type(exc).__name__)
 
 
 def setup(bot):

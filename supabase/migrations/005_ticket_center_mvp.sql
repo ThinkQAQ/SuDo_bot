@@ -73,6 +73,9 @@ create table if not exists public.guild_tickets (
     constraint uq_guild_tickets_number unique (guild_id, ticket_number)
 );
 
+-- False until both Discord side effects have been confirmed. Existing claims are reconciled once.
+alter table public.guild_tickets add column if not exists claim_synced boolean not null default false;
+
 -- Atomic DB-level guarantee: at most ONE active (unclosed, non-create-failed) ticket per member per guild
 create unique index if not exists uq_guild_tickets_one_active_per_user
     on public.guild_tickets (guild_id, requester_user_id)
@@ -575,6 +578,22 @@ begin
     return jsonb_build_object('outcome', 'claimed', 'ticket', to_jsonb(v_row));
 end;
 $$;
+
+create or replace function public.confirm_ticket_claim_sync(p_guild_id text, p_ticket_id bigint, p_staff_user_id text)
+returns jsonb
+language sql
+set search_path = public
+as $$
+    with confirmed as (
+        update public.guild_tickets set claim_synced = true
+        where guild_id = p_guild_id and id = p_ticket_id and status = 'Claimed'
+          and claimed_by_user_id = p_staff_user_id
+        returning id
+    )
+    select jsonb_build_object('confirmed', exists(select 1 from confirmed));
+$$;
+revoke all on function public.confirm_ticket_claim_sync(text, bigint, text) from public, anon, authenticated;
+grant execute on function public.confirm_ticket_claim_sync(text, bigint, text) to service_role;
 
 -- 2G. Begin archive (two-phase Discord-first execution: never marks Closed until Discord steps complete)
 create or replace function public.begin_guild_ticket_archive(

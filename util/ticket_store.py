@@ -62,6 +62,7 @@ class TicketRecord:
     claimed_by_user_id: Optional[str] = None
     claimed_by_display_name: Optional[str] = None
     claimed_at: Optional[str] = None
+    claim_synced: bool = False
     archive_actor_id: Optional[str] = None
     closed_by_user_id: Optional[str] = None
     closed_by_display_name: Optional[str] = None
@@ -155,6 +156,7 @@ def _parse_ticket_row(row: Dict[str, Any]) -> TicketRecord:
             str(row["claimed_by_display_name"]).strip() if row.get("claimed_by_display_name") else None
         ),
         claimed_at=str(row["claimed_at"]) if row.get("claimed_at") else None,
+        claim_synced=bool(row.get("claim_synced")),
         archive_actor_id=row.get("archive_actor_id"),
         closed_by_user_id=str(row["closed_by_user_id"]).strip() if row.get("closed_by_user_id") else None,
         closed_by_display_name=(
@@ -590,6 +592,28 @@ class TicketStore:
             rec.updated_at = now_iso
             self._mem_audits.append({"guild_id": gid, "ticket_id": tid, "action": "ticket_claimed", "actor": sid})
             return "claimed", rec
+
+    def pending_discord_updates(self, guild_id: int | str) -> List[TicketRecord]:
+        if self._supabase.is_configured:
+            rows = self._supabase.fetch_guild_tickets(str(guild_id), pending_sync=True)
+            return [_parse_ticket_row(row) for row in rows]
+        return [row for row in self.list_guild_tickets(guild_id, ["Archiving", "Claimed"])
+                if row.status == "Archiving" or not row.claim_synced]
+
+    def confirm_claim_sync(self, ticket: TicketRecord) -> bool:
+        if self._supabase.is_configured:
+            result = self._supabase.invoke_ticket_rpc_json("confirm_ticket_claim_sync", {
+                "p_guild_id": ticket.guild_id, "p_ticket_id": ticket.id,
+                "p_staff_user_id": ticket.claimed_by_user_id,
+            })
+            return result.get("confirmed") is True
+        with self._lock:
+            row = self._mem_tickets.get(ticket.id)
+            if (not row or row.guild_id != ticket.guild_id or row.status != "Claimed"
+                    or row.claimed_by_user_id != ticket.claimed_by_user_id):
+                return False
+            row.claim_synced = True
+            return True
 
     def begin_ticket_archive(
         self,
